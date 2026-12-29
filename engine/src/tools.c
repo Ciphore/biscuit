@@ -1709,7 +1709,8 @@ size_t tool_clean_and_truncate_snippet(const char *src, char *dst, size_t dst_ca
 
     /* If we truncated before the end of src, snap cleanly to sentence end or word end. */
     if (was_truncated) {
-        size_t min_sent = (limit > 320) ? 280 : (limit / 2);
+        size_t min_sent = (limit > 400) ? 280 : (limit / 6);
+        if (min_sent < 48 && limit >= 96) min_sent = 48;
         size_t sent_cut = 0;
         for (size_t i = min_sent; i < w; i++) {
             if ((dst[i] == '.' || dst[i] == '!' || dst[i] == '?') &&
@@ -1760,7 +1761,7 @@ int tool_parse_wikipedia_summary(
         return -1;
     }
     char cleaned[1024];
-    size_t clen = tool_clean_and_truncate_snippet(raw_ext, cleaned, sizeof(cleaned), 700);
+    size_t clen = tool_clean_and_truncate_snippet(raw_ext, cleaned, sizeof(cleaned), WEB_SEARCH_SNIPPET_MAX);
     if (clen < 16) return -1;
 
     if (out_title && title_cap > 0) {
@@ -1770,6 +1771,91 @@ int tool_parse_wikipedia_summary(
         size_t copy = clen < snip_cap - 1 ? clen : snip_cap - 1;
         memcpy(out_snippet, cleaned, copy);
         out_snippet[copy] = '\0';
+    }
+    return 0;
+}
+
+static int is_disambiguation_extract(const char *txt) {
+    if (!txt || !txt[0]) return 0;
+    if (ci_strstr(txt, "may refer to:") != NULL) return 1;
+    if (ci_strstr(txt, "most commonly refers to:") != NULL) return 1;
+    if (ci_strstr(txt, "can refer to:") != NULL) return 1;
+    if (ci_strstr(txt, "usually refers to:") != NULL) return 1;
+    return 0;
+}
+
+int tool_parse_wikipedia_extract(
+    const char *json,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap
+) {
+    if (out_title && title_cap > 0) out_title[0] = '\0';
+    if (out_snippet && snip_cap > 0) out_snippet[0] = '\0';
+    if (!json || !json[0]) return -1;
+
+    const char *pages = strstr(json, "\"pages\"");
+    if (!pages) return -1;
+    pages = strchr(pages, '[');
+    if (!pages) return -1;
+    const char *p = pages + 1;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p != '{') return -1;
+
+    int missing = 0;
+    if (biscuit_json_get_bool(p, "missing", &missing) == 0 && missing) {
+        return -1;
+    }
+    char raw_title[160];
+    raw_title[0] = '\0';
+    biscuit_json_get_str(p, "title", raw_title, sizeof(raw_title));
+
+    char raw_ext[4096];
+    if (biscuit_json_get_str(p, "extract", raw_ext, sizeof(raw_ext)) != 0 || !raw_ext[0]) {
+        return -1;
+    }
+    if (is_disambiguation_extract(raw_ext)) return -1;
+
+    char cleaned[1024];
+    size_t clen = tool_clean_and_truncate_snippet(raw_ext, cleaned, sizeof(cleaned), WEB_SEARCH_SNIPPET_MAX);
+    if (clen < 16) return -1;
+
+    if (out_title && title_cap > 0) {
+        tool_clean_and_truncate_snippet(raw_title, out_title, title_cap, title_cap - 1);
+    }
+    if (out_snippet && snip_cap > 0) {
+        size_t copy = clen < snip_cap - 1 ? clen : snip_cap - 1;
+        memcpy(out_snippet, cleaned, copy);
+        out_snippet[copy] = '\0';
+    }
+    return 0;
+}
+
+int tool_should_keep_search_snippet(const char *query, const char *search_snip, const char *hyd_snip) {
+    if (!query || !search_snip || !search_snip[0]) return 0;
+    if (!hyd_snip || !hyd_snip[0]) return 1;
+
+    if ((ci_find_word(query, "age", 0) != NULL ||
+         ci_find_word(query, "old", 0) != NULL ||
+         ci_find_word(query, "birthday", 0) != NULL) &&
+        ci_find_word(search_snip, "born", 0) != NULL &&
+        ci_find_word(hyd_snip, "born", 0) == NULL) {
+        return 1;
+    }
+
+    static const char *kAttrs[] = {
+        "ceo", "tallest", "largest", "biggest", "highest", "oldest", "youngest",
+        "longest", "fastest", "distance", "height", "population", "capital",
+        "president", "founder", "age", "born", "birthday", "worth", "inventor",
+        "author", "director", "elevation", "altitude", NULL
+    };
+    for (int i = 0; kAttrs[i]; i++) {
+        if (ci_find_word(query, kAttrs[i], 0) != NULL &&
+            ci_find_word(search_snip, kAttrs[i], 1) != NULL &&
+            ci_find_word(hyd_snip, kAttrs[i], 1) == NULL) {
+            return 1;
+        }
     }
     return 0;
 }
@@ -1804,7 +1890,7 @@ int tool_parse_ddg_instant_answer(
     if (!raw_txt[0]) return -1;
 
     char cleaned[1024];
-    size_t clen = tool_clean_and_truncate_snippet(raw_txt, cleaned, sizeof(cleaned), 700);
+    size_t clen = tool_clean_and_truncate_snippet(raw_txt, cleaned, sizeof(cleaned), WEB_SEARCH_SNIPPET_MAX);
     if (clen < 8) return -1;
 
     if (out_title && title_cap > 0) {
@@ -1984,7 +2070,7 @@ int tool_parse_wikipedia_search(
         }
         char ctitle[160], csnip[1024];
         tool_clean_and_truncate_snippet(raw_title, ctitle, sizeof(ctitle), sizeof(ctitle) - 1);
-        size_t clen = tool_clean_and_truncate_snippet(raw_snip, csnip, sizeof(csnip), 700);
+        size_t clen = tool_clean_and_truncate_snippet(raw_snip, csnip, sizeof(csnip), WEB_SEARCH_SNIPPET_MAX);
         if (clen < 16) continue;
 
         int sc = score_wiki_search_hit(query, ctitle, csnip);
@@ -2231,7 +2317,7 @@ int tool_web_search(
             if (biscuit_json_get_str(body, "snippet", raw_snip, sizeof(raw_snip)) == 0 && raw_snip[0]) {
                 if (out_source && src_cap) snprintf(out_source, src_cap, "%s", raw_src[0] ? raw_src : "proxy");
                 if (out_title && title_cap) tool_clean_and_truncate_snippet(raw_title, out_title, title_cap, title_cap - 1);
-                if (out_snippet && snip_cap) tool_clean_and_truncate_snippet(raw_snip, out_snippet, snip_cap, 700);
+                if (out_snippet && snip_cap) tool_clean_and_truncate_snippet(raw_snip, out_snippet, snip_cap, WEB_SEARCH_SNIPPET_MAX);
                 return 0;
             }
             if (tool_parse_wikipedia_summary(body, out_title, title_cap, out_snippet, snip_cap) == 0) {
@@ -2249,21 +2335,25 @@ int tool_web_search(
 
     char entity[160];
     char resp[16384];
-    char slug[384], url[512];
+    char slug[384], url[640];
     int status = 0;
     int rc = 0;
 
     if (tool_extract_entity_candidate(qclean, entity, sizeof(entity)) == 0) {
         int step_ms = timeout_ms < 1500 ? timeout_ms : 1500;
         tool_wiki_slug_encode(entity, slug, sizeof(slug));
-        snprintf(url, sizeof(url), "https://en.wikipedia.org/api/rest_v1/page/summary/%s", slug);
+        snprintf(
+            url, sizeof(url),
+            "https://en.wikipedia.org/w/api.php?action=query&prop=extracts&exintro=1&explaintext=1&exsentences=3&redirects=1&format=json&formatversion=2&titles=%s",
+            slug
+        );
         rc = https_get_curl(url, step_ms, &status, resp, sizeof(resp));
         if (rc == -2) {
             if (err_buf && err_cap) snprintf(err_buf, err_cap, "https client unavailable");
             return -1;
         }
         if (rc == 0 && status == 200 &&
-            tool_parse_wikipedia_summary(resp, out_title, title_cap, out_snippet, snip_cap) == 0) {
+            tool_parse_wikipedia_extract(resp, out_title, title_cap, out_snippet, snip_cap) == 0) {
             if (out_source && src_cap) snprintf(out_source, src_cap, "wikipedia");
             return 0;
         }
@@ -2287,17 +2377,22 @@ int tool_web_search(
         }
         if (rc == 0 && status == 200 &&
             tool_parse_wikipedia_search(resp, qsearch, out_title, title_cap, out_snippet, snip_cap) == 0) {
-            /* Hydrate the winning article title via REST summary for a clean intro paragraph */
+            /* Hydrate the winning article title via MediaWiki exintro, preserving rich list=search snippets. */
             int64_t hrem = deadline - tools_now_ms();
             if (hrem >= 350 && out_title && out_title[0]) {
                 int hms = (int)(hrem < 1200 ? hrem : 1200);
                 char htitle[160], hsnip[768];
                 tool_wiki_slug_encode(out_title, slug, sizeof(slug));
-                snprintf(url, sizeof(url), "https://en.wikipedia.org/api/rest_v1/page/summary/%s", slug);
+                snprintf(
+                    url, sizeof(url),
+                    "https://en.wikipedia.org/w/api.php?action=query&prop=extracts&exintro=1&explaintext=1&exsentences=3&redirects=1&format=json&formatversion=2&titles=%s",
+                    slug
+                );
                 int hstatus = 0;
                 if (https_get_curl(url, hms, &hstatus, resp, sizeof(resp)) == 0 &&
                     hstatus == 200 &&
-                    tool_parse_wikipedia_summary(resp, htitle, sizeof(htitle), hsnip, sizeof(hsnip)) == 0) {
+                    tool_parse_wikipedia_extract(resp, htitle, sizeof(htitle), hsnip, sizeof(hsnip)) == 0 &&
+                    !tool_should_keep_search_snippet(qsearch, out_snippet, hsnip)) {
                     if (title_cap > 0) snprintf(out_title, title_cap, "%s", htitle);
                     if (out_snippet && snip_cap > 0) snprintf(out_snippet, snip_cap, "%s", hsnip);
                 }

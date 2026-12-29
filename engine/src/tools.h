@@ -90,7 +90,11 @@ int tool_extract_entity_candidate(const char *query, char *out, size_t out_cap);
 void tool_url_encode(const char *src, char *dst, size_t cap);
 void tool_wiki_slug_encode(const char *src, char *dst, size_t cap);
 size_t tool_clean_and_truncate_snippet(const char *src, char *dst, size_t dst_cap, size_t max_bytes);
+#define WEB_SEARCH_SNIPPET_MAX 360
+
 int tool_parse_wikipedia_summary(const char *json, char *out_title, size_t title_cap, char *out_snippet, size_t snip_cap);
+int tool_parse_wikipedia_extract(const char *json, char *out_title, size_t title_cap, char *out_snippet, size_t snip_cap);
+int tool_should_keep_search_snippet(const char *query, const char *search_snip, const char *hyd_snip);
 int tool_parse_wikipedia_search(const char *json, const char *query, char *out_title, size_t title_cap, char *out_snippet, size_t snip_cap);
 int tool_parse_ddg_instant_answer(const char *json, char *out_title, size_t title_cap, char *out_snippet, size_t snip_cap);
 int tool_web_search(

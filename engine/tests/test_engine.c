@@ -1775,6 +1775,49 @@ static void test_web_search_and_active_rag(void) {
         title, sizeof(title), snip, sizeof(snip)
     ) != 0);
 
+    /* 3a. MediaWiki prop=extracts&exintro parsing (preserves born parenthetical, rejects disambiguation/missing, <=360B cap) */
+    assert(tool_parse_wikipedia_extract(
+        "{\"batchcomplete\":true,\"query\":{\"pages\":[{\"pageid\":36791152,\"ns\":0,\"title\":\"Sabrina Carpenter\",\"extract\":\"Sabrina Annlynn Carpenter (born May 11, 1999) is an American singer, songwriter, and actress. Her accolades include two Grammy Awards.\"}]}}",
+        title, sizeof(title), snip, sizeof(snip)
+    ) == 0);
+    assert(strcmp(title, "Sabrina Carpenter") == 0 && strstr(snip, "(born May 11, 1999)") != NULL && strlen(snip) <= WEB_SEARCH_SNIPPET_MAX);
+
+    assert(tool_parse_wikipedia_extract(
+        "{\"batchcomplete\":true,\"query\":{\"pages\":[{\"pageid\":909036,\"ns\":0,\"title\":\"Elon Musk\",\"extract\":\"Elon Reeve Musk (  EE-lon; born June 28, 1971) is an  industrialist.  He is the chief executive officer (CEO) and largest shareholder of Tesla and SpaceX and has been the wealthiest person in the world since 2025, briefly becoming the only trillionaire (in terms of US dollars) in June 2026; as of December 2026, Forbes estimates his net worth to be $858.9 billion.\"}]}}",
+        title, sizeof(title), snip, sizeof(snip)
+    ) == 0);
+    assert(strcmp(title, "Elon Musk") == 0 && strstr(snip, "born June 28, 1971") != NULL && strlen(snip) <= WEB_SEARCH_SNIPPET_MAX && snip[strlen(snip) - 1] == '.');
+
+    assert(tool_parse_wikipedia_extract(
+        "{\"batchcomplete\":true,\"query\":{\"pages\":[{\"pageid\":19007,\"ns\":0,\"title\":\"Mercury\",\"extract\":\"Mercury most commonly refers to:\"}]}}",
+        title, sizeof(title), snip, sizeof(snip)
+    ) != 0);
+    assert(tool_parse_wikipedia_extract(
+        "{\"batchcomplete\":true,\"query\":{\"pages\":[{\"pageid\":1,\"ns\":0,\"title\":\"Foo\",\"extract\":\"Foo may refer to: Foo (bar).\"}]}}",
+        title, sizeof(title), snip, sizeof(snip)
+    ) != 0);
+    assert(tool_parse_wikipedia_extract(
+        "{\"batchcomplete\":true,\"query\":{\"pages\":[{\"ns\":0,\"title\":\"NoSuch\",\"missing\":true}]}}",
+        title, sizeof(title), snip, sizeof(snip)
+    ) != 0);
+
+    /* Preserve rich list=search snippet when exintro omits queried attribute */
+    assert(tool_should_keep_search_snippet(
+        "tallest building in new york",
+        "The tallest building in New York is One World Trade Center, which rises 1,776 feet (541 m).",
+        "New York City is the most populous city in the United States. Its skyline is huge."
+    ) == 1);
+    assert(tool_should_keep_search_snippet(
+        "Nvidia current CEO",
+        "Jensen Huang is the co-founder and CEO of Nvidia.",
+        "Nvidia Corporation is an American multinational technology company headquartered in Santa Clara."
+    ) == 1);
+    assert(tool_should_keep_search_snippet(
+        "how old is elon musk",
+        "Elon Reeve Musk (born June 28, 1971) is an industrialist.",
+        "Elon Reeve Musk (born June 28, 1971) is an industrialist."
+    ) == 0);
+
     /* 3b. Wikipedia MediaWiki list=search JSON parsing (title weighting, drama/citation penalties, relevance floor) */
     assert(tool_parse_wikipedia_search(
         "{\"query\":{\"search\":["
