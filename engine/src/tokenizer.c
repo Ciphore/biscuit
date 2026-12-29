@@ -135,12 +135,89 @@ static void sort_atomic_desc(tokenizer_t *t) {
     }
 }
 
+static void init_gpt2_byte_tables(tokenizer_t *t) {
+    memset(t->u2b, 0, sizeof(t->u2b));
+    memset(t->u2b_valid, 0, sizeof(t->u2b_valid));
+    uint8_t direct[256];
+    memset(direct, 0, sizeof(direct));
+    for (int b = 0x21; b <= 0x7E; b++) direct[b] = 1;
+    for (int b = 0xA1; b <= 0xAC; b++) direct[b] = 1;
+    for (int b = 0xAE; b <= 0xFF; b++) direct[b] = 1;
+
+    uint16_t extra = 0x100u;
+    for (int b = 0; b < 256; b++) {
+        uint16_t cp = direct[b] ? (uint16_t)b : extra++;
+        t->b2u[b] = cp;
+        t->u2b[cp] = (uint8_t)b;
+        t->u2b_valid[cp] = 1;
+        if (cp < 0x80u) {
+            t->b2u_utf8[b][0] = (uint8_t)cp;
+            t->b2u_utf8[b][1] = 0;
+            t->b2u_utf8_len[b] = 1;
+        } else {
+            t->b2u_utf8[b][0] = (uint8_t)(0xC0u | (cp >> 6));
+            t->b2u_utf8[b][1] = (uint8_t)(0x80u | (cp & 0x3Fu));
+            t->b2u_utf8_len[b] = 2;
+        }
+    }
+}
+
+static size_t decode_utf8_cp(const uint8_t *s, size_t avail, uint32_t *out_cp) {
+    uint8_t c = s[0];
+    if (c < 0x80u) {
+        *out_cp = c;
+        return 1;
+    }
+    if ((c & 0xE0u) == 0xC0u && avail >= 2 && (s[1] & 0xC0u) == 0x80u) {
+        *out_cp = ((uint32_t)(c & 0x1Fu) << 6) | (uint32_t)(s[1] & 0x3Fu);
+        return 2;
+    }
+    if ((c & 0xF0u) == 0xE0u && avail >= 3 && (s[1] & 0xC0u) == 0x80u && (s[2] & 0xC0u) == 0x80u) {
+        *out_cp = ((uint32_t)(c & 0x0Fu) << 12) | ((uint32_t)(s[1] & 0x3Fu) << 6) | (uint32_t)(s[2] & 0x3Fu);
+        return 3;
+    }
+    if ((c & 0xF8u) == 0xF0u && avail >= 4 && (s[1] & 0xC0u) == 0x80u && (s[2] & 0xC0u) == 0x80u && (s[3] & 0xC0u) == 0x80u) {
+        *out_cp = ((uint32_t)(c & 0x07u) << 18) | ((uint32_t)(s[1] & 0x3Fu) << 12) |
+                  ((uint32_t)(s[2] & 0x3Fu) << 6) | (uint32_t)(s[3] & 0x3Fu);
+        return 4;
+    }
+    *out_cp = 0xFFFFFFFFu; /* invalid raw byte */
+    return 1;
+}
+
+static int cp_is_ws(uint32_t cp) {
+    if (cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\f' || cp == '\v') return 1;
+    if (cp == 0x00A0u || cp == 0x1680u || cp == 0x2028u || cp == 0x2029u ||
+        cp == 0x202Fu || cp == 0x205Fu || cp == 0x3000u) return 1;
+    return (cp >= 0x2000u && cp <= 0x200Au);
+}
+
+static int cp_is_letter(uint32_t cp) {
+    if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) return 1;
+    if (cp < 0xC0u) return 0;
+    if ((cp >= 0x00C0u && cp <= 0x00D6u) || (cp >= 0x00D8u && cp <= 0x00F6u) || (cp >= 0x00F8u && cp <= 0x02AFu)) return 1;
+    if ((cp >= 0x0370u && cp <= 0x03FFu) || (cp >= 0x0400u && cp <= 0x052Fu) || (cp >= 0x0531u && cp <= 0x0587u)) return 1;
+    if ((cp >= 0x05D0u && cp <= 0x05EAu) || (cp >= 0x0620u && cp <= 0x064Au) || (cp >= 0x066Eu && cp <= 0x06D3u)) return 1;
+    if ((cp >= 0x0904u && cp <= 0x0939u) || (cp >= 0x1E00u && cp <= 0x1FFFu)) return 1;
+    if ((cp >= 0x3040u && cp <= 0x309Fu) || (cp >= 0x30A0u && cp <= 0x30FFu)) return 1;
+    if ((cp >= 0x3400u && cp <= 0x4DBFu) || (cp >= 0x4E00u && cp <= 0x9FFFu) || (cp >= 0xAC00u && cp <= 0xD7AFu)) return 1;
+    return 0;
+}
+
+static int cp_is_digit(uint32_t cp) {
+    if (cp >= '0' && cp <= '9') return 1;
+    if ((cp >= 0x0660u && cp <= 0x0669u) || (cp >= 0x06F0u && cp <= 0x06F9u) ||
+        (cp >= 0x0966u && cp <= 0x096Fu)) return 1;
+    return 0;
+}
+
 int tok_init(tokenizer_t *t, const bsct_model_t *m, char *err_buf, size_t err_cap) {
     memset(t, 0, sizeof(*t));
     if (!m->vocab_table || m->vocab_table_bytes < 16) {
         set_tok_err(err_buf, err_cap, "missing vocab table");
         return -1;
     }
+    t->tok_type = m->header.tok_type;
     const uint8_t *p = m->vocab_table;
     const uint8_t *end = p + m->vocab_table_bytes;
 
@@ -154,9 +231,12 @@ int tok_init(tokenizer_t *t, const bsct_model_t *m, char *err_buf, size_t err_ca
         set_tok_err(err_buf, err_cap, "vocab num_tokens != header.vocab_size");
         return -1;
     }
-    if (t->byte_fallback_start + 256u > t->num_tokens) {
+    if (t->tok_type == BSCT_TOK_GEMMA_SP && t->byte_fallback_start + 256u > t->num_tokens) {
         set_tok_err(err_buf, err_cap, "byte_fallback_start out of vocab bounds");
         return -1;
+    }
+    if (t->tok_type == BSCT_TOK_GPT2_BPE) {
+        init_gpt2_byte_tables(t);
     }
 
     t->pieces = (tok_piece_t *)calloc(t->num_tokens, sizeof(tok_piece_t));
@@ -214,9 +294,10 @@ int tok_init(tokenizer_t *t, const bsct_model_t *m, char *err_buf, size_t err_ca
             uint8_t fb = t->pieces[i].bytes[0];
             t->atomic_first_byte[fb >> 3] |= (uint8_t)(1u << (fb & 7u));
         } else if (t->pieces[i].len > 0) {
-            /* Exclude raw <0xXX> fallback tokens from normal piece lookup so
+            /* For Gemma SP, exclude raw <0xXX> fallback tokens from normal piece lookup so
              * literal text "<0x41>" encodes normally instead of single byte! */
-            if (!(i >= t->byte_fallback_start && i < t->byte_fallback_start + 256u)) {
+            if (t->tok_type == BSCT_TOK_GPT2_BPE ||
+                !(i >= t->byte_fallback_start && i < t->byte_fallback_start + 256u)) {
                 piece_map_insert(t, i);
             }
         }
@@ -331,44 +412,11 @@ static size_t utf8_char_len(const uint8_t *s, size_t avail) {
     return 1; /* malformed byte handled via byte fallback */
 }
 
-static int encode_segment(tokenizer_t *t, const uint8_t *seg, size_t seg_len, uint32_t *out_ids, int out_cap, int out_pos) {
-    if (seg_len == 0) return out_pos;
+static int bpe_merge_nodes(tokenizer_t *t, size_t n, uint32_t *out_ids, int out_cap, int out_pos) {
+    if (n == 0) return out_pos;
     tok_scratch_t *sc = &t->scratch;
 
-    /* 1. Replace ASCII ' ' (0x20) with SentencePiece '▁' (E2 96 81). */
-    size_t nlen = 0;
-    for (size_t i = 0; i < seg_len; i++) {
-        if (seg[i] == 0x20u) {
-            if (nlen + 3u > sc->norm_cap) return -1;
-            sc->norm_buf[nlen++] = 0xE2u;
-            sc->norm_buf[nlen++] = 0x96u;
-            sc->norm_buf[nlen++] = 0x81u;
-        } else {
-            if (nlen + 1u > sc->norm_cap) return -1;
-            sc->norm_buf[nlen++] = seg[i];
-        }
-    }
-
-    /* 2. Map UTF-8 codepoints to initial vocab IDs (or byte fallback). */
-    size_t n = 0;
-    size_t i = 0;
-    while (i < nlen) {
-        size_t cl = utf8_char_len(sc->norm_buf + i, nlen - i);
-        uint32_t id = 0;
-        if (tok_find_piece(t, sc->norm_buf + i, cl, &id)) {
-            if (n >= sc->node_cap) return -1;
-            sc->ids[n++] = id;
-        } else {
-            for (size_t b = 0; b < cl; b++) {
-                if (n >= sc->node_cap) return -1;
-                sc->ids[n++] = t->byte_fallback_start + (uint32_t)sc->norm_buf[i + b];
-            }
-        }
-        i += cl;
-    }
-    if (n == 0) return out_pos;
-
-    /* 3. Init doubly-linked list + min-heap for O(n log n) greedy lowest-rank BPE. */
+    /* Init doubly-linked list + min-heap for O(n log n) greedy lowest-rank BPE. */
     for (size_t k = 0; k < n; k++) {
         sc->prev[k] = (k == 0) ? -1 : (int32_t)(k - 1u);
         sc->next[k] = (k + 1u == n) ? -1 : (int32_t)(k + 1u);
@@ -419,7 +467,7 @@ static int encode_segment(tokenizer_t *t, const uint8_t *seg, size_t seg_len, ui
         }
     }
 
-    /* 4. Emit surviving linked list nodes in order. */
+    /* Emit surviving linked list nodes in order. */
     int32_t cur = 0;
     while (cur >= 0) {
         if (out_pos >= out_cap) return -1;
@@ -427,6 +475,202 @@ static int encode_segment(tokenizer_t *t, const uint8_t *seg, size_t seg_len, ui
         cur = sc->next[cur];
     }
     return out_pos;
+}
+
+static int encode_gpt2_chunk(tokenizer_t *t, const uint8_t *chunk, size_t len, uint32_t *out_ids, int out_cap, int out_pos) {
+    if (len == 0) return out_pos;
+    tok_scratch_t *sc = &t->scratch;
+    size_t n = 0;
+    for (size_t i = 0; i < len; i++) {
+        uint8_t b = chunk[i];
+        uint32_t id = 0;
+        if (!tok_find_piece(t, t->b2u_utf8[b], t->b2u_utf8_len[b], &id)) {
+            return -1;
+        }
+        if (n >= sc->node_cap) return -1;
+        sc->ids[n++] = id;
+    }
+    return bpe_merge_nodes(t, n, out_ids, out_cap, out_pos);
+}
+
+static int ascii_ci_eq(uint8_t a, char lower_b) {
+    if (a >= 'A' && a <= 'Z') a = (uint8_t)(a + ('a' - 'A'));
+    return a == (uint8_t)lower_b;
+}
+
+static size_t match_qwen_contraction(const uint8_t *s, size_t avail) {
+    if (avail < 2 || s[0] != '\'') return 0;
+    if (avail >= 3) {
+        if (ascii_ci_eq(s[1], 'r') && ascii_ci_eq(s[2], 'e')) return 3;
+        if (ascii_ci_eq(s[1], 'v') && ascii_ci_eq(s[2], 'e')) return 3;
+        if (ascii_ci_eq(s[1], 'l') && ascii_ci_eq(s[2], 'l')) return 3;
+    }
+    if (ascii_ci_eq(s[1], 's') || ascii_ci_eq(s[1], 't') ||
+        ascii_ci_eq(s[1], 'm') || ascii_ci_eq(s[1], 'd')) return 2;
+    return 0;
+}
+
+/* Qwen2/Qwen3 pre-tokenizer:
+ * (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+ */
+static int encode_segment_gpt2(tokenizer_t *t, const uint8_t *seg, size_t seg_len, uint32_t *out_ids, int out_cap, int out_pos) {
+    size_t pos = 0;
+    while (pos < seg_len) {
+        size_t avail = seg_len - pos;
+
+        /* 1. Contractions */
+        size_t clen = match_qwen_contraction(seg + pos, avail);
+        if (clen > 0) {
+            out_pos = encode_gpt2_chunk(t, seg + pos, clen, out_ids, out_cap, out_pos);
+            if (out_pos < 0) return -1;
+            pos += clen;
+            continue;
+        }
+
+        uint32_t cp0 = 0;
+        size_t l0 = decode_utf8_cp(seg + pos, avail, &cp0);
+
+        /* 2. [^\r\n\p{L}\p{N}]?\p{L}+ */
+        if (cp0 != 0xFFFFFFFFu && cp_is_letter(cp0)) {
+            size_t end = pos + l0;
+            while (end < seg_len) {
+                uint32_t cp = 0;
+                size_t l = decode_utf8_cp(seg + end, seg_len - end, &cp);
+                if (cp == 0xFFFFFFFFu || !cp_is_letter(cp)) break;
+                end += l;
+            }
+            out_pos = encode_gpt2_chunk(t, seg + pos, end - pos, out_ids, out_cap, out_pos);
+            if (out_pos < 0) return -1;
+            pos = end;
+            continue;
+        }
+        if (cp0 != '\r' && cp0 != '\n' && !cp_is_digit(cp0) && pos + l0 < seg_len) {
+            uint32_t cp1 = 0;
+            size_t l1 = decode_utf8_cp(seg + pos + l0, seg_len - (pos + l0), &cp1);
+            if (cp1 != 0xFFFFFFFFu && cp_is_letter(cp1)) {
+                size_t end = pos + l0 + l1;
+                while (end < seg_len) {
+                    uint32_t cp = 0;
+                    size_t l = decode_utf8_cp(seg + end, seg_len - end, &cp);
+                    if (cp == 0xFFFFFFFFu || !cp_is_letter(cp)) break;
+                    end += l;
+                }
+                out_pos = encode_gpt2_chunk(t, seg + pos, end - pos, out_ids, out_cap, out_pos);
+                if (out_pos < 0) return -1;
+                pos = end;
+                continue;
+            }
+        }
+
+        /* 3. \p{N} (individual digit) */
+        if (cp0 != 0xFFFFFFFFu && cp_is_digit(cp0)) {
+            out_pos = encode_gpt2_chunk(t, seg + pos, l0, out_ids, out_cap, out_pos);
+            if (out_pos < 0) return -1;
+            pos += l0;
+            continue;
+        }
+
+        /* 4.  ?[^\s\p{L}\p{N}]+[\r\n]* */
+        {
+            size_t p = pos;
+            if (cp0 == ' ' && p + 1 < seg_len) {
+                uint32_t cp1 = 0;
+                decode_utf8_cp(seg + p + 1, seg_len - (p + 1), &cp1);
+                if (cp1 == 0xFFFFFFFFu || (!cp_is_ws(cp1) && !cp_is_letter(cp1) && !cp_is_digit(cp1))) {
+                    p += 1;
+                }
+            }
+            if (p < seg_len) {
+                uint32_t cpx = 0;
+                size_t lx = decode_utf8_cp(seg + p, seg_len - p, &cpx);
+                if (cpx == 0xFFFFFFFFu || (!cp_is_ws(cpx) && !cp_is_letter(cpx) && !cp_is_digit(cpx))) {
+                    size_t end = p + lx;
+                    while (end < seg_len) {
+                        uint32_t cp = 0;
+                        size_t l = decode_utf8_cp(seg + end, seg_len - end, &cp);
+                        if (cp != 0xFFFFFFFFu && (cp_is_ws(cp) || cp_is_letter(cp) || cp_is_digit(cp))) break;
+                        end += l;
+                    }
+                    while (end < seg_len && (seg[end] == '\r' || seg[end] == '\n')) end++;
+                    out_pos = encode_gpt2_chunk(t, seg + pos, end - pos, out_ids, out_cap, out_pos);
+                    if (out_pos < 0) return -1;
+                    pos = end;
+                    continue;
+                }
+            }
+        }
+
+        /* 5. \s*[\r\n]+ | 6. \s+(?!\S) | 7. \s+ */
+        if (cp0 != 0xFFFFFFFFu && cp_is_ws(cp0)) {
+            size_t end = pos;
+            size_t last_nl_end = 0;
+            size_t prev_end = pos;
+            while (end < seg_len) {
+                uint32_t cp = 0;
+                size_t l = decode_utf8_cp(seg + end, seg_len - end, &cp);
+                if (cp == 0xFFFFFFFFu || !cp_is_ws(cp)) break;
+                prev_end = end;
+                end += l;
+                if (cp == '\r' || cp == '\n') last_nl_end = end;
+            }
+            if (last_nl_end > pos) {
+                end = last_nl_end;
+            } else if (end < seg_len && prev_end > pos) {
+                /* \s+(?!\S): leave the final whitespace char attached to following token */
+                end = prev_end;
+            }
+            out_pos = encode_gpt2_chunk(t, seg + pos, end - pos, out_ids, out_cap, out_pos);
+            if (out_pos < 0) return -1;
+            pos = end;
+            continue;
+        }
+
+        /* Fallback: single raw byte */
+        out_pos = encode_gpt2_chunk(t, seg + pos, l0, out_ids, out_cap, out_pos);
+        if (out_pos < 0) return -1;
+        pos += l0;
+    }
+    return out_pos;
+}
+
+static int encode_segment(tokenizer_t *t, const uint8_t *seg, size_t seg_len, uint32_t *out_ids, int out_cap, int out_pos) {
+    if (seg_len == 0) return out_pos;
+    if (t->tok_type == BSCT_TOK_GPT2_BPE) {
+        return encode_segment_gpt2(t, seg, seg_len, out_ids, out_cap, out_pos);
+    }
+    tok_scratch_t *sc = &t->scratch;
+
+    /* 1. Replace ASCII ' ' (0x20) with SentencePiece '▁' (E2 96 81). */
+    size_t nlen = 0;
+    for (size_t i = 0; i < seg_len; i++) {
+        if (seg[i] == 0x20u) {
+            if (nlen + 3u > sc->norm_cap) return -1;
+            sc->norm_buf[nlen++] = 0xE2u;
+            sc->norm_buf[nlen++] = 0x96u;
+            sc->norm_buf[nlen++] = 0x81u;
+        } else {
+            if (nlen + 1u > sc->norm_cap) return -1;
+            sc->norm_buf[nlen++] = seg[i];
+        }
+    }
+
+    /* 2. Map UTF-8 codepoints to initial vocab IDs (or byte fallback). */
+    size_t n = 0;
+    size_t i = 0;
+    while (i < nlen) {
+        size_t cl = utf8_char_len(sc->norm_buf + i, nlen - i);
+        uint32_t id = 0;
+        if (tok_find_piece(t, sc->norm_buf + i, cl, &id)) {
+            if (n >= sc->node_cap) return -1;
+            sc->ids[n++] = id;
+        } else {
+            for (size_t b = 0; b < cl; b++) {
+                if (n >= sc->node_cap) return -1;
+                sc->ids[n++] = t->byte_fallback_start + (uint32_t)sc->norm_buf[i + b];
+            }
+        }
+        i += cl;
+    }
+    return bpe_merge_nodes(t, n, out_ids, out_cap, out_pos);
 }
 
 int tok_encode(tokenizer_t *t, const char *text, size_t text_len, uint32_t *out_ids, int out_cap) {
@@ -555,6 +799,24 @@ size_t tok_decode_token(
         return pos < out_cap ? pos : out_cap - 1;
     }
 
+    if (t->tok_type == BSCT_TOK_GPT2_BPE) {
+        uint16_t i = 0;
+        while (i < pc->len) {
+            uint32_t cp = 0;
+            size_t cl = decode_utf8_cp(pc->bytes + i, pc->len - i, &cp);
+            if (cp < 0x144u && t->u2b_valid[cp]) {
+                pos = emit_byte(t->u2b[cp], st, out, pos, out_cap);
+            } else {
+                for (size_t k = 0; k < cl; k++) {
+                    pos = emit_byte(pc->bytes[i + k], st, out, pos, out_cap);
+                }
+            }
+            i = (uint16_t)(i + cl);
+        }
+        out[pos < out_cap ? pos : out_cap - 1] = '\0';
+        return pos < out_cap ? pos : out_cap - 1;
+    }
+
     if (id >= t->byte_fallback_start && id < t->byte_fallback_start + 256u) {
         uint8_t raw_b = (uint8_t)(id - t->byte_fallback_start);
         pos = emit_byte(raw_b, st, out, pos, out_cap);
@@ -607,11 +869,35 @@ size_t tok_decode_ids(
 
 int tok_piece_to_ascii_bytes(const tokenizer_t *t, uint32_t id, uint8_t *out, int out_cap) {
     if (!t || id >= t->num_tokens || !out || out_cap <= 0) return -1;
+    const tok_piece_t *pc = &t->pieces[id];
+    if (t->tok_type == BSCT_TOK_GPT2_BPE) {
+        if (pc->flags & 1u) {
+            if ((int)pc->len > out_cap) return -1;
+            memcpy(out, pc->bytes, pc->len);
+            return (int)pc->len;
+        }
+        int pos = 0;
+        uint16_t i = 0;
+        while (i < pc->len) {
+            uint32_t cp = 0;
+            size_t cl = decode_utf8_cp(pc->bytes + i, pc->len - i, &cp);
+            if (cp < 0x144u && t->u2b_valid[cp]) {
+                if (pos >= out_cap) return -1;
+                out[pos++] = t->u2b[cp];
+            } else {
+                for (size_t k = 0; k < cl; k++) {
+                    if (pos >= out_cap) return -1;
+                    out[pos++] = pc->bytes[i + k];
+                }
+            }
+            i = (uint16_t)(i + cl);
+        }
+        return pos;
+    }
     if (id >= t->byte_fallback_start && id < t->byte_fallback_start + 256u) {
         out[0] = (uint8_t)(id - t->byte_fallback_start);
         return 1;
     }
-    const tok_piece_t *pc = &t->pieces[id];
     int pos = 0;
     for (uint16_t i = 0; i < pc->len; i++) {
         if (i + 2u < pc->len && pc->bytes[i] == 0xE2u && pc->bytes[i + 1u] == 0x96u && pc->bytes[i + 2u] == 0x81u) {

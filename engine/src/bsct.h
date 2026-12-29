@@ -6,8 +6,18 @@
 
 #define BSCT_MAGIC "BSCT"
 #define BSCT_VERSION 1u
+#define BSCT_VERSION_V2 2u
 #define BSCT_HEADER_SIZE 512u
 #define BSCT_ALIGN 64u
+
+#define BSCT_ARCH_GEMMA3 0u
+#define BSCT_ARCH_QWEN3  1u
+
+#define BSCT_KV_FP16 0u
+#define BSCT_KV_Q8_0 1u
+
+#define BSCT_TOK_GEMMA_SP 0u
+#define BSCT_TOK_GPT2_BPE 1u
 
 #define BSCT_QUANT_Q4_0_TILE 1u
 #define BSCT_QUANT_I2_TILE   2u
@@ -21,6 +31,7 @@
 #define BSCT_Q8_BLOCK_BYTES 34u /* 2B fp16 scale + 32B int8 values */
 
 #define BSCT_MAX_LAYERS 64u
+#define BISCUIT_MAX_LAYERS 32u
 
 typedef struct {
     char     magic[4];
@@ -58,10 +69,28 @@ typedef struct {
     uint64_t weights_offset;
     uint64_t total_bytes;
     char     model_name[64];
-    uint8_t  reserved[296];
+    /* BSCT v2 fields inside the original 296-byte reserved tail (offset 0xD8) */
+    uint32_t arch_type;      /* 0 = BSCT_ARCH_GEMMA3, 1 = BSCT_ARCH_QWEN3 */
+    uint32_t kv_quant;       /* 0 = BSCT_KV_FP16, 1 = BSCT_KV_Q8_0 */
+    uint32_t tok_type;       /* 0 = BSCT_TOK_GEMMA_SP, 1 = BSCT_TOK_GPT2_BPE */
+    uint32_t im_start_id;
+    uint32_t im_end_id;
+    uint32_t think_start_id;
+    uint32_t think_end_id;
+    uint32_t tc_start_id;
+    uint32_t tc_end_id;
+    uint32_t tr_start_id;
+    uint32_t tr_end_id;
+    uint8_t  reserved_v2[252];
 } bsct_header_t;
 
 _Static_assert(sizeof(bsct_header_t) == 512, "bsct_header_t must be 512 bytes");
+_Static_assert(offsetof(bsct_header_t, model_name) == 0x98, "model_name offset must remain 0x98");
+_Static_assert(offsetof(bsct_header_t, arch_type) == 0xD8, "arch_type offset must be 0xD8");
+_Static_assert(offsetof(bsct_header_t, kv_quant) == 0xDC, "kv_quant offset must be 0xDC");
+_Static_assert(offsetof(bsct_header_t, tok_type) == 0xE0, "tok_type offset must be 0xE0");
+_Static_assert(offsetof(bsct_header_t, tr_end_id) == 0x100, "tr_end_id offset must be 0x100");
+_Static_assert(offsetof(bsct_header_t, reserved_v2) == 0x104, "reserved_v2 offset must be 0x104");
 
 typedef struct {
     const float   *input_layernorm;
@@ -102,8 +131,10 @@ uint16_t bsct_f32_to_f16(float x);
 
 size_t bsct_matrix_bytes(uint32_t quant, uint32_t N, uint32_t K);
 const char *bsct_quant_name(uint32_t quant);
+const char *bsct_arch_name(uint32_t arch);
+const char *bsct_kv_quant_name(uint32_t kv_quant);
 
-/* Load and strictly validate a BSCT v1 file using read-only mmap. */
+/* Load and strictly validate a BSCT v1 or v2 file using read-only mmap. */
 int  bsct_load(bsct_model_t *m, const char *path, char *err_buf, size_t err_cap);
 void bsct_close(bsct_model_t *m);
 

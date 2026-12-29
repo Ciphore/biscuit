@@ -1626,6 +1626,34 @@ class TestStage5GrpoMicroBatchAndResume(unittest.TestCase):
             self.assertFalse(_stage_complete(w, "5"))
             self.assertFalse(_stage_complete(w, "6"))
 
+    def test_build_parity_fixture_uses_skip_special_kwarg(self) -> None:
+        src = (Path(__file__).parent / "distill_qat_grpo.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        fn = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "_build_parity_fixture"
+        )
+        decode_calls = [
+            node
+            for node in ast.walk(fn)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "decode"
+        ]
+        self.assertGreaterEqual(len(decode_calls), 1)
+        for call in decode_calls:
+            kw_names = {kw.arg for kw in call.keywords}
+            self.assertNotIn("skip_special_tokens", kw_names)
+            self.assertIn("skip_special", kw_names)
+
+        # Also verify BsctBpeTokenizer.decode accepts skip_special=False and rejects skip_special_tokens
+        tok = BsctBpeTokenizer.from_bsct(FIXTURE_PATH)
+        out = tok.decode([2, 106], skip_special=False)
+        self.assertEqual(out, f"{TOK_BOS}{TOK_EOT}")
+        with self.assertRaises(TypeError):
+            tok.decode([2, 106], skip_special_tokens=False)  # type: ignore[call-arg]
+
 
 if __name__ == "__main__":
     unittest.main()

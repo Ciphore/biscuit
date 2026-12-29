@@ -99,6 +99,22 @@ const char *bsct_quant_name(uint32_t quant) {
     }
 }
 
+const char *bsct_arch_name(uint32_t arch) {
+    switch (arch) {
+        case BSCT_ARCH_GEMMA3: return "gemma3";
+        case BSCT_ARCH_QWEN3:  return "qwen3";
+        default:               return "unknown";
+    }
+}
+
+const char *bsct_kv_quant_name(uint32_t kv_quant) {
+    switch (kv_quant) {
+        case BSCT_KV_FP16: return "fp16";
+        case BSCT_KV_Q8_0: return "q8_0";
+        default:           return "unknown";
+    }
+}
+
 size_t bsct_matrix_bytes(uint32_t quant, uint32_t N, uint32_t K) {
     switch (quant) {
         case BSCT_QUANT_Q4_0_TILE:
@@ -173,16 +189,44 @@ int bsct_load(bsct_model_t *m, const char *path, char *err_buf, size_t err_cap) 
     m->map_size = fsz;
 
     memcpy(&m->header, m->map_base, sizeof(bsct_header_t));
-    const bsct_header_t *h = &m->header;
+    bsct_header_t *h = &m->header;
 
     if (memcmp(h->magic, BSCT_MAGIC, 4) != 0) {
         bsct_close(m);
         set_err(err_buf, err_cap, "bad BSCT magic");
         return -1;
     }
-    if (h->version != BSCT_VERSION) {
+    if (h->version != BSCT_VERSION && h->version != BSCT_VERSION_V2) {
         bsct_close(m);
         set_err(err_buf, err_cap, "unsupported BSCT version");
+        return -1;
+    }
+    if (h->version == BSCT_VERSION) {
+        h->arch_type = BSCT_ARCH_GEMMA3;
+        h->kv_quant = BSCT_KV_FP16;
+        h->tok_type = BSCT_TOK_GEMMA_SP;
+        h->im_start_id = 0;
+        h->im_end_id = 0;
+        h->think_start_id = 0;
+        h->think_end_id = 0;
+        h->tc_start_id = 0;
+        h->tc_end_id = 0;
+        h->tr_start_id = 0;
+        h->tr_end_id = 0;
+    }
+    if (h->arch_type != BSCT_ARCH_GEMMA3 && h->arch_type != BSCT_ARCH_QWEN3) {
+        bsct_close(m);
+        set_err(err_buf, err_cap, "unsupported BSCT arch_type");
+        return -1;
+    }
+    if (h->kv_quant != BSCT_KV_FP16 && h->kv_quant != BSCT_KV_Q8_0) {
+        bsct_close(m);
+        set_err(err_buf, err_cap, "unsupported BSCT kv_quant");
+        return -1;
+    }
+    if (h->tok_type != BSCT_TOK_GEMMA_SP && h->tok_type != BSCT_TOK_GPT2_BPE) {
+        bsct_close(m);
+        set_err(err_buf, err_cap, "unsupported BSCT tok_type");
         return -1;
     }
     if (h->total_bytes != (uint64_t)fsz) {
@@ -210,10 +254,23 @@ int bsct_load(bsct_model_t *m, const char *path, char *err_buf, size_t err_cap) 
         set_err(err_buf, err_cap, "head_dim must be positive even");
         return -1;
     }
-    if (h->sliding_window == 0 || h->sliding_window_pattern == 0 || h->max_seq_len < h->sliding_window) {
+    if (h->kv_quant == BSCT_KV_Q8_0 && (h->head_dim % 32u) != 0) {
         bsct_close(m);
-        set_err(err_buf, err_cap, "invalid sliding window or max_seq_len");
+        set_err(err_buf, err_cap, "head_dim must be a multiple of 32 for Q8_0 KV cache");
         return -1;
+    }
+    if (h->arch_type == BSCT_ARCH_GEMMA3) {
+        if (h->sliding_window == 0 || h->sliding_window_pattern == 0 || h->max_seq_len < h->sliding_window) {
+            bsct_close(m);
+            set_err(err_buf, err_cap, "invalid sliding window or max_seq_len");
+            return -1;
+        }
+    } else {
+        if (h->max_seq_len == 0) {
+            bsct_close(m);
+            set_err(err_buf, err_cap, "invalid max_seq_len");
+            return -1;
+        }
     }
     if (h->body_quant != BSCT_QUANT_Q4_0_TILE && h->body_quant != BSCT_QUANT_I2_TILE) {
         bsct_close(m);
@@ -229,6 +286,9 @@ int bsct_load(bsct_model_t *m, const char *path, char *err_buf, size_t err_cap) 
         bsct_close(m);
         set_err(err_buf, err_cap, "unsupported act_quant_default");
         return -1;
+    }
+    if (h->arch_type == BSCT_ARCH_QWEN3 && (!isfinite(h->rope_local_theta) || h->rope_local_theta <= 0.0f)) {
+        h->rope_local_theta = h->rope_global_theta;
     }
     if (!isfinite(h->rope_local_theta) || h->rope_local_theta <= 0.0f ||
         !isfinite(h->rope_global_theta) || h->rope_global_theta <= 0.0f ||
@@ -277,10 +337,9 @@ int bsct_load(bsct_model_t *m, const char *path, char *err_buf, size_t err_cap) 
     uint64_t cursor = h->weights_offset;
     size_t embed_b = bsct_matrix_bytes(h->lm_head_quant, h->vocab_size, h->hidden_size);
     m->embed_tokens = take_tensor(m->map_base, h->total_bytes, &cursor, embed_b);
-    m->final_norm = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->hidden_size * 4ULL);
-    if (!m->embed_tokens || !m->final_norm) {
+    if (!m->embed_tokens) {
         bsct_close(m);
-        set_err(err_buf, err_cap, "truncated embed_tokens or final_norm");
+        set_err(err_buf, err_cap, "truncated embed_tokens");
         return -1;
     }
     m->lm_head_bytes = embed_b;
@@ -290,27 +349,63 @@ int bsct_load(bsct_model_t *m, const char *path, char *err_buf, size_t err_cap) 
     size_t gu_b   = bsct_matrix_bytes(h->body_quant, gu_dim, h->hidden_size);
     size_t down_b = bsct_matrix_bytes(h->body_quant, h->hidden_size, h->intermediate_size);
 
-    for (uint32_t l = 0; l < h->num_layers; l++) {
-        bsct_layer_t *ly = &m->layers[l];
-        ly->input_layernorm           = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->hidden_size * 4ULL);
-        ly->q_norm                    = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->head_dim * 4ULL);
-        ly->k_norm                    = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->head_dim * 4ULL);
-        ly->post_attention_layernorm  = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->hidden_size * 4ULL);
-        ly->pre_feedforward_layernorm = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->hidden_size * 4ULL);
-        ly->post_feedforward_layernorm= (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->hidden_size * 4ULL);
-        ly->qkv_proj                  = take_tensor(m->map_base, h->total_bytes, &cursor, qkv_b);
-        ly->o_proj                    = take_tensor(m->map_base, h->total_bytes, &cursor, o_b);
-        ly->gate_up_proj              = take_tensor(m->map_base, h->total_bytes, &cursor, gu_b);
-        ly->down_proj                 = take_tensor(m->map_base, h->total_bytes, &cursor, down_b);
-        if (!ly->input_layernorm || !ly->q_norm || !ly->k_norm ||
-            !ly->post_attention_layernorm || !ly->pre_feedforward_layernorm ||
-            !ly->post_feedforward_layernorm || !ly->qkv_proj || !ly->o_proj ||
-            !ly->gate_up_proj || !ly->down_proj) {
+    if (h->arch_type == BSCT_ARCH_QWEN3) {
+        for (uint32_t l = 0; l < h->num_layers; l++) {
+            bsct_layer_t *ly = &m->layers[l];
+            ly->input_layernorm            = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->hidden_size * 4ULL);
+            ly->q_norm                     = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->head_dim * 4ULL);
+            ly->k_norm                     = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->head_dim * 4ULL);
+            ly->qkv_proj                   = take_tensor(m->map_base, h->total_bytes, &cursor, qkv_b);
+            ly->o_proj                     = take_tensor(m->map_base, h->total_bytes, &cursor, o_b);
+            ly->post_attention_layernorm   = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->hidden_size * 4ULL);
+            ly->pre_feedforward_layernorm  = NULL;
+            ly->post_feedforward_layernorm = NULL;
+            ly->gate_up_proj               = take_tensor(m->map_base, h->total_bytes, &cursor, gu_b);
+            ly->down_proj                  = take_tensor(m->map_base, h->total_bytes, &cursor, down_b);
+            if (!ly->input_layernorm || !ly->q_norm || !ly->k_norm ||
+                !ly->qkv_proj || !ly->o_proj || !ly->post_attention_layernorm ||
+                !ly->gate_up_proj || !ly->down_proj) {
+                bsct_close(m);
+                set_err(err_buf, err_cap, "truncated Qwen3 layer tensors");
+                return -1;
+            }
+            m->body_bytes += qkv_b + o_b + gu_b + down_b;
+        }
+        m->final_norm = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->hidden_size * 4ULL);
+        if (!m->final_norm) {
             bsct_close(m);
-            set_err(err_buf, err_cap, "truncated layer tensors");
+            set_err(err_buf, err_cap, "truncated Qwen3 final_norm");
             return -1;
         }
-        m->body_bytes += qkv_b + o_b + gu_b + down_b;
+    } else {
+        m->final_norm = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->hidden_size * 4ULL);
+        if (!m->final_norm) {
+            bsct_close(m);
+            set_err(err_buf, err_cap, "truncated final_norm");
+            return -1;
+        }
+        for (uint32_t l = 0; l < h->num_layers; l++) {
+            bsct_layer_t *ly = &m->layers[l];
+            ly->input_layernorm           = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->hidden_size * 4ULL);
+            ly->q_norm                    = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->head_dim * 4ULL);
+            ly->k_norm                    = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->head_dim * 4ULL);
+            ly->post_attention_layernorm  = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->hidden_size * 4ULL);
+            ly->pre_feedforward_layernorm = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->hidden_size * 4ULL);
+            ly->post_feedforward_layernorm= (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->hidden_size * 4ULL);
+            ly->qkv_proj                  = take_tensor(m->map_base, h->total_bytes, &cursor, qkv_b);
+            ly->o_proj                    = take_tensor(m->map_base, h->total_bytes, &cursor, o_b);
+            ly->gate_up_proj              = take_tensor(m->map_base, h->total_bytes, &cursor, gu_b);
+            ly->down_proj                 = take_tensor(m->map_base, h->total_bytes, &cursor, down_b);
+            if (!ly->input_layernorm || !ly->q_norm || !ly->k_norm ||
+                !ly->post_attention_layernorm || !ly->pre_feedforward_layernorm ||
+                !ly->post_feedforward_layernorm || !ly->qkv_proj || !ly->o_proj ||
+                !ly->gate_up_proj || !ly->down_proj) {
+                bsct_close(m);
+                set_err(err_buf, err_cap, "truncated layer tensors");
+                return -1;
+            }
+            m->body_bytes += qkv_b + o_b + gu_b + down_b;
+        }
     }
 
     return 0;

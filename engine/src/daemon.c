@@ -414,6 +414,18 @@ static void emit_token_event(daemon_state_t *d, const biscuit_token_event_t *te)
     pthread_mutex_unlock(&d->lock);
 }
 
+static int feed_text_kv(biscuit_engine_t *e, const char *txt) {
+    uint32_t ids[64];
+    int n = tok_encode(&e->tok, txt, strlen(txt), ids, 64);
+    if (n <= 0) return 0;
+    for (int i = 0; i < n; i++) {
+        if (e->cur_pos >= e->model.header.max_seq_len) return -1;
+        if (engine_forward_token(e, ids[i], e->cur_pos, 0, NULL, NULL, NULL) != 0) return -1;
+        e->cur_pos++;
+    }
+    return n;
+}
+
 /* Dedicated generation thread (keeps HTTP/Unix control thread <0.5 ms!) */
 static int run_turn_gen_timed(
     daemon_state_t *d,
@@ -423,12 +435,18 @@ static int run_turn_gen_timed(
     uint64_t last_ins,
     char *out_text,
     size_t out_cap,
-    int *out_tokens
+    int *out_tokens,
+    uint32_t *out_stop_id,
+    int *out_cancelled
 ) {
     biscuit_engine_t *e = d->engine;
     const bsct_header_t *h = &e->model.header;
+    int is_qwen3 = (h->arch_type == BSCT_ARCH_QWEN3);
     size_t tpos = 0;
     int emitted = 0;
+    int cancelled = 0;
+    if (out_stop_id) *out_stop_id = UINT32_MAX;
+    if (out_cancelled) *out_cancelled = 0;
     out_text[0] = '\0';
     tok_utf8_reset(&e->utf8_st);
     fsm_reset(&e->fsm);
@@ -436,11 +454,11 @@ static int run_turn_gen_timed(
     pool_begin_burst(&e->pool);
     int led_step = 0;
     for (int step = 0; step < gcfg->max_tokens; step++) {
-        if (g_stop) break;
+        if (g_stop) { cancelled = 1; break; }
         pthread_mutex_lock(&d->lock);
         int cancel = d->cancel_gen;
         pthread_mutex_unlock(&d->lock);
-        if (cancel) break;
+        if (cancel) { cancelled = 1; break; }
 
         biscuit_token_event_t te;
         uint32_t next_id = engine_sample_next(e, gcfg, last_ms, last_cyc, last_ins, &te);
@@ -457,8 +475,17 @@ static int run_turn_gen_timed(
         int phase = (led_step++ * 18) % 320;
         set_mute_led(20 + (phase <= 160 ? phase : 320 - phase));
 
-        if (next_id == h->eos_id || next_id == h->eot_id || next_id == h->efc_id ||
-            (gcfg->fsm_enabled && fsm_should_stop(&e->fsm))) {
+        int is_stop = (next_id == h->eos_id || next_id == h->eot_id || next_id == h->efc_id ||
+                       (is_qwen3 && (next_id == h->im_end_id || next_id == h->tc_end_id)) ||
+                       (gcfg->fsm_enabled && fsm_should_stop(&e->fsm)));
+        if (is_stop) {
+            /* ALWAYS store the stop token in KV cache so turn boundaries stay aligned! */
+            if (e->cur_pos < h->max_seq_len) {
+                if (engine_forward_token(e, next_id, e->cur_pos, 0, NULL, NULL, NULL) == 0) {
+                    e->cur_pos++;
+                }
+            }
+            if (out_stop_id) *out_stop_id = next_id;
             break;
         }
         if (e->cur_pos + 1 >= h->max_seq_len) break;
@@ -474,11 +501,13 @@ static int run_turn_gen_timed(
             pthread_mutex_unlock(&d->lock);
         }
 
-        if (engine_forward_token(e, next_id, e->cur_pos, 1, &last_ms, &last_cyc, &last_ins) != 0) break;
+        int want_logits = (step + 1 < gcfg->max_tokens) ? 1 : 0;
+        if (engine_forward_token(e, next_id, e->cur_pos, want_logits, &last_ms, &last_cyc, &last_ins) != 0) break;
         e->cur_pos++;
     }
     pool_end_burst(&e->pool);
     if (out_tokens) *out_tokens = emitted;
+    if (out_cancelled) *out_cancelled = cancelled;
     return (int)tpos;
 }
 
@@ -549,8 +578,18 @@ static void *gen_thread_entry(void *arg) {
         append_event_locked(d, pev);
         pthread_mutex_unlock(&d->lock);
 
-        char turn_str[768];
-        snprintf(turn_str, sizeof(turn_str), "<start_of_turn>user\n%s<end_of_turn>\n<start_of_turn>model\n", prompt);
+        const bsct_header_t *h = &e->model.header;
+        int is_qwen3 = (h->arch_type == BSCT_ARCH_QWEN3);
+        char turn_str[1024];
+        if (is_qwen3) {
+            snprintf(turn_str, sizeof(turn_str),
+                     "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+                     prompt);
+        } else {
+            snprintf(turn_str, sizeof(turn_str),
+                     "<start_of_turn>user\n%s<end_of_turn>\n<start_of_turn>model\n",
+                     prompt);
+        }
         int ntok = tok_encode(&e->tok, turn_str, strlen(turn_str), tok_buf, 1024);
         if (ntok <= 0) ntok = 0;
 
@@ -583,10 +622,23 @@ static void *gen_thread_entry(void *arg) {
 
         for (int round = 0; round < 3; round++) {
             int rtoks = 0;
-            run_turn_gen_timed(d, &gcfg, pre_ms, pre_cyc, pre_ins, gen_text, sizeof(gen_text), &rtoks);
+            uint32_t stop_id = UINT32_MAX;
+            int cancelled = 0;
+            run_turn_gen_timed(d, &gcfg, pre_ms, pre_cyc, pre_ins, gen_text, sizeof(gen_text), &rtoks, &stop_id, &cancelled);
             total_toks += rtoks;
 
-            if (g_stop || !strstr(gen_text, "<start_function_call>")) break;
+            if (g_stop || cancelled) break;
+
+            int has_tool = is_qwen3
+                ? (strstr(gen_text, "<tool_call>") != NULL)
+                : (strstr(gen_text, "<start_function_call>") != NULL);
+            if (!has_tool) {
+                /* Feed trailing '\n' turn separator so Turn 2 matches exact training format. */
+                pool_begin_burst(&e->pool);
+                feed_text_kv(e, "\n");
+                pool_end_burst(&e->pool);
+                break;
+            }
 
             parsed_tool_call_t call;
             if (tool_parse_call(gen_text, &call) != 0) {
@@ -608,8 +660,8 @@ static void *gen_thread_entry(void *arg) {
             append_event_locked(d, cev);
             pthread_mutex_unlock(&d->lock);
 
-            char fg_resp[1024], json_resp[512];
-            int ok_rc = tool_execute(&call, d->cfg.blood_addr, fg_resp, sizeof(fg_resp), json_resp, sizeof(json_resp));
+            char tool_resp[2048], json_resp[768];
+            int ok_rc = tool_execute_for_arch(&call, d->cfg.blood_addr, h->arch_type, tool_resp, sizeof(tool_resp), json_resp, sizeof(json_resp));
             char rev[DAEMON_EVENT_JSON - 64];
             snprintf(rev, sizeof(rev), "\"type\":\"tool_response\",\"name\":\"%s\",\"ok\":%s,\"result\":%s",
                      call.name, ok_rc == 0 ? "true" : "false", json_resp[0] ? json_resp : "{}");
@@ -617,8 +669,20 @@ static void *gen_thread_entry(void *arg) {
             append_event_locked(d, rev);
             pthread_mutex_unlock(&d->lock);
 
-            /* Prefill tool response (NO extra <start_of_turn>model\n per FunctionGemma contract) */
-            int rnt = tok_encode(&e->tok, fg_resp, strlen(fg_resp), tok_buf, 1024);
+            /* For Qwen3 tool calls, feed <|im_end|>\n after </tool_call> before tool_response turn. */
+            if (is_qwen3) {
+                pool_begin_burst(&e->pool);
+                if (stop_id != h->im_end_id && e->cur_pos < h->max_seq_len) {
+                    if (engine_forward_token(e, h->im_end_id, e->cur_pos, 0, NULL, NULL, NULL) == 0) {
+                        e->cur_pos++;
+                    }
+                }
+                feed_text_kv(e, "\n");
+                pool_end_burst(&e->pool);
+            }
+
+            /* Prefill tool response */
+            int rnt = tok_encode(&e->tok, tool_resp, strlen(tool_resp), tok_buf, 1024);
             if (rnt <= 0 || e->cur_pos + (uint32_t)rnt + 8u >= e->model.header.max_seq_len) break;
             pool_begin_burst(&e->pool);
             for (int i = 0; i < rnt; i++) {
@@ -730,7 +794,7 @@ static int format_status_json_locked(
         "{\"seq\":%llu,\"generating\":%s,\"thermal_cooldown\":%s,"
         "\"act_mode\":\"%s\",\"fsm_enabled\":%s,\"spectators\":%d,"
         "\"queue_len\":%d,\"has_active\":%s,"
-        "\"model\":{\"name\":\"%s\",\"vocab_size\":%u,\"layers\":%u,"
+        "\"model\":{\"name\":\"%s\",\"arch\":\"%s\",\"kv_quant\":\"%s\",\"vocab_size\":%u,\"layers\":%u,"
         "\"body_quant\":\"%s\",\"lm_head_quant\":\"%s\",\"prefix_len\":%u,\"max_seq_len\":%u},"
         "\"vitals\":{\"cpu_c\":%.1f,\"soc_c\":%.1f,\"ram_free_mib\":%d,\"ram_total_mib\":%d}",
         (unsigned long long)d->next_seq,
@@ -741,7 +805,7 @@ static int format_status_json_locked(
         count_spectators_locked(d, now_ms),
         d->queue_len,
         d->active_hash[0] ? "true" : "false",
-        h->model_name, h->vocab_size, h->num_layers,
+        h->model_name, bsct_arch_name(h->arch_type), bsct_kv_quant_name(h->kv_quant), h->vocab_size, h->num_layers,
         bsct_quant_name(h->body_quant), bsct_quant_name(h->lm_head_quant),
         d->engine->prefix_len, h->max_seq_len,
         d->cpu_c, d->soc_c, d->ram_free_mib, d->ram_total_mib
@@ -1043,7 +1107,7 @@ static int handle_http_request(daemon_state_t *d, int fd, const char *raw, sse_c
             resp, sizeof(resp),
             "{\"seq\":%llu,\"generating\":%s,\"thermal_cooldown\":%s,"
             "\"act_mode\":\"%s\",\"fsm_enabled\":%s,\"spectators\":%d,"
-            "\"model\":{\"name\":\"%s\",\"vocab_size\":%u,\"layers\":%u,"
+            "\"model\":{\"name\":\"%s\",\"arch\":\"%s\",\"kv_quant\":\"%s\",\"vocab_size\":%u,\"layers\":%u,"
             "\"body_quant\":\"%s\",\"lm_head_quant\":\"%s\",\"prefix_len\":%u,\"max_seq_len\":%u},"
             "\"vitals\":{\"cpu_c\":%.1f,\"soc_c\":%.1f,\"ram_free_mib\":%d,\"ram_total_mib\":%d},"
             "\"lease\":{\"you_are_active\":%s,\"you_are_queued\":%s,\"queue_position\":%d,"
@@ -1055,7 +1119,7 @@ static int handle_http_request(daemon_state_t *d, int fd, const char *raw, sse_c
             d->act_mode == BSCT_ACT_Q5 ? "q5" : "q8",
             d->fsm_enabled ? "true" : "false",
             count_spectators_locked(d, now_ms),
-            h->model_name, h->vocab_size, h->num_layers,
+            h->model_name, bsct_arch_name(h->arch_type), bsct_kv_quant_name(h->kv_quant), h->vocab_size, h->num_layers,
             bsct_quant_name(h->body_quant), bsct_quant_name(h->lm_head_quant),
             d->engine->prefix_len, h->max_seq_len,
             d->cpu_c, d->soc_c, d->ram_free_mib, d->ram_total_mib,
@@ -1341,7 +1405,7 @@ int biscuit_daemon_run(biscuit_engine_t *engine, const biscuit_daemon_cfg_t *cfg
         int ni = nice(10);
         (void)ni;
         struct rlimit rl;
-        rl.rlim_cur = rl.rlim_max = 256ULL * 1024ULL * 1024ULL;
+        rl.rlim_cur = rl.rlim_max = 448ULL * 1024ULL * 1024ULL;
         setrlimit(RLIMIT_AS, &rl);
 #endif
     }

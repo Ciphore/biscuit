@@ -1,0 +1,21 @@
+{
+  "orig_vocab_size": 151669,
+  "new_vocab_size": 32768,
+  "orig_merges": 151387,
+  "new_merges": 32503,
+  "special_token_map": {
+    "<|endoftext|>": 32759,
+    "<|im_start|>": 32760,
+    "<|im_end|>": 32761,
+    "<tool_call>": 32762,
+    "</tool_call>": 32763,
+    "<tool_response>": 32764,
+    "</tool_response>": 32765,
+    "<think>": 32766,
+    "</think>": 32767
+  },
+  "output_dir": "/content/biscuit-v2/stage1_pruned",
+  "total_params": 474021888,
+  "parity_checked": 106,
+  "parity_mismatches": 0
+}

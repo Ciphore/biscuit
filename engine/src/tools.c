@@ -24,6 +24,9 @@
 #define TOK_EFR "<end_function_response>"
 #define TOK_ESC "<escape>"
 
+#define TOK_TC_START "<tool_call>"
+#define TOK_TC_END   "</tool_call>"
+
 /* -------------------------------------------------------------------------
  * Minimal JSON escaping & lookup helpers (zero heap allocation!)
  * ------------------------------------------------------------------------- */
@@ -147,6 +150,238 @@ static void skip_ws(const char **p) {
     while (**p == ' ' || **p == '\t' || **p == '\r' || **p == '\n') (*p)++;
 }
 
+static int json_parse_string_adv(const char **pp, char *out, size_t out_cap) {
+    const char *p = *pp;
+    if (*p != '"') return -1;
+    p++;
+    size_t w = 0;
+    while (*p && *p != '"') {
+        if ((unsigned char)*p < 0x20u) return -1;
+        if (*p == '\\') {
+            p++;
+            if (!*p) return -1;
+            char c = *p;
+            if (c == 'n') c = '\n';
+            else if (c == 'r') c = '\r';
+            else if (c == 't') c = '\t';
+            else if (c == 'b') c = '\b';
+            else if (c == 'f') c = '\f';
+            else if (c == '"' || c == '\\' || c == '/') { /* keep literal */ }
+            else if (c == 'u' && isxdigit((unsigned char)p[1]) && isxdigit((unsigned char)p[2]) &&
+                     isxdigit((unsigned char)p[3]) && isxdigit((unsigned char)p[4])) {
+                char hex[5] = {p[1], p[2], p[3], p[4], 0};
+                unsigned long cp = strtoul(hex, NULL, 16);
+                p += 5;
+                if (cp < 0x80u) {
+                    if (w + 1 < out_cap) out[w++] = (char)cp;
+                } else if (cp < 0x800u) {
+                    if (w + 2 < out_cap) {
+                        out[w++] = (char)(0xC0u | (cp >> 6));
+                        out[w++] = (char)(0x80u | (cp & 0x3Fu));
+                    }
+                } else {
+                    if (w + 3 < out_cap) {
+                        out[w++] = (char)(0xE0u | (cp >> 12));
+                        out[w++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+                        out[w++] = (char)(0x80u | (cp & 0x3Fu));
+                    }
+                }
+                continue;
+            } else {
+                return -1;
+            }
+            if (w + 1 < out_cap) out[w++] = c;
+            p++;
+        } else {
+            if (w + 1 < out_cap) out[w++] = *p;
+            p++;
+        }
+    }
+    if (*p != '"') return -1;
+    out[w] = '\0';
+    *pp = p + 1;
+    return 0;
+}
+
+static int tool_parse_qwen3_call(const char *s, parsed_tool_call_t *out) {
+    s += strlen(TOK_TC_START);
+    const char *e = strstr(s, TOK_TC_END);
+    if (!e) {
+        snprintf(out->error, sizeof(out->error), "unclosed <tool_call>");
+        return -1;
+    }
+    const char *nested = strstr(s, TOK_TC_START);
+    if (nested && nested < e) {
+        snprintf(out->error, sizeof(out->error), "nested <tool_call>");
+        return -1;
+    }
+    size_t inner_len = (size_t)(e - s);
+    char inner[1024];
+    if (inner_len >= sizeof(inner)) {
+        snprintf(out->error, sizeof(out->error), "tool_call block too large");
+        return -1;
+    }
+    memcpy(inner, s, inner_len);
+    inner[inner_len] = '\0';
+
+    const char *p = inner;
+    skip_ws(&p);
+    if (*p != '{') {
+        snprintf(out->error, sizeof(out->error), "expected '{' inside <tool_call>");
+        return -1;
+    }
+    p++;
+    int saw_name = 0, saw_args = 0;
+    skip_ws(&p);
+    if (*p == '}') {
+        snprintf(out->error, sizeof(out->error), "missing name/arguments in <tool_call>");
+        return -1;
+    }
+    for (;;) {
+        skip_ws(&p);
+        char topk[32];
+        if (json_parse_string_adv(&p, topk, sizeof(topk)) != 0) {
+            snprintf(out->error, sizeof(out->error), "expected top-level JSON key");
+            return -1;
+        }
+        skip_ws(&p);
+        if (*p != ':') {
+            snprintf(out->error, sizeof(out->error), "expected ':' after top-level key");
+            return -1;
+        }
+        p++;
+        skip_ws(&p);
+        if (strcmp(topk, "name") == 0) {
+            if (saw_name) {
+                snprintf(out->error, sizeof(out->error), "duplicate 'name' key");
+                return -1;
+            }
+            if (json_parse_string_adv(&p, out->name, sizeof(out->name)) != 0 || !out->name[0]) {
+                snprintf(out->error, sizeof(out->error), "invalid tool name string");
+                return -1;
+            }
+            saw_name = 1;
+        } else if (strcmp(topk, "arguments") == 0) {
+            if (saw_args) {
+                snprintf(out->error, sizeof(out->error), "duplicate 'arguments' key");
+                return -1;
+            }
+            if (*p != '{') {
+                snprintf(out->error, sizeof(out->error), "expected '{' for arguments");
+                return -1;
+            }
+            p++;
+            skip_ws(&p);
+            if (*p == '}') {
+                p++;
+            } else {
+                for (;;) {
+                    skip_ws(&p);
+                    if (out->num_args >= TOOL_MAX_ARGS) {
+                        snprintf(out->error, sizeof(out->error), "too many arguments");
+                        return -1;
+                    }
+                    tool_arg_t *arg = &out->args[out->num_args];
+                    memset(arg, 0, sizeof(*arg));
+                    if (json_parse_string_adv(&p, arg->key, sizeof(arg->key)) != 0 || !arg->key[0]) {
+                        snprintf(out->error, sizeof(out->error), "invalid argument key");
+                        return -1;
+                    }
+                    for (int i = 0; i < out->num_args; i++) {
+                        if (strcmp(out->args[i].key, arg->key) == 0) {
+                            snprintf(out->error, sizeof(out->error), "duplicate key '%s'", arg->key);
+                            return -1;
+                        }
+                    }
+                    skip_ws(&p);
+                    if (*p != ':') {
+                        snprintf(out->error, sizeof(out->error), "expected ':' after argument key");
+                        return -1;
+                    }
+                    p++;
+                    skip_ws(&p);
+                    if (*p == '"') {
+                        if (json_parse_string_adv(&p, arg->str_val, sizeof(arg->str_val)) != 0) {
+                            snprintf(out->error, sizeof(out->error), "unterminated string value");
+                            return -1;
+                        }
+                        arg->type = TVAL_STR;
+                    } else if (strncmp(p, "true", 4) == 0 && (p[4] == ',' || p[4] == '}' || isspace((unsigned char)p[4]))) {
+                        arg->type = TVAL_BOOL; arg->bool_val = 1; p += 4;
+                    } else if (strncmp(p, "false", 5) == 0 && (p[5] == ',' || p[5] == '}' || isspace((unsigned char)p[5]))) {
+                        arg->type = TVAL_BOOL; arg->bool_val = 0; p += 5;
+                    } else if (strncmp(p, "null", 4) == 0 && (p[4] == ',' || p[4] == '}' || isspace((unsigned char)p[4]))) {
+                        arg->type = TVAL_NULL; p += 4;
+                    } else {
+                        char *end = NULL;
+                        const char *start = p;
+                        double d = strtod(p, &end);
+                        if (end == start || !isfinite(d)) {
+                            snprintf(out->error, sizeof(out->error), "invalid value for '%s'", arg->key);
+                            return -1;
+                        }
+                        int is_flt = 0;
+                        for (const char *c = start; c < end; c++) {
+                            if (*c == '.' || *c == 'e' || *c == 'E') { is_flt = 1; break; }
+                        }
+                        if (*end != ',' && *end != '}' && !isspace((unsigned char)*end)) {
+                            snprintf(out->error, sizeof(out->error), "trailing chars in numeric value");
+                            return -1;
+                        }
+                        if (is_flt) { arg->type = TVAL_FLOAT; arg->float_val = d; }
+                        else { arg->type = TVAL_INT; arg->int_val = strtoll(start, NULL, 10); arg->float_val = (double)arg->int_val; }
+                        p = end;
+                    }
+                    out->num_args++;
+                    skip_ws(&p);
+                    if (*p == ',') {
+                        p++;
+                        skip_ws(&p);
+                        if (*p == '}') {
+                            snprintf(out->error, sizeof(out->error), "trailing comma in arguments");
+                            return -1;
+                        }
+                        continue;
+                    }
+                    if (*p == '}') { p++; break; }
+                    snprintf(out->error, sizeof(out->error), "expected ',' or '}' in arguments");
+                    return -1;
+                }
+            }
+            saw_args = 1;
+        } else {
+            snprintf(out->error, sizeof(out->error), "unexpected top-level key '%s'", topk);
+            return -1;
+        }
+        skip_ws(&p);
+        if (*p == ',') {
+            p++;
+            skip_ws(&p);
+            if (*p == '}') {
+                snprintf(out->error, sizeof(out->error), "trailing comma in <tool_call>");
+                return -1;
+            }
+            continue;
+        }
+        if (*p == '}') {
+            p++;
+            skip_ws(&p);
+            if (*p != '\0') {
+                snprintf(out->error, sizeof(out->error), "trailing chars after '}' in <tool_call>");
+                return -1;
+            }
+            break;
+        }
+        snprintf(out->error, sizeof(out->error), "expected ',' or '}' in <tool_call>");
+        return -1;
+    }
+    if (!saw_name || !saw_args) {
+        snprintf(out->error, sizeof(out->error), "missing required name/arguments");
+        return -1;
+    }
+    return 0;
+}
+
 int tool_parse_call(const char *text, parsed_tool_call_t *out) {
     memset(out, 0, sizeof(*out));
     if (!text) {
@@ -155,7 +390,9 @@ int tool_parse_call(const char *text, parsed_tool_call_t *out) {
     }
     const char *s = strstr(text, TOK_SFC);
     if (!s) {
-        snprintf(out->error, sizeof(out->error), "missing <start_function_call>");
+        const char *q = strstr(text, TOK_TC_START);
+        if (q) return tool_parse_qwen3_call(q, out);
+        snprintf(out->error, sizeof(out->error), "missing <start_function_call> or <tool_call>");
         return -1;
     }
     s += strlen(TOK_SFC);
@@ -766,11 +1003,13 @@ static int dst_offset_minutes(const tz_entry_t *tz, time_t utc_sec) {
     return 0;
 }
 
-int tool_get_time(
+static int tool_get_time_impl(
     const char *tz_or_city,
     int64_t now_utc,
     char *out_fg_kv,
     size_t out_cap,
+    char *out_json,
+    size_t out_json_cap,
     char *err_buf,
     size_t err_cap
 ) {
@@ -824,14 +1063,35 @@ int tool_get_time(
     snprintf(date_str, sizeof(date_str), "%04d-%02d-%02d", lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday);
     snprintf(time_str, sizeof(time_str), "%02d:%02d", lt.tm_hour, lt.tm_min);
 
-    snprintf(
-        out_fg_kv, out_cap,
-        "date:" TOK_ESC "%s" TOK_ESC ",local_time:" TOK_ESC "%s" TOK_ESC
-        ",timezone:" TOK_ESC "%s" TOK_ESC ",utc_offset:" TOK_ESC "%s" TOK_ESC
-        ",weekday:" TOK_ESC "%s" TOK_ESC,
-        date_str, time_str, found->iana, off_str, kDays[lt.tm_wday % 7]
-    );
+    if (out_fg_kv && out_cap > 0) {
+        snprintf(
+            out_fg_kv, out_cap,
+            "date:" TOK_ESC "%s" TOK_ESC ",local_time:" TOK_ESC "%s" TOK_ESC
+            ",timezone:" TOK_ESC "%s" TOK_ESC ",utc_offset:" TOK_ESC "%s" TOK_ESC
+            ",weekday:" TOK_ESC "%s" TOK_ESC,
+            date_str, time_str, found->iana, off_str, kDays[lt.tm_wday % 7]
+        );
+    }
+    if (out_json && out_json_cap > 0) {
+        snprintf(
+            out_json, out_json_cap,
+            "{\"ok\":true,\"date\":\"%s\",\"local_time\":\"%s\",\"timezone\":\"%s\","
+            "\"utc_offset\":\"%s\",\"weekday\":\"%s\"}",
+            date_str, time_str, found->iana, off_str, kDays[lt.tm_wday % 7]
+        );
+    }
     return 0;
+}
+
+int tool_get_time(
+    const char *tz_or_city,
+    int64_t now_utc,
+    char *out_fg_kv,
+    size_t out_cap,
+    char *err_buf,
+    size_t err_cap
+) {
+    return tool_get_time_impl(tz_or_city, now_utc, out_fg_kv, out_cap, NULL, 0, err_buf, err_cap);
 }
 
 /* -------------------------------------------------------------------------
@@ -1096,7 +1356,7 @@ static void fmt_num_trim(double v, char *buf, size_t cap) {
  * Tool execution dispatcher
  * ------------------------------------------------------------------------- */
 
-int tool_execute(
+static int tool_execute_core(
     const parsed_tool_call_t *call,
     const char *blood_host_port,
     char *out_fg,
@@ -1199,7 +1459,7 @@ int tool_execute(
         double cpu_pct = 0.0, rps = 0.0, active_v = 0.0;
         char ring_color[32] = "#00e5ff";
         char ring_pattern[32] = "solid";
-        const char *eng = "blood-rust";
+        const char *eng = "blood-biscuit";
 
         int status = 0;
         char resp[4096];
@@ -1242,6 +1502,7 @@ int tool_execute(
         const tool_arg_t *aloc = find_arg(call, "location");
         if (!aloc || aloc->type != TVAL_STR || !aloc->str_val[0]) {
             snprintf(out_fg, out_fg_cap, TOK_SFR "response:get_weather{error:" TOK_ESC "missing location" TOK_ESC ",ok:false}" TOK_EFR);
+            if (out_json && out_json_cap) snprintf(out_json, out_json_cap, "{\"ok\":false,\"error\":\"missing location\"}");
             return -1;
         }
         int use_c = 0;
@@ -1294,6 +1555,7 @@ int tool_execute(
         double temp_c = 0.0, hum = 0.0, precip = 0.0, wcode = 0.0, wind_kph = 0.0;
         if (biscuit_json_get_num(cur, "temperature_2m", &temp_c) != 0) {
             snprintf(out_fg, out_fg_cap, TOK_SFR "response:get_weather{error:" TOK_ESC "invalid weather payload" TOK_ESC ",ok:false}" TOK_EFR);
+            if (out_json && out_json_cap) snprintf(out_json, out_json_cap, "{\"ok\":false,\"error\":\"invalid weather payload\"}");
             return -1;
         }
         biscuit_json_get_num(cur, "relative_humidity_2m", &hum);
@@ -1345,6 +1607,7 @@ int tool_execute(
         const tool_arg_t *ae = find_arg(call, "expression");
         if (!ae || ae->type != TVAL_STR) {
             snprintf(out_fg, out_fg_cap, TOK_SFR "response:calculate{error:" TOK_ESC "missing expression" TOK_ESC ",ok:false}" TOK_EFR);
+            if (out_json && out_json_cap) snprintf(out_json, out_json_cap, "{\"ok\":false,\"error\":\"missing expression\"}");
             return -1;
         }
         double val = 0.0;
@@ -1373,24 +1636,66 @@ int tool_execute(
         const tool_arg_t *at = find_arg(call, "timezone");
         if (!at || at->type != TVAL_STR) {
             snprintf(out_fg, out_fg_cap, TOK_SFR "response:get_time{error:" TOK_ESC "missing timezone" TOK_ESC ",ok:false}" TOK_EFR);
+            if (out_json && out_json_cap) snprintf(out_json, out_json_cap, "{\"ok\":false,\"error\":\"missing timezone\"}");
             return -1;
         }
         char kv[384], err[128];
-        if (tool_get_time(at->str_val, 0, kv, sizeof(kv), err, sizeof(err)) != 0) {
+        if (tool_get_time_impl(at->str_val, 0, kv, sizeof(kv), out_json, out_json_cap, err, sizeof(err)) != 0) {
             snprintf(out_fg, out_fg_cap, TOK_SFR "response:get_time{error:" TOK_ESC "%s" TOK_ESC ",ok:false}" TOK_EFR, err);
-            if (out_json && out_json_cap) snprintf(out_json, out_json_cap, "{\"ok\":false,\"error\":\"%s\"}", err);
+            if (out_json && out_json_cap) {
+                char esc_err[200];
+                biscuit_json_escape(err, esc_err, sizeof(esc_err));
+                snprintf(out_json, out_json_cap, "{\"ok\":false,\"error\":\"%s\"}", esc_err);
+            }
             return -1;
         }
         snprintf(out_fg, out_fg_cap, TOK_SFR "response:get_time{%s}" TOK_EFR, kv);
-        if (out_json && out_json_cap) {
-            char esc_tz[128];
-            biscuit_json_escape(at->str_val, esc_tz, sizeof(esc_tz));
-            snprintf(out_json, out_json_cap, "{\"ok\":true,\"query\":\"%s\"}", esc_tz);
-        }
         return 0;
     }
 
     snprintf(out_fg, out_fg_cap, TOK_SFR "response:%s{error:" TOK_ESC "unknown tool" TOK_ESC ",ok:false}" TOK_EFR, name);
     if (out_json && out_json_cap) snprintf(out_json, out_json_cap, "{\"ok\":false,\"error\":\"unknown tool\"}");
     return -1;
+}
+
+int tool_execute_for_arch(
+    const parsed_tool_call_t *call,
+    const char *blood_host_port,
+    uint32_t arch_type,
+    char *out_resp,
+    size_t out_resp_cap,
+    char *out_json,
+    size_t out_json_cap
+) {
+    char fg_buf[1024];
+    char json_buf[768];
+    json_buf[0] = '\0';
+    int rc = tool_execute_core(call, blood_host_port, fg_buf, sizeof(fg_buf), json_buf, sizeof(json_buf));
+    if (out_json && out_json_cap > 0) {
+        snprintf(out_json, out_json_cap, "%s", json_buf[0] ? json_buf : "{}");
+    }
+    if (out_resp && out_resp_cap > 0) {
+        if (arch_type == BSCT_ARCH_QWEN3) {
+            snprintf(
+                out_resp, out_resp_cap,
+                "<|im_start|>user\n<tool_response>\n%s\n</tool_response><|im_end|>\n"
+                "<|im_start|>assistant\n<think>\n\n</think>\n\n",
+                json_buf[0] ? json_buf : "{}"
+            );
+        } else {
+            snprintf(out_resp, out_resp_cap, "%s", fg_buf);
+        }
+    }
+    return rc;
+}
+
+int tool_execute(
+    const parsed_tool_call_t *call,
+    const char *blood_host_port,
+    char *out_fg,
+    size_t out_fg_cap,
+    char *out_json,
+    size_t out_json_cap
+) {
+    return tool_execute_for_arch(call, blood_host_port, BSCT_ARCH_GEMMA3, out_fg, out_fg_cap, out_json, out_json_cap);
 }

@@ -51,14 +51,18 @@ typedef struct {
     uint8_t *arena;
     size_t   arena_bytes;
 
-    /* Arena pointers */
-    uint16_t *k_cache[BSCT_MAX_LAYERS];
-    uint16_t *v_cache[BSCT_MAX_LAYERS];
-    uint16_t *k_snap[BSCT_MAX_LAYERS];
-    uint16_t *v_snap[BSCT_MAX_LAYERS];
-    uint32_t  layer_cap[BSCT_MAX_LAYERS];
-    uint32_t  snap_cap[BSCT_MAX_LAYERS];
-    uint32_t  prefix_cap;
+    /* Arena pointers (FP16 KV cache when kv_quant==0, Q8_0 KV cache when kv_quant==1) */
+    uint16_t     *k_cache[BSCT_MAX_LAYERS];
+    uint16_t     *v_cache[BSCT_MAX_LAYERS];
+    uint16_t     *k_snap[BSCT_MAX_LAYERS];
+    uint16_t     *v_snap[BSCT_MAX_LAYERS];
+    block_q8_0_t *k_cache_q8[BSCT_MAX_LAYERS];
+    block_q8_0_t *v_cache_q8[BSCT_MAX_LAYERS];
+    block_q8_0_t *k_snap_q8[BSCT_MAX_LAYERS];
+    block_q8_0_t *v_snap_q8[BSCT_MAX_LAYERS];
+    uint32_t      layer_cap[BSCT_MAX_LAYERS];
+    uint32_t      snap_cap[BSCT_MAX_LAYERS];
+    uint32_t      prefix_cap;
 
     float *x;
     float *h;

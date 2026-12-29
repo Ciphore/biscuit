@@ -94,19 +94,41 @@ static size_t layout_arena(biscuit_engine_t *e, uint8_t *base) {
     size_t off = 0;
 
     for (uint32_t l = 0; l < L; l++) {
-        int is_full = (((l + 1u) % h->sliding_window_pattern) == 0u);
+        int is_full = (h->arch_type == BSCT_ARCH_QWEN3) ||
+                      (((l + 1u) % h->sliding_window_pattern) == 0u);
         uint32_t cap = is_full ? h->max_seq_len : h->sliding_window;
         uint32_t scap = (e->prefix_cap < cap) ? e->prefix_cap : cap;
         e->layer_cap[l] = cap;
         e->snap_cap[l] = scap;
-        e->k_cache[l] = (uint16_t *)arena_bump(base, &off, (size_t)cap * kv_dim * sizeof(uint16_t));
-        e->v_cache[l] = (uint16_t *)arena_bump(base, &off, (size_t)cap * kv_dim * sizeof(uint16_t));
-        if (scap > 0) {
-            e->k_snap[l] = (uint16_t *)arena_bump(base, &off, (size_t)scap * kv_dim * sizeof(uint16_t));
-            e->v_snap[l] = (uint16_t *)arena_bump(base, &off, (size_t)scap * kv_dim * sizeof(uint16_t));
-        } else {
+        if (h->kv_quant == BSCT_KV_Q8_0) {
+            size_t kv_blocks = (size_t)(kv_dim / 32u);
+            e->k_cache[l] = NULL;
+            e->v_cache[l] = NULL;
             e->k_snap[l] = NULL;
             e->v_snap[l] = NULL;
+            e->k_cache_q8[l] = (block_q8_0_t *)arena_bump(base, &off, (size_t)cap * kv_blocks * sizeof(block_q8_0_t));
+            e->v_cache_q8[l] = (block_q8_0_t *)arena_bump(base, &off, (size_t)cap * kv_blocks * sizeof(block_q8_0_t));
+            if (scap > 0) {
+                e->k_snap_q8[l] = (block_q8_0_t *)arena_bump(base, &off, (size_t)scap * kv_blocks * sizeof(block_q8_0_t));
+                e->v_snap_q8[l] = (block_q8_0_t *)arena_bump(base, &off, (size_t)scap * kv_blocks * sizeof(block_q8_0_t));
+            } else {
+                e->k_snap_q8[l] = NULL;
+                e->v_snap_q8[l] = NULL;
+            }
+        } else {
+            e->k_cache_q8[l] = NULL;
+            e->v_cache_q8[l] = NULL;
+            e->k_snap_q8[l] = NULL;
+            e->v_snap_q8[l] = NULL;
+            e->k_cache[l] = (uint16_t *)arena_bump(base, &off, (size_t)cap * kv_dim * sizeof(uint16_t));
+            e->v_cache[l] = (uint16_t *)arena_bump(base, &off, (size_t)cap * kv_dim * sizeof(uint16_t));
+            if (scap > 0) {
+                e->k_snap[l] = (uint16_t *)arena_bump(base, &off, (size_t)scap * kv_dim * sizeof(uint16_t));
+                e->v_snap[l] = (uint16_t *)arena_bump(base, &off, (size_t)scap * kv_dim * sizeof(uint16_t));
+            } else {
+                e->k_snap[l] = NULL;
+                e->v_snap[l] = NULL;
+            }
         }
     }
 
@@ -218,6 +240,9 @@ int engine_init(biscuit_engine_t *e, const char *model_path, int num_threads, ui
     }
 
     const bsct_header_t *h = &e->model.header;
+    if (prefix_cap == 0) {
+        prefix_cap = (h->arch_type == BSCT_ARCH_QWEN3) ? 384u : 512u;
+    }
     if (prefix_cap > h->max_seq_len) prefix_cap = h->max_seq_len;
     e->prefix_cap = prefix_cap;
     e->act_mode = (int)h->act_quant_default;
@@ -326,21 +351,26 @@ int engine_forward_token(
     float eps = h->rms_norm_eps;
     float attn_scale = 1.0f / sqrtf(h->query_pre_attn_scalar);
 
+    int is_qwen3 = (h->arch_type == BSCT_ARCH_QWEN3);
     int bk = pick_body_kernel(h->body_quant, e->act_mode);
     int hk = pick_head_kernel(h->lm_head_quant, e->act_mode);
 
-    /* 1. Embedding lookup * sqrt(hidden_size) */
+    /* 1. Embedding lookup (Gemma-3 scales by sqrt(hidden_size); Qwen3 does NOT) */
     bsct_dequant_embed_row(&e->model, token_id, e->x);
-    vec_scale(e->x, sqrtf((float)H), (int)H);
+    if (!is_qwen3) {
+        vec_scale(e->x, sqrtf((float)H), (int)H);
+    }
 
-    /* Precompute local & global RoPE cos/sin once per token */
-    vec_rope_precompute(e->rope_inv_local,  (int)half_dim, (int)pos, e->rope_cos_local,  e->rope_sin_local);
+    /* Precompute RoPE cos/sin once per token */
+    if (!is_qwen3) {
+        vec_rope_precompute(e->rope_inv_local, (int)half_dim, (int)pos, e->rope_cos_local, e->rope_sin_local);
+    }
     vec_rope_precompute(e->rope_inv_global, (int)half_dim, (int)pos, e->rope_cos_global, e->rope_sin_global);
 
     /* 2. Transformer layers */
     for (uint32_t l = 0; l < L; l++) {
         const bsct_layer_t *ly = &e->model.layers[l];
-        int is_full = (((l + 1u) % h->sliding_window_pattern) == 0u);
+        int is_full = is_qwen3 || (((l + 1u) % h->sliding_window_pattern) == 0u);
         uint32_t win = is_full ? h->max_seq_len : h->sliding_window;
         uint32_t cap = e->layer_cap[l];
 
@@ -353,7 +383,7 @@ int engine_forward_token(
         float *k = e->qkv + q_dim;
         float *v = e->qkv + q_dim + kv_dim;
 
-        /* Per-head q_norm & k_norm */
+        /* Per-head q_norm & k_norm (both Gemma-3 pre-folded and Qwen3 raw use w[i]*rms(x)) */
         for (uint32_t qh = 0; qh < h->num_heads; qh++) {
             float *qptr = q + (size_t)qh * h->head_dim;
             vec_rms_norm(qptr, qptr, ly->q_norm, (int)h->head_dim, eps);
@@ -363,53 +393,60 @@ int engine_forward_token(
             vec_rms_norm(kptr, kptr, ly->k_norm, (int)h->head_dim, eps);
         }
 
-        /* Half-split dual-theta RoPE */
+        /* Half-split RoPE */
         const float *ct = is_full ? e->rope_cos_global : e->rope_cos_local;
         const float *st = is_full ? e->rope_sin_global : e->rope_sin_local;
         vec_rope_apply(q, (int)h->num_heads,    (int)h->head_dim, ct, st);
         vec_rope_apply(k, (int)h->num_kv_heads, (int)h->head_dim, ct, st);
 
-        /* Store K, V in FP16 ring buffer */
+        /* Store K, V in ring buffer & run 3-core parallel GQA/MQA */
         uint32_t slot = pos % cap;
-        vec_store_kv_f16(e->k_cache[l] + (size_t)slot * kv_dim, k, (int)kv_dim);
-        vec_store_kv_f16(e->v_cache[l] + (size_t)slot * kv_dim, v, (int)kv_dim);
-
-        /* Multi-Query Attention (supports num_kv_heads == 1 or general GQA) */
-        uint32_t heads_per_kv = h->num_heads / h->num_kv_heads;
-        for (uint32_t kh = 0; kh < h->num_kv_heads; kh++) {
-            vec_attn_mqa_layer(
-                e->attn_out + (size_t)kh * heads_per_kv * h->head_dim,
-                q + (size_t)kh * heads_per_kv * h->head_dim,
-                e->k_cache[l] + (size_t)kh * h->head_dim,
-                e->v_cache[l] + (size_t)kh * h->head_dim,
-                (int)heads_per_kv,
-                (int)h->head_dim,
-                (int)pos,
-                (int)win,
-                (int)cap,
-                attn_scale,
-                e->scores
+        if (h->kv_quant == BSCT_KV_Q8_0) {
+            size_t kv_blocks = (size_t)(kv_dim / 32u);
+            kv_quantize_q8_0(e->k_cache_q8[l] + (size_t)slot * kv_blocks, k, (int)kv_dim);
+            kv_quantize_q8_0(e->v_cache_q8[l] + (size_t)slot * kv_blocks, v, (int)kv_dim);
+            pool_dispatch_attn_q8(
+                &e->pool, e->attn_out, q, e->k_cache_q8[l], e->v_cache_q8[l],
+                (int)h->num_heads, (int)h->num_kv_heads, (int)h->head_dim,
+                (int)pos, (int)win, (int)cap, attn_scale
+            );
+        } else {
+            vec_store_kv_f16(e->k_cache[l] + (size_t)slot * kv_dim, k, (int)kv_dim);
+            vec_store_kv_f16(e->v_cache[l] + (size_t)slot * kv_dim, v, (int)kv_dim);
+            pool_dispatch_attn_f16(
+                &e->pool, e->attn_out, q, e->k_cache[l], e->v_cache[l],
+                (int)h->num_heads, (int)h->num_kv_heads, (int)h->head_dim,
+                (int)pos, (int)win, (int)cap, attn_scale
             );
         }
 
-        /* Output projection + post-attention RMSNorm + residual */
+        /* Output projection + residual (+ post-attention RMSNorm for Gemma-3 only) */
         prepare_act(e, e->attn_out, (int)q_dim, bk);
         pool_dispatch(&e->pool, bk, ly->o_proj, e->xq, e->l16, e->l8, e->bsum, e->o, (int)H, (int)q_dim);
-        vec_rms_norm(e->o, e->o, ly->post_attention_layernorm, (int)H, eps);
+        if (!is_qwen3) {
+            vec_rms_norm(e->o, e->o, ly->post_attention_layernorm, (int)H, eps);
+        }
         vec_add(e->x, e->o, (int)H);
 
         /* Pre-FFN RMSNorm + fused gate_up projection */
-        vec_rms_norm(e->h, e->x, ly->pre_feedforward_layernorm, (int)H, eps);
+        const float *ffn_norm = is_qwen3 ? ly->post_attention_layernorm : ly->pre_feedforward_layernorm;
+        vec_rms_norm(e->h, e->x, ffn_norm, (int)H, eps);
         prepare_act(e, e->h, (int)H, bk);
         pool_dispatch(&e->pool, bk, ly->gate_up_proj, e->xq, e->l16, e->l8, e->bsum, e->gate_up, (int)(2u * FF), (int)H);
 
-        /* GeGLU (gelu_pytorch_tanh) */
-        vec_gelu_tanh_mul(e->ff, e->gate_up, e->gate_up + FF, (int)FF);
+        /* Activation: SwiGLU for Qwen3, GeGLU (gelu_pytorch_tanh) for Gemma-3 */
+        if (is_qwen3) {
+            vec_silu_mul(e->ff, e->gate_up, e->gate_up + FF, (int)FF);
+        } else {
+            vec_gelu_tanh_mul(e->ff, e->gate_up, e->gate_up + FF, (int)FF);
+        }
 
-        /* Down projection + post-FFN RMSNorm + residual */
+        /* Down projection + residual (+ post-FFN RMSNorm for Gemma-3 only) */
         prepare_act(e, e->ff, (int)FF, bk);
         pool_dispatch(&e->pool, bk, ly->down_proj, e->xq, e->l16, e->l8, e->bsum, e->d, (int)H, (int)FF);
-        vec_rms_norm(e->d, e->d, ly->post_feedforward_layernorm, (int)H, eps);
+        if (!is_qwen3) {
+            vec_rms_norm(e->d, e->d, ly->post_feedforward_layernorm, (int)H, eps);
+        }
         vec_add(e->x, e->d, (int)H);
     }
 
@@ -459,9 +496,15 @@ int engine_pin_prefix(biscuit_engine_t *e, const uint32_t *tokens, int n) {
     uint32_t kv_dim = e->model.header.num_kv_heads * e->model.header.head_dim;
     for (uint32_t l = 0; l < L; l++) {
         uint32_t copy_slots = ((uint32_t)n < e->layer_cap[l]) ? (uint32_t)n : e->layer_cap[l];
-        size_t bytes = (size_t)copy_slots * kv_dim * sizeof(uint16_t);
-        memcpy(e->k_snap[l], e->k_cache[l], bytes);
-        memcpy(e->v_snap[l], e->v_cache[l], bytes);
+        if (e->model.header.kv_quant == BSCT_KV_Q8_0) {
+            size_t bytes = (size_t)copy_slots * (kv_dim / 32u) * sizeof(block_q8_0_t);
+            memcpy(e->k_snap_q8[l], e->k_cache_q8[l], bytes);
+            memcpy(e->v_snap_q8[l], e->v_cache_q8[l], bytes);
+        } else {
+            size_t bytes = (size_t)copy_slots * kv_dim * sizeof(uint16_t);
+            memcpy(e->k_snap[l], e->k_cache[l], bytes);
+            memcpy(e->v_snap[l], e->v_cache[l], bytes);
+        }
     }
     e->prefix_len = (uint32_t)n;
     e->cur_pos = (uint32_t)n;
@@ -478,9 +521,15 @@ void engine_reset_to_prefix(biscuit_engine_t *e) {
     uint32_t kv_dim = e->model.header.num_kv_heads * e->model.header.head_dim;
     for (uint32_t l = 0; l < L; l++) {
         uint32_t copy_slots = (e->prefix_len < e->layer_cap[l]) ? e->prefix_len : e->layer_cap[l];
-        size_t bytes = (size_t)copy_slots * kv_dim * sizeof(uint16_t);
-        memcpy(e->k_cache[l], e->k_snap[l], bytes);
-        memcpy(e->v_cache[l], e->v_snap[l], bytes);
+        if (e->model.header.kv_quant == BSCT_KV_Q8_0) {
+            size_t bytes = (size_t)copy_slots * (kv_dim / 32u) * sizeof(block_q8_0_t);
+            memcpy(e->k_cache_q8[l], e->k_snap_q8[l], bytes);
+            memcpy(e->v_cache_q8[l], e->v_snap_q8[l], bytes);
+        } else {
+            size_t bytes = (size_t)copy_slots * kv_dim * sizeof(uint16_t);
+            memcpy(e->k_cache[l], e->k_snap[l], bytes);
+            memcpy(e->v_cache[l], e->v_snap[l], bytes);
+        }
     }
     e->cur_pos = e->prefix_len;
     e->gen_hist_len = 0;
@@ -576,10 +625,11 @@ uint32_t engine_sample_next(
     float entropy_bits = (float)(entropy_nats * 1.4426950408889634);
     if (entropy_bits < 0.0f) entropy_bits = 0.0f;
 
-    /* 5. Sample next token (greedy or top-64 + top-p). */
+    /* 5. Sample next token (FORCE greedy argmax inside active tool calls!). */
+    float eff_temp = (cfg->fsm_enabled && fsm_in_tool_call(&e->fsm)) ? 0.0f : cfg->temperature;
     uint32_t chosen = e->cand_ids[0];
-    if (cfg->temperature > 0.0f && top_len > 1) {
-        float inv_t = 1.0f / cfg->temperature;
+    if (eff_temp > 0.0f && top_len > 1) {
+        float inv_t = 1.0f / eff_temp;
         double ssum = 0.0;
         for (int i = 0; i < top_len; i++) {
             double p = exp(((double)e->cand_logits[i] - (double)max_l) * (double)inv_t);

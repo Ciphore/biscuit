@@ -56,7 +56,9 @@ void vec_scale(float *dst, float s, int n);
 void vec_rope_precompute(const float *inv_freq, int half_dim, int pos, float *cos_out, float *sin_out);
 void vec_rope_apply(float *v, int n_heads, int head_dim, const float *cos_t, const float *sin_t);
 void vec_gelu_tanh_mul(float *out, const float *gate, const float *up, int n);
+void vec_silu_mul(float *out, const float *gate, const float *up, int n);
 void vec_store_kv_f16(uint16_t *dst_f16, const float *src, int n);
+void kv_quantize_q8_0(block_q8_0_t *dst, const float *src, int n);
 void vec_attn_mqa_layer(
     float *attn_out,
     const float *q,
@@ -70,6 +72,32 @@ void vec_attn_mqa_layer(
     float attn_scale,
     float *scores_scratch
 );
+void vec_attn_gqa_layer_f16(
+    float *attn_out,
+    const float *q,
+    const uint16_t *k_cache,
+    const uint16_t *v_cache,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    int pos,
+    int window,
+    int cache_cap,
+    float attn_scale
+);
+void vec_attn_gqa_layer_q8(
+    float *attn_out,
+    const float *q,
+    const block_q8_0_t *k_cache,
+    const block_q8_0_t *v_cache,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    int pos,
+    int window,
+    int cache_cap,
+    float attn_scale
+);
 
 /* Pin calling thread to a specific CPU core (no-op on non-Linux). */
 int biscuit_pin_cpu(int cpu);
@@ -78,6 +106,10 @@ int biscuit_pin_cpu(int cpu);
 #define POOL_ACTIVE 0
 #define POOL_IDLE   1
 #define POOL_STOP   2
+
+#define POOL_JOB_GEMV     0
+#define POOL_JOB_ATTN_F16 1
+#define POOL_JOB_ATTN_Q8  2
 
 struct biscuit_pool;
 typedef struct {
@@ -104,7 +136,8 @@ typedef struct biscuit_pool {
     int local_epoch;
     biscuit_done_slot_t done[BISCUIT_MAX_THREADS];
 
-    /* Current GEMV job descriptor */
+    /* Current job descriptor */
+    int job_kind;
     int kernel;
     int N;
     int K;
@@ -114,6 +147,19 @@ typedef struct biscuit_pool {
     const lut8_t      *l8;
     const int32_t     *bsum;
     float             *y;
+
+    /* Parallel attention job descriptor */
+    float       *attn_out;
+    const float *attn_q;
+    const void  *attn_k;
+    const void  *attn_v;
+    int          attn_num_heads;
+    int          attn_num_kv_heads;
+    int          attn_head_dim;
+    int          attn_pos;
+    int          attn_window;
+    int          attn_cache_cap;
+    float        attn_scale;
 } biscuit_pool_t;
 
 int  pool_init(biscuit_pool_t *p, int num_threads);
@@ -131,6 +177,34 @@ void pool_dispatch(
     float *y,
     int N,
     int K
+);
+void pool_dispatch_attn_f16(
+    biscuit_pool_t *p,
+    float *attn_out,
+    const float *q,
+    const uint16_t *k_cache,
+    const uint16_t *v_cache,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    int pos,
+    int window,
+    int cache_cap,
+    float attn_scale
+);
+void pool_dispatch_attn_q8(
+    biscuit_pool_t *p,
+    float *attn_out,
+    const float *q,
+    const block_q8_0_t *k_cache,
+    const block_q8_0_t *v_cache,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    int pos,
+    int window,
+    int cache_cap,
+    float attn_scale
 );
 
 #endif /* BISCUIT_KERNELS_H */

@@ -1,0 +1,123 @@
+[
+  {
+    "idx": 1,
+    "prompt": "Who is Elon Musk?",
+    "turn1_raw": "Elon Musk is an American entrepreneur who founded SpaceX and the company that built the first reusable rocket.",
+    "turn1_clean": "Elon Musk is an American entrepreneur who founded SpaceX and the company that built the first reusable rocket.",
+    "tool_calls": [],
+    "tool_results": [],
+    "final_reply": null
+  },
+  {
+    "idx": 2,
+    "prompt": "Who is Donald Trump?",
+    "turn1_raw": "Donald Trump is an American former president who served as the U.S. Secretary of State and the U.S. Senator for North Carolina.",
+    "turn1_clean": "Donald Trump is an American former president who served as the U.S. Secretary of State and the U.S. Senator for North Carolina.",
+    "tool_calls": [],
+    "tool_results": [],
+    "final_reply": null
+  },
+  {
+    "idx": 3,
+    "prompt": "What does the cow say?",
+    "turn1_raw": "A cow bleats.",
+    "turn1_clean": "A cow bleats.",
+    "tool_calls": [],
+    "tool_results": [],
+    "final_reply": null
+  },
+  {
+    "idx": 4,
+    "prompt": "What is the capital of France?",
+    "turn1_raw": "The capital of France is Paris, located in Europe.",
+    "turn1_clean": "The capital of France is Paris, located in Europe.",
+    "tool_calls": [],
+    "tool_results": [],
+    "final_reply": null
+  },
+  {
+    "idx": 5,
+    "prompt": "Splitting $247 three ways with a 20% tip",
+    "turn1_raw": "<tool_call>\n{\"name\": \"calculate\", \"arguments\": {\"expression\": \"(247 * 1.2) / 3\"}}\n</tool_call>",
+    "turn1_clean": "<tool_call>\n{\"name\": \"calculate\", \"arguments\": {\"expression\": \"(247 * 1.2) / 3\"}}\n</tool_call>",
+    "tool_calls": [
+      {
+        "name": "calculate",
+        "arguments": {
+          "expression": "(247 * 1.2) / 3"
+        }
+      }
+    ],
+    "tool_results": [
+      {
+        "expression": "(247 * 1.2) / 3",
+        "result": 98.8
+      }
+    ],
+    "final_reply": "Running (247 * 1.2) / 3 gives 98.8.",
+    "final_raw": "Running (247 * 1.2) / 3 gives 98.8."
+  },
+  {
+    "idx": 6,
+    "prompt": "Make the ring cyan aurora",
+    "turn1_raw": "<tool_call>\n{\"name\": \"set_ring_light\", \"arguments\": {\"color\": \"#00e5ff\"}}\n</tool_call>",
+    "turn1_clean": "<tool_call>\n{\"name\": \"set_ring_light\", \"arguments\": {\"color\": \"#00e5ff\"}}\n</tool_call>",
+    "tool_calls": [
+      {
+        "name": "set_ring_light",
+        "arguments": {
+          "color": "#00e5ff"
+        }
+      }
+    ],
+    "tool_results": [
+      {
+        "ok": true,
+        "color": "#00e5ff",
+        "pattern": "solid",
+        "brightness": 80,
+        "speed": 1.0,
+        "direction": "clockwise"
+      }
+    ],
+    "final_reply": "Locked in: cyan solid (#00e5ff) at 80% brightness and 1x speed, clockwise.",
+    "final_raw": "Locked in: cyan solid (#00e5ff) at 80% brightness and 1x speed, clockwise."
+  },
+  {
+    "idx": 7,
+    "prompt": "How hot are you running?",
+    "turn1_raw": "<tool_call>\n{\"name\": \"get_device_telemetry\", \"arguments\": {}}\n</tool_call>",
+    "turn1_clean": "<tool_call>\n{\"name\": \"get_device_telemetry\", \"arguments\": {}}\n</tool_call>",
+    "tool_calls": [
+      {
+        "name": "get_device_telemetry",
+        "arguments": {}
+      }
+    ],
+    "tool_results": [
+      {
+        "temp_c": 46.2,
+        "cpu_pct": 18.4,
+        "ram_free_mib": 194,
+        "ram_total_mib": 512,
+        "active_visitors": 7,
+        "req_per_sec": 3.2,
+        "uptime_hours": 142.5,
+        "engine": "rust-biscuit",
+        "ring_color": "#00e5ff",
+        "ring_pattern": "solid"
+      }
+    ],
+    "final_reply": "Right now it's 46.2\u00b0C with 18.4% CPU and 194 MiB free RAM after 142.5 hours online. Running comfortably cool.",
+    "final_raw": "Right now it's 46.2\u00b0C with 18.4% CPU and 194 MiB free RAM after 142.5 hours online. Running comfortably cool."
+  },
+  {
+    "idx": 8,
+    "prompt": "Order me pepperoni pizza",
+    "turn1_raw": "I can't place orders or handle payments, so dinner is still on you.",
+    "turn1_clean": "I can't place orders or handle payments, so dinner is still on you.",
+    "tool_calls": [],
+    "tool_results": [],
+    "final_reply": null
+  }
+]

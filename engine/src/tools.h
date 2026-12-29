@@ -30,8 +30,10 @@ typedef struct {
     char       error[160];
 } parsed_tool_call_t;
 
-/* Strict FunctionGemma call parser matching training/tools_spec.py.
- * Expects "<start_function_call>call:NAME{...}<end_function_call>".
+/* Strict FunctionGemma or Qwen3 JSON call parser.
+ * Accepts:
+ *   FunctionGemma: "<start_function_call>call:NAME{...}<end_function_call>"
+ *   Qwen3 JSON:    "<tool_call>\n{\"name\": \"NAME\", \"arguments\": {...}}\n</tool_call>"
  * Returns 0 on success, -1 on syntax error (message in out->error). */
 int tool_parse_call(const char *text, parsed_tool_call_t *out);
 
@@ -63,6 +65,19 @@ int tool_execute(
     const char *blood_host_port,
     char *out_fg,
     size_t out_fg_cap,
+    char *out_json,
+    size_t out_json_cap
+);
+
+/* Architecture-aware tool execution:
+ *   BSCT_ARCH_GEMMA3 -> "<start_function_response>response:NAME{...}<end_function_response>"
+ *   BSCT_ARCH_QWEN3  -> "<|im_start|>user\n<tool_response>\n{json}\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n" */
+int tool_execute_for_arch(
+    const parsed_tool_call_t *call,
+    const char *blood_host_port,
+    uint32_t arch_type,
+    char *out_resp,
+    size_t out_resp_cap,
     char *out_json,
     size_t out_json_cap
 );

@@ -1680,7 +1680,7 @@ def _build_parity_fixture(
                 "pt_q5_top10_ids": top10_idx,
                 "pt_q5_top10_vals": top10_val,
                 "pt_q5_greedy_ids": gen_16,
-                "pt_q5_greedy_text": tok.decode(gen_16, skip_special_tokens=False),
+                "pt_q5_greedy_text": tok.decode(gen_16, skip_special=False),
             }
         )
     del model, hf_tok

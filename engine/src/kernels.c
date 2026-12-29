@@ -102,6 +102,20 @@ static inline float32x4_t neon_gelu_sig2_f32(float32x4_t z) {
     return vmulq_f32(z, sig);
 }
 
+static inline float32x4_t neon_silu_f32(float32x4_t z) {
+    /* z / (1 + exp(-z)) with safe saturation for |z| > 87. */
+    const float32x4_t v_one = vdupq_n_f32(1.0f);
+    const float32x4_t v_hi = vdupq_n_f32(87.0f);
+    const float32x4_t v_lo = vdupq_n_f32(-87.0f);
+    uint32x4_t pos_sat = vcgtq_f32(z, v_hi);
+    uint32x4_t neg_sat = vcltq_f32(z, v_lo);
+    float32x4_t nz = vnegq_f32(vminq_f32(vmaxq_f32(z, v_lo), v_hi));
+    float32x4_t sig = neon_rcp_f32(vaddq_f32(v_one, neon_exp_f32(nz)));
+    sig = vbslq_f32(pos_sat, v_one, sig);
+    sig = vreinterpretq_f32_u32(vbicq_u32(vreinterpretq_u32_f32(sig), neg_sat));
+    return vmulq_f32(z, sig);
+}
+
 static inline void quant_act_block_neon(const float *xb, act_q8_0_t *out, float inv_qmax, int8_t qmin, int8_t qmax) {
     float32x4_t x0 = vld1q_f32(xb + 0);
     float32x4_t x1 = vld1q_f32(xb + 4);
@@ -786,6 +800,30 @@ void vec_gelu_tanh_mul(float *out, const float *gate, const float *up, int n) {
     }
 }
 
+void vec_silu_mul(float *out, const float *gate, const float *up, int n) {
+    int i = 0;
+#if defined(__aarch64__)
+    for (; i + 8 <= n; i += 8) {
+        float32x4_t g0 = neon_silu_f32(vld1q_f32(gate + i));
+        float32x4_t g1 = neon_silu_f32(vld1q_f32(gate + i + 4));
+        vst1q_f32(out + i,     vmulq_f32(g0, vld1q_f32(up + i)));
+        vst1q_f32(out + i + 4, vmulq_f32(g1, vld1q_f32(up + i + 4)));
+    }
+    for (; i + 4 <= n; i += 4) {
+        float32x4_t g0 = neon_silu_f32(vld1q_f32(gate + i));
+        vst1q_f32(out + i, vmulq_f32(g0, vld1q_f32(up + i)));
+    }
+#endif
+    for (; i < n; i++) {
+        float z = gate[i];
+        float s;
+        if (z < -87.0f) s = 0.0f;
+        else if (z > 87.0f) s = z;
+        else s = z / (1.0f + expf(-z));
+        out[i] = s * up[i];
+    }
+}
+
 void vec_store_kv_f16(uint16_t *dst_f16, const float *src, int n) {
     int i = 0;
 #if defined(__aarch64__)
@@ -795,6 +833,63 @@ void vec_store_kv_f16(uint16_t *dst_f16, const float *src, int n) {
     }
 #endif
     for (; i < n; i++) dst_f16[i] = bsct_f32_to_f16(src[i]);
+}
+
+void kv_quantize_q8_0(block_q8_0_t *dst, const float *src, int n) {
+    int nb = n / 32;
+    for (int b = 0; b < nb; b++) {
+        const float *xb = src + (size_t)b * 32u;
+#if defined(__aarch64__)
+        float32x4_t x0 = vld1q_f32(xb + 0);
+        float32x4_t x1 = vld1q_f32(xb + 4);
+        float32x4_t x2 = vld1q_f32(xb + 8);
+        float32x4_t x3 = vld1q_f32(xb + 12);
+        float32x4_t x4 = vld1q_f32(xb + 16);
+        float32x4_t x5 = vld1q_f32(xb + 20);
+        float32x4_t x6 = vld1q_f32(xb + 24);
+        float32x4_t x7 = vld1q_f32(xb + 28);
+        float32x4_t m01 = vmaxq_f32(vabsq_f32(x0), vabsq_f32(x1));
+        float32x4_t m23 = vmaxq_f32(vabsq_f32(x2), vabsq_f32(x3));
+        float32x4_t m45 = vmaxq_f32(vabsq_f32(x4), vabsq_f32(x5));
+        float32x4_t m67 = vmaxq_f32(vabsq_f32(x6), vabsq_f32(x7));
+        float amax = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m01, m23), vmaxq_f32(m45, m67)));
+        float d = amax > 0.0f ? amax / 127.0f : 0.0f;
+        uint16_t dh = bsct_f32_to_f16(d);
+        float dq = bsct_f16_to_f32(dh);
+        float id = dq > 0.0f ? 1.0f / dq : 0.0f;
+        dst[b].d = dh;
+        int16x8_t q01 = vcombine_s16(vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(x0, id))),
+                                     vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(x1, id))));
+        int16x8_t q23 = vcombine_s16(vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(x2, id))),
+                                     vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(x3, id))));
+        int16x8_t q45 = vcombine_s16(vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(x4, id))),
+                                     vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(x5, id))));
+        int16x8_t q67 = vcombine_s16(vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(x6, id))),
+                                     vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(x7, id))));
+        int8x16_t vmin_v = vdupq_n_s8(-127);
+        int8x16_t lo = vmaxq_s8(vcombine_s8(vqmovn_s16(q01), vqmovn_s16(q23)), vmin_v);
+        int8x16_t hi = vmaxq_s8(vcombine_s8(vqmovn_s16(q45), vqmovn_s16(q67)), vmin_v);
+        vst1q_s8(dst[b].qs, lo);
+        vst1q_s8(dst[b].qs + 16, hi);
+#else
+        float amax = 0.0f;
+        for (int j = 0; j < 32; j++) {
+            float a = fabsf(xb[j]);
+            if (a > amax) amax = a;
+        }
+        float d = amax > 0.0f ? amax / 127.0f : 0.0f;
+        uint16_t dh = bsct_f32_to_f16(d);
+        float dq = bsct_f16_to_f32(dh);
+        float id = dq > 0.0f ? 1.0f / dq : 0.0f;
+        dst[b].d = dh;
+        for (int j = 0; j < 32; j++) {
+            int v = (int)lrintf(xb[j] * id);
+            if (v > 127) v = 127;
+            if (v < -127) v = -127;
+            dst[b].qs[j] = (int8_t)v;
+        }
+#endif
+    }
 }
 
 static inline float dot_f32_f16(const float *q, const uint16_t *k_f16, int n) {
@@ -923,6 +1018,501 @@ static inline float vec_exp_sub_sum(float *s, int n, float max_s) {
     return sum_e;
 }
 
+static inline void dot2_f32_f16(
+    const float *q0, const float *q1,
+    const uint16_t *k_f16, int n,
+    float *d0, float *d1
+) {
+    int i = 0;
+    float s0 = 0.0f, s1 = 0.0f;
+#if defined(__aarch64__)
+    float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+    for (; i + 8 <= n; i += 8) {
+        float32x4_t k0 = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(k_f16 + i)));
+        float32x4_t k1 = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(k_f16 + i + 4)));
+        a0 = vmlaq_f32(a0, vld1q_f32(q0 + i), k0);
+        a1 = vmlaq_f32(a1, vld1q_f32(q1 + i), k0);
+        a0 = vmlaq_f32(a0, vld1q_f32(q0 + i + 4), k1);
+        a1 = vmlaq_f32(a1, vld1q_f32(q1 + i + 4), k1);
+    }
+    for (; i + 4 <= n; i += 4) {
+        float32x4_t k0 = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(k_f16 + i)));
+        a0 = vmlaq_f32(a0, vld1q_f32(q0 + i), k0);
+        a1 = vmlaq_f32(a1, vld1q_f32(q1 + i), k0);
+    }
+    s0 = vaddvq_f32(a0);
+    s1 = vaddvq_f32(a1);
+#endif
+    for (; i < n; i++) {
+        float kv = bsct_f16_to_f32(k_f16[i]);
+        s0 += q0[i] * kv;
+        s1 += q1[i] * kv;
+    }
+    *d0 = s0; *d1 = s1;
+}
+
+static inline void axpy2_f16_to_f32(
+    float *o0, float *o1,
+    const uint16_t *v_f16, float a0, float a1, int n
+) {
+    int i = 0;
+#if defined(__aarch64__)
+    float32x4_t va0 = vdupq_n_f32(a0), va1 = vdupq_n_f32(a1);
+    for (; i + 4 <= n; i += 4) {
+        float32x4_t vv = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(v_f16 + i)));
+        vst1q_f32(o0 + i, vmlaq_f32(vld1q_f32(o0 + i), vv, va0));
+        vst1q_f32(o1 + i, vmlaq_f32(vld1q_f32(o1 + i), vv, va1));
+    }
+#endif
+    for (; i < n; i++) {
+        float vv = bsct_f16_to_f32(v_f16[i]);
+        o0[i] += a0 * vv;
+        o1[i] += a1 * vv;
+    }
+}
+
+static inline float dot_f32_q8(const float *q, const block_q8_0_t *k, int n_blocks) {
+    float sum = 0.0f;
+#if defined(__aarch64__)
+    for (int b = 0; b < n_blocks; b++) {
+        uint16x4_t dh = vld1_lane_u16(&k[b].d, vdup_n_u16(0), 0);
+        float d = vgetq_lane_f32(vcvt_f32_f16(vreinterpret_f16_u16(dh)), 0);
+        int8x16_t lo = vld1q_s8(k[b].qs);
+        int8x16_t hi = vld1q_s8(k[b].qs + 16);
+        int16x8_t lo0 = vmovl_s8(vget_low_s8(lo)), lo1 = vmovl_s8(vget_high_s8(lo));
+        int16x8_t hi0 = vmovl_s8(vget_low_s8(hi)), hi1 = vmovl_s8(vget_high_s8(hi));
+        const float *qb = q + (size_t)b * 32u;
+        float32x4_t acc = vdupq_n_f32(0.0f);
+        acc = vmlaq_f32(acc, vld1q_f32(qb + 0),  vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo0))));
+        acc = vmlaq_f32(acc, vld1q_f32(qb + 4),  vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo0))));
+        acc = vmlaq_f32(acc, vld1q_f32(qb + 8),  vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo1))));
+        acc = vmlaq_f32(acc, vld1q_f32(qb + 12), vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo1))));
+        acc = vmlaq_f32(acc, vld1q_f32(qb + 16), vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi0))));
+        acc = vmlaq_f32(acc, vld1q_f32(qb + 20), vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi0))));
+        acc = vmlaq_f32(acc, vld1q_f32(qb + 24), vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi1))));
+        acc = vmlaq_f32(acc, vld1q_f32(qb + 28), vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi1))));
+        sum += d * vaddvq_f32(acc);
+    }
+#else
+    for (int b = 0; b < n_blocks; b++) {
+        float d = bsct_f16_to_f32(k[b].d);
+        const float *qb = q + (size_t)b * 32u;
+        float bs = 0.0f;
+        for (int j = 0; j < 32; j++) bs += qb[j] * (float)k[b].qs[j];
+        sum += d * bs;
+    }
+#endif
+    return sum;
+}
+
+static inline void dot2_f32_q8(
+    const float *q0, const float *q1,
+    const block_q8_0_t *k, int n_blocks,
+    float *d0, float *d1
+) {
+    float s0 = 0.0f, s1 = 0.0f;
+#if defined(__aarch64__)
+    for (int b = 0; b < n_blocks; b++) {
+        uint16x4_t dh = vld1_lane_u16(&k[b].d, vdup_n_u16(0), 0);
+        float d = vgetq_lane_f32(vcvt_f32_f16(vreinterpret_f16_u16(dh)), 0);
+        int8x16_t lo = vld1q_s8(k[b].qs);
+        int8x16_t hi = vld1q_s8(k[b].qs + 16);
+        int16x8_t lo0 = vmovl_s8(vget_low_s8(lo)), lo1 = vmovl_s8(vget_high_s8(lo));
+        int16x8_t hi0 = vmovl_s8(vget_low_s8(hi)), hi1 = vmovl_s8(vget_high_s8(hi));
+        float32x4_t kv[8] = {
+            vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo0))),
+            vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo0))),
+            vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo1))),
+            vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo1))),
+            vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi0))),
+            vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi0))),
+            vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi1))),
+            vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi1)))
+        };
+        const float *qb0 = q0 + (size_t)b * 32u;
+        const float *qb1 = q1 + (size_t)b * 32u;
+        float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+        for (int j = 0; j < 8; j++) {
+            a0 = vmlaq_f32(a0, vld1q_f32(qb0 + j * 4), kv[j]);
+            a1 = vmlaq_f32(a1, vld1q_f32(qb1 + j * 4), kv[j]);
+        }
+        s0 += d * vaddvq_f32(a0);
+        s1 += d * vaddvq_f32(a1);
+    }
+#else
+    for (int b = 0; b < n_blocks; b++) {
+        float d = bsct_f16_to_f32(k[b].d);
+        const float *qb0 = q0 + (size_t)b * 32u;
+        const float *qb1 = q1 + (size_t)b * 32u;
+        float b0 = 0.0f, b1 = 0.0f;
+        for (int j = 0; j < 32; j++) {
+            float kv = (float)k[b].qs[j];
+            b0 += qb0[j] * kv;
+            b1 += qb1[j] * kv;
+        }
+        s0 += d * b0;
+        s1 += d * b1;
+    }
+#endif
+    *d0 = s0; *d1 = s1;
+}
+
+static inline void axpy_q8_to_f32(float *out, const block_q8_0_t *v, float a, int n_blocks) {
+#if defined(__aarch64__)
+    for (int b = 0; b < n_blocks; b++) {
+        uint16x4_t dh = vld1_lane_u16(&v[b].d, vdup_n_u16(0), 0);
+        float sc = a * vgetq_lane_f32(vcvt_f32_f16(vreinterpret_f16_u16(dh)), 0);
+        float32x4_t va = vdupq_n_f32(sc);
+        int8x16_t lo = vld1q_s8(v[b].qs);
+        int8x16_t hi = vld1q_s8(v[b].qs + 16);
+        int16x8_t lo0 = vmovl_s8(vget_low_s8(lo)), lo1 = vmovl_s8(vget_high_s8(lo));
+        int16x8_t hi0 = vmovl_s8(vget_low_s8(hi)), hi1 = vmovl_s8(vget_high_s8(hi));
+        float *ob = out + (size_t)b * 32u;
+        vst1q_f32(ob + 0,  vmlaq_f32(vld1q_f32(ob + 0),  vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo0))),  va));
+        vst1q_f32(ob + 4,  vmlaq_f32(vld1q_f32(ob + 4),  vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo0))), va));
+        vst1q_f32(ob + 8,  vmlaq_f32(vld1q_f32(ob + 8),  vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo1))),  va));
+        vst1q_f32(ob + 12, vmlaq_f32(vld1q_f32(ob + 12), vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo1))), va));
+        vst1q_f32(ob + 16, vmlaq_f32(vld1q_f32(ob + 16), vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi0))),  va));
+        vst1q_f32(ob + 20, vmlaq_f32(vld1q_f32(ob + 20), vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi0))), va));
+        vst1q_f32(ob + 24, vmlaq_f32(vld1q_f32(ob + 24), vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi1))),  va));
+        vst1q_f32(ob + 28, vmlaq_f32(vld1q_f32(ob + 28), vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi1))), va));
+    }
+#else
+    for (int b = 0; b < n_blocks; b++) {
+        float sc = a * bsct_f16_to_f32(v[b].d);
+        float *ob = out + (size_t)b * 32u;
+        for (int j = 0; j < 32; j++) ob[j] += sc * (float)v[b].qs[j];
+    }
+#endif
+}
+
+static inline void axpy2_q8_to_f32(
+    float *o0, float *o1,
+    const block_q8_0_t *v, float a0, float a1, int n_blocks
+) {
+#if defined(__aarch64__)
+    for (int b = 0; b < n_blocks; b++) {
+        uint16x4_t dh = vld1_lane_u16(&v[b].d, vdup_n_u16(0), 0);
+        float d = vgetq_lane_f32(vcvt_f32_f16(vreinterpret_f16_u16(dh)), 0);
+        float32x4_t va0 = vdupq_n_f32(a0 * d);
+        float32x4_t va1 = vdupq_n_f32(a1 * d);
+        int8x16_t lo = vld1q_s8(v[b].qs);
+        int8x16_t hi = vld1q_s8(v[b].qs + 16);
+        int16x8_t lo0 = vmovl_s8(vget_low_s8(lo)), lo1 = vmovl_s8(vget_high_s8(lo));
+        int16x8_t hi0 = vmovl_s8(vget_low_s8(hi)), hi1 = vmovl_s8(vget_high_s8(hi));
+        float32x4_t vv[8] = {
+            vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo0))),
+            vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo0))),
+            vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo1))),
+            vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo1))),
+            vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi0))),
+            vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi0))),
+            vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi1))),
+            vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi1)))
+        };
+        float *ob0 = o0 + (size_t)b * 32u;
+        float *ob1 = o1 + (size_t)b * 32u;
+        for (int j = 0; j < 8; j++) {
+            vst1q_f32(ob0 + j * 4, vmlaq_f32(vld1q_f32(ob0 + j * 4), vv[j], va0));
+            vst1q_f32(ob1 + j * 4, vmlaq_f32(vld1q_f32(ob1 + j * 4), vv[j], va1));
+        }
+    }
+#else
+    for (int b = 0; b < n_blocks; b++) {
+        float d = bsct_f16_to_f32(v[b].d);
+        float sc0 = a0 * d, sc1 = a1 * d;
+        float *ob0 = o0 + (size_t)b * 32u;
+        float *ob1 = o1 + (size_t)b * 32u;
+        for (int j = 0; j < 32; j++) {
+            float vv = (float)v[b].qs[j];
+            ob0[j] += sc0 * vv;
+            ob1[j] += sc1 * vv;
+        }
+    }
+#endif
+}
+
+static void attn_gqa_f16_group(
+    float *attn_out,
+    const float *q,
+    const uint16_t *k_cache,
+    const uint16_t *v_cache,
+    int kv_stride,
+    int kv_head_off,
+    int h_start,
+    int h_count,
+    int head_dim,
+    const int seg_slots[2],
+    const int seg_lens[2],
+    int n_segs,
+    float attn_scale
+) {
+    int h = 0;
+    for (; h + 4 <= h_count; h += 4) {
+        const float *q0 = q + (size_t)(h_start + h + 0) * head_dim;
+        const float *q1 = q0 + head_dim;
+        const float *q2 = q1 + head_dim;
+        const float *q3 = q2 + head_dim;
+        float *o0 = attn_out + (size_t)(h_start + h + 0) * head_dim;
+        float *o1 = o0 + head_dim;
+        float *o2 = o1 + head_dim;
+        float *o3 = o2 + head_dim;
+        memset(o0, 0, (size_t)4 * head_dim * sizeof(float));
+        float m[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+        float l[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float s0[64], s1[64], s2[64], s3[64];
+        for (int sg = 0; sg < n_segs; sg++) {
+            int sbase = seg_slots[sg], slen = seg_lens[sg];
+            for (int off = 0; off < slen; off += 64) {
+                int cn = slen - off; if (cn > 64) cn = 64;
+                float tm0 = -INFINITY, tm1 = -INFINITY, tm2 = -INFINITY, tm3 = -INFINITY;
+                for (int j = 0; j < cn; j++) {
+                    const uint16_t *kt = k_cache + (size_t)(sbase + off + j) * kv_stride + kv_head_off;
+                    if (j + 2 < cn) __builtin_prefetch(kt + (size_t)kv_stride * 2, 0, 0);
+                    float d0, d1, d2, d3;
+                    dot4_f32_f16(q0, q1, q2, q3, kt, head_dim, &d0, &d1, &d2, &d3);
+                    d0 *= attn_scale; d1 *= attn_scale; d2 *= attn_scale; d3 *= attn_scale;
+                    s0[j] = d0; if (d0 > tm0) tm0 = d0;
+                    s1[j] = d1; if (d1 > tm1) tm1 = d1;
+                    s2[j] = d2; if (d2 > tm2) tm2 = d2;
+                    s3[j] = d3; if (d3 > tm3) tm3 = d3;
+                }
+                float *os[4] = {o0, o1, o2, o3};
+                float *ss[4] = {s0, s1, s2, s3};
+                float tms[4] = {tm0, tm1, tm2, tm3};
+                for (int k = 0; k < 4; k++) {
+                    float nm = (tms[k] > m[k]) ? tms[k] : m[k];
+                    if (m[k] != -INFINITY) {
+                        float alpha = expf(m[k] - nm);
+                        if (alpha != 1.0f) { vec_scale(os[k], alpha, head_dim); l[k] *= alpha; }
+                    }
+                    m[k] = nm;
+                    l[k] += vec_exp_sub_sum(ss[k], cn, nm);
+                }
+                for (int j = 0; j < cn; j++) {
+                    const uint16_t *vt = v_cache + (size_t)(sbase + off + j) * kv_stride + kv_head_off;
+                    if (j + 2 < cn) __builtin_prefetch(vt + (size_t)kv_stride * 2, 0, 0);
+                    axpy4_f16_to_f32(o0, o1, o2, o3, vt, s0[j], s1[j], s2[j], s3[j], head_dim);
+                }
+            }
+        }
+        for (int k = 0; k < 4; k++) {
+            float *ok = attn_out + (size_t)(h_start + h + k) * head_dim;
+            vec_scale(ok, l[k] > 0.0f ? 1.0f / l[k] : 0.0f, head_dim);
+        }
+    }
+    for (; h + 2 <= h_count; h += 2) {
+        const float *q0 = q + (size_t)(h_start + h + 0) * head_dim;
+        const float *q1 = q0 + head_dim;
+        float *o0 = attn_out + (size_t)(h_start + h + 0) * head_dim;
+        float *o1 = o0 + head_dim;
+        memset(o0, 0, (size_t)2 * head_dim * sizeof(float));
+        float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.0f, l1 = 0.0f;
+        float s0[64], s1[64];
+        for (int sg = 0; sg < n_segs; sg++) {
+            int sbase = seg_slots[sg], slen = seg_lens[sg];
+            for (int off = 0; off < slen; off += 64) {
+                int cn = slen - off; if (cn > 64) cn = 64;
+                float tm0 = -INFINITY, tm1 = -INFINITY;
+                for (int j = 0; j < cn; j++) {
+                    const uint16_t *kt = k_cache + (size_t)(sbase + off + j) * kv_stride + kv_head_off;
+                    if (j + 2 < cn) __builtin_prefetch(kt + (size_t)kv_stride * 2, 0, 0);
+                    float d0, d1;
+                    dot2_f32_f16(q0, q1, kt, head_dim, &d0, &d1);
+                    d0 *= attn_scale; d1 *= attn_scale;
+                    s0[j] = d0; if (d0 > tm0) tm0 = d0;
+                    s1[j] = d1; if (d1 > tm1) tm1 = d1;
+                }
+                float nm0 = tm0 > m0 ? tm0 : m0;
+                if (m0 != -INFINITY) { float a = expf(m0 - nm0); if (a != 1.0f) { vec_scale(o0, a, head_dim); l0 *= a; } }
+                m0 = nm0; l0 += vec_exp_sub_sum(s0, cn, nm0);
+                float nm1 = tm1 > m1 ? tm1 : m1;
+                if (m1 != -INFINITY) { float a = expf(m1 - nm1); if (a != 1.0f) { vec_scale(o1, a, head_dim); l1 *= a; } }
+                m1 = nm1; l1 += vec_exp_sub_sum(s1, cn, nm1);
+                for (int j = 0; j < cn; j++) {
+                    const uint16_t *vt = v_cache + (size_t)(sbase + off + j) * kv_stride + kv_head_off;
+                    if (j + 2 < cn) __builtin_prefetch(vt + (size_t)kv_stride * 2, 0, 0);
+                    axpy2_f16_to_f32(o0, o1, vt, s0[j], s1[j], head_dim);
+                }
+            }
+        }
+        vec_scale(o0, l0 > 0.0f ? 1.0f / l0 : 0.0f, head_dim);
+        vec_scale(o1, l1 > 0.0f ? 1.0f / l1 : 0.0f, head_dim);
+    }
+    for (; h < h_count; h++) {
+        const float *qh = q + (size_t)(h_start + h) * head_dim;
+        float *oh = attn_out + (size_t)(h_start + h) * head_dim;
+        memset(oh, 0, (size_t)head_dim * sizeof(float));
+        float m0 = -INFINITY, l0 = 0.0f, s0[64];
+        for (int sg = 0; sg < n_segs; sg++) {
+            int sbase = seg_slots[sg], slen = seg_lens[sg];
+            for (int off = 0; off < slen; off += 64) {
+                int cn = slen - off; if (cn > 64) cn = 64;
+                float tm = -INFINITY;
+                for (int j = 0; j < cn; j++) {
+                    const uint16_t *kt = k_cache + (size_t)(sbase + off + j) * kv_stride + kv_head_off;
+                    if (j + 2 < cn) __builtin_prefetch(kt + (size_t)kv_stride * 2, 0, 0);
+                    float d = dot_f32_f16(qh, kt, head_dim) * attn_scale;
+                    s0[j] = d; if (d > tm) tm = d;
+                }
+                float nm = tm > m0 ? tm : m0;
+                if (m0 != -INFINITY) { float a = expf(m0 - nm); if (a != 1.0f) { vec_scale(oh, a, head_dim); l0 *= a; } }
+                m0 = nm; l0 += vec_exp_sub_sum(s0, cn, nm);
+                for (int j = 0; j < cn; j++) {
+                    const uint16_t *vt = v_cache + (size_t)(sbase + off + j) * kv_stride + kv_head_off;
+                    if (j + 2 < cn) __builtin_prefetch(vt + (size_t)kv_stride * 2, 0, 0);
+                    axpy_f16_to_f32(oh, vt, s0[j], head_dim);
+                }
+            }
+        }
+        vec_scale(oh, l0 > 0.0f ? 1.0f / l0 : 0.0f, head_dim);
+    }
+}
+
+static void attn_gqa_q8_group(
+    float *attn_out,
+    const float *q,
+    const block_q8_0_t *k_cache,
+    const block_q8_0_t *v_cache,
+    int kv_blocks_stride,
+    int kv_head_blk_off,
+    int h_start,
+    int h_count,
+    int head_dim,
+    const int seg_slots[2],
+    const int seg_lens[2],
+    int n_segs,
+    float attn_scale
+) {
+    int n_blocks = head_dim / 32;
+    int h = 0;
+    for (; h + 2 <= h_count; h += 2) {
+        const float *q0 = q + (size_t)(h_start + h + 0) * head_dim;
+        const float *q1 = q0 + head_dim;
+        float *o0 = attn_out + (size_t)(h_start + h + 0) * head_dim;
+        float *o1 = o0 + head_dim;
+        memset(o0, 0, (size_t)2 * head_dim * sizeof(float));
+        float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.0f, l1 = 0.0f;
+        float s0[64], s1[64];
+        for (int sg = 0; sg < n_segs; sg++) {
+            int sbase = seg_slots[sg], slen = seg_lens[sg];
+            for (int off = 0; off < slen; off += 64) {
+                int cn = slen - off; if (cn > 64) cn = 64;
+                float tm0 = -INFINITY, tm1 = -INFINITY;
+                for (int j = 0; j < cn; j++) {
+                    const block_q8_0_t *kt = k_cache + (size_t)(sbase + off + j) * kv_blocks_stride + kv_head_blk_off;
+                    if (j + 2 < cn) __builtin_prefetch(kt + (size_t)kv_blocks_stride * 2, 0, 0);
+                    float d0, d1;
+                    dot2_f32_q8(q0, q1, kt, n_blocks, &d0, &d1);
+                    d0 *= attn_scale; d1 *= attn_scale;
+                    s0[j] = d0; if (d0 > tm0) tm0 = d0;
+                    s1[j] = d1; if (d1 > tm1) tm1 = d1;
+                }
+                float nm0 = tm0 > m0 ? tm0 : m0;
+                if (m0 != -INFINITY) { float a = expf(m0 - nm0); if (a != 1.0f) { vec_scale(o0, a, head_dim); l0 *= a; } }
+                m0 = nm0; l0 += vec_exp_sub_sum(s0, cn, nm0);
+                float nm1 = tm1 > m1 ? tm1 : m1;
+                if (m1 != -INFINITY) { float a = expf(m1 - nm1); if (a != 1.0f) { vec_scale(o1, a, head_dim); l1 *= a; } }
+                m1 = nm1; l1 += vec_exp_sub_sum(s1, cn, nm1);
+                for (int j = 0; j < cn; j++) {
+                    const block_q8_0_t *vt = v_cache + (size_t)(sbase + off + j) * kv_blocks_stride + kv_head_blk_off;
+                    if (j + 2 < cn) __builtin_prefetch(vt + (size_t)kv_blocks_stride * 2, 0, 0);
+                    axpy2_q8_to_f32(o0, o1, vt, s0[j], s1[j], n_blocks);
+                }
+            }
+        }
+        vec_scale(o0, l0 > 0.0f ? 1.0f / l0 : 0.0f, head_dim);
+        vec_scale(o1, l1 > 0.0f ? 1.0f / l1 : 0.0f, head_dim);
+    }
+    for (; h < h_count; h++) {
+        const float *qh = q + (size_t)(h_start + h) * head_dim;
+        float *oh = attn_out + (size_t)(h_start + h) * head_dim;
+        memset(oh, 0, (size_t)head_dim * sizeof(float));
+        float m0 = -INFINITY, l0 = 0.0f, s0[64];
+        for (int sg = 0; sg < n_segs; sg++) {
+            int sbase = seg_slots[sg], slen = seg_lens[sg];
+            for (int off = 0; off < slen; off += 64) {
+                int cn = slen - off; if (cn > 64) cn = 64;
+                float tm = -INFINITY;
+                for (int j = 0; j < cn; j++) {
+                    const block_q8_0_t *kt = k_cache + (size_t)(sbase + off + j) * kv_blocks_stride + kv_head_blk_off;
+                    if (j + 2 < cn) __builtin_prefetch(kt + (size_t)kv_blocks_stride * 2, 0, 0);
+                    float d = dot_f32_q8(qh, kt, n_blocks) * attn_scale;
+                    s0[j] = d; if (d > tm) tm = d;
+                }
+                float nm = tm > m0 ? tm : m0;
+                if (m0 != -INFINITY) { float a = expf(m0 - nm); if (a != 1.0f) { vec_scale(oh, a, head_dim); l0 *= a; } }
+                m0 = nm; l0 += vec_exp_sub_sum(s0, cn, nm);
+                for (int j = 0; j < cn; j++) {
+                    const block_q8_0_t *vt = v_cache + (size_t)(sbase + off + j) * kv_blocks_stride + kv_head_blk_off;
+                    if (j + 2 < cn) __builtin_prefetch(vt + (size_t)kv_blocks_stride * 2, 0, 0);
+                    axpy_q8_to_f32(oh, vt, s0[j], n_blocks);
+                }
+            }
+        }
+        vec_scale(oh, l0 > 0.0f ? 1.0f / l0 : 0.0f, head_dim);
+    }
+}
+
+static void attn_compute_segs(int pos, int window, int cache_cap, int seg_slots[2], int seg_lens[2], int *n_segs) {
+    int start = pos - window + 1;
+    if (start < 0) start = 0;
+    int len = pos - start + 1;
+    int first_slot = start % cache_cap;
+    seg_slots[0] = first_slot;
+    seg_slots[1] = 0;
+    seg_lens[0] = len <= cache_cap - first_slot ? len : cache_cap - first_slot;
+    seg_lens[1] = len - seg_lens[0];
+    *n_segs = seg_lens[1] > 0 ? 2 : 1;
+}
+
+void vec_attn_gqa_layer_f16(
+    float *attn_out,
+    const float *q,
+    const uint16_t *k_cache,
+    const uint16_t *v_cache,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    int pos,
+    int window,
+    int cache_cap,
+    float attn_scale
+) {
+    int seg_slots[2], seg_lens[2], n_segs = 1;
+    attn_compute_segs(pos, window, cache_cap, seg_slots, seg_lens, &n_segs);
+    int heads_per_kv = num_heads / num_kv_heads;
+    int kv_stride = num_kv_heads * head_dim;
+    for (int kh = 0; kh < num_kv_heads; kh++) {
+        attn_gqa_f16_group(attn_out, q, k_cache, v_cache, kv_stride, kh * head_dim,
+                           kh * heads_per_kv, heads_per_kv, head_dim, seg_slots, seg_lens, n_segs, attn_scale);
+    }
+}
+
+void vec_attn_gqa_layer_q8(
+    float *attn_out,
+    const float *q,
+    const block_q8_0_t *k_cache,
+    const block_q8_0_t *v_cache,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    int pos,
+    int window,
+    int cache_cap,
+    float attn_scale
+) {
+    int seg_slots[2], seg_lens[2], n_segs = 1;
+    attn_compute_segs(pos, window, cache_cap, seg_slots, seg_lens, &n_segs);
+    int heads_per_kv = num_heads / num_kv_heads;
+    int hd_blocks = head_dim / 32;
+    int kv_blocks_stride = num_kv_heads * hd_blocks;
+    for (int kh = 0; kh < num_kv_heads; kh++) {
+        attn_gqa_q8_group(attn_out, q, k_cache, v_cache, kv_blocks_stride, kh * hd_blocks,
+                          kh * heads_per_kv, heads_per_kv, head_dim, seg_slots, seg_lens, n_segs, attn_scale);
+    }
+}
+
 void vec_attn_mqa_layer(
     float *attn_out,
     const float *q,
@@ -936,112 +1526,72 @@ void vec_attn_mqa_layer(
     float attn_scale,
     float *scores
 ) {
-    int start = pos - window + 1;
-    if (start < 0) start = 0;
-    int len = pos - start + 1;
-    int first_slot = start % cache_cap;
-    int seg_slots[2] = { first_slot, 0 };
-    int seg_lens[2]  = { len <= cache_cap - first_slot ? len : cache_cap - first_slot, 0 };
-    seg_lens[1] = len - seg_lens[0];
-    int n_segs = seg_lens[1] > 0 ? 2 : 1;
+    (void)scores;
+    vec_attn_gqa_layer_f16(attn_out, q, k_cache, v_cache, num_heads, 1, head_dim, pos, window, cache_cap, attn_scale);
+}
 
-    int h = 0;
-    /* 4-head tiled online softmax: reads K/V cache ONCE per 4 heads (4x less KV traffic on MQA). */
-    for (; h + 4 <= num_heads; h += 4) {
-        const float *q0 = q + (size_t)h * head_dim;
-        const float *q1 = q0 + head_dim;
-        const float *q2 = q1 + head_dim;
-        const float *q3 = q2 + head_dim;
-        float *o0 = attn_out + (size_t)h * head_dim;
-        float *o1 = o0 + head_dim;
-        float *o2 = o1 + head_dim;
-        float *o3 = o2 + head_dim;
-        memset(o0, 0, (size_t)4 * head_dim * sizeof(float));
+/* 3-Thread spin-then-park worker pool (pure ARMv8.0 acquire/release, ZERO LSE!) */
+static inline void exec_attn_slice(biscuit_pool_t *p, int tid) {
+    int nh = p->attn_num_heads;
+    int nkv = p->attn_num_kv_heads;
+    int hd = p->attn_head_dim;
+    int heads_per_kv = nh / nkv;
+    int seg_slots[2], seg_lens[2], n_segs = 1;
+    attn_compute_segs(p->attn_pos, p->attn_window, p->attn_cache_cap, seg_slots, seg_lens, &n_segs);
 
-        float m[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
-        float l[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        float s0[64], s1[64], s2[64], s3[64];
-
-        for (int sg = 0; sg < n_segs; sg++) {
-            int sbase = seg_slots[sg];
-            int slen = seg_lens[sg];
-            for (int off = 0; off < slen; off += 64) {
-                int cn = slen - off;
-                if (cn > 64) cn = 64;
-                float tm0 = -INFINITY, tm1 = -INFINITY, tm2 = -INFINITY, tm3 = -INFINITY;
-                for (int j = 0; j < cn; j++) {
-                    const uint16_t *kt = k_cache + (size_t)(sbase + off + j) * head_dim;
-                    if (j + 2 < cn) __builtin_prefetch(kt + (size_t)head_dim * 2, 0, 0);
-                    float d0, d1, d2, d3;
-                    dot4_f32_f16(q0, q1, q2, q3, kt, head_dim, &d0, &d1, &d2, &d3);
-                    d0 *= attn_scale; d1 *= attn_scale; d2 *= attn_scale; d3 *= attn_scale;
-                    s0[j] = d0; if (d0 > tm0) tm0 = d0;
-                    s1[j] = d1; if (d1 > tm1) tm1 = d1;
-                    s2[j] = d2; if (d2 > tm2) tm2 = d2;
-                    s3[j] = d3; if (d3 > tm3) tm3 = d3;
-                }
-
-                float *os[4] = {o0, o1, o2, o3};
-                float *ss[4] = {s0, s1, s2, s3};
-                float tms[4] = {tm0, tm1, tm2, tm3};
-                for (int k = 0; k < 4; k++) {
-                    float nm = (tms[k] > m[k]) ? tms[k] : m[k];
-                    if (m[k] != -INFINITY) {
-                        float alpha = expf(m[k] - nm);
-                        if (alpha != 1.0f) {
-                            vec_scale(os[k], alpha, head_dim);
-                            l[k] *= alpha;
-                        }
-                    }
-                    m[k] = nm;
-                    l[k] += vec_exp_sub_sum(ss[k], cn, nm);
-                }
-
-                for (int j = 0; j < cn; j++) {
-                    const uint16_t *vt = v_cache + (size_t)(sbase + off + j) * head_dim;
-                    if (j + 2 < cn) __builtin_prefetch(vt + (size_t)head_dim * 2, 0, 0);
-                    axpy4_f16_to_f32(o0, o1, o2, o3, vt, s0[j], s1[j], s2[j], s3[j], head_dim);
-                }
+    if (nkv >= p->num_threads) {
+        int k0 = (nkv * tid) / p->num_threads;
+        int k1 = (nkv * (tid + 1)) / p->num_threads;
+        if (k0 >= k1) return;
+        if (p->job_kind == POOL_JOB_ATTN_F16) {
+            int kv_stride = nkv * hd;
+            for (int kh = k0; kh < k1; kh++) {
+                attn_gqa_f16_group(p->attn_out, p->attn_q,
+                                   (const uint16_t *)p->attn_k, (const uint16_t *)p->attn_v,
+                                   kv_stride, kh * hd, kh * heads_per_kv, heads_per_kv,
+                                   hd, seg_slots, seg_lens, n_segs, p->attn_scale);
+            }
+        } else {
+            int hd_blocks = hd / 32;
+            int kv_blocks_stride = nkv * hd_blocks;
+            for (int kh = k0; kh < k1; kh++) {
+                attn_gqa_q8_group(p->attn_out, p->attn_q,
+                                  (const block_q8_0_t *)p->attn_k, (const block_q8_0_t *)p->attn_v,
+                                  kv_blocks_stride, kh * hd_blocks, kh * heads_per_kv, heads_per_kv,
+                                  hd, seg_slots, seg_lens, n_segs, p->attn_scale);
             }
         }
-        vec_scale(o0, l[0] > 0.0f ? 1.0f / l[0] : 0.0f, head_dim);
-        vec_scale(o1, l[1] > 0.0f ? 1.0f / l[1] : 0.0f, head_dim);
-        vec_scale(o2, l[2] > 0.0f ? 1.0f / l[2] : 0.0f, head_dim);
-        vec_scale(o3, l[3] > 0.0f ? 1.0f / l[3] : 0.0f, head_dim);
-    }
-
-    for (; h < num_heads; h++) {
-        const float *qh = q + (size_t)h * head_dim;
-        float max_s = -INFINITY;
-        int out_idx = 0;
-        for (int sg = 0; sg < n_segs; sg++) {
-            int sbase = seg_slots[sg];
-            int slen = seg_lens[sg];
-            for (int j = 0; j < slen; j++) {
-                const uint16_t *kt = k_cache + (size_t)(sbase + j) * head_dim;
-                float s = dot_f32_f16(qh, kt, head_dim) * attn_scale;
-                scores[out_idx++] = s;
-                if (s > max_s) max_s = s;
+    } else {
+        int h0 = (nh * tid) / p->num_threads;
+        int h1 = (nh * (tid + 1)) / p->num_threads;
+        if (h0 >= h1) return;
+        int hcur = h0;
+        while (hcur < h1) {
+            int kh = hcur / heads_per_kv;
+            int grp_end = (kh + 1) * heads_per_kv;
+            int hend = (h1 < grp_end) ? h1 : grp_end;
+            if (p->job_kind == POOL_JOB_ATTN_F16) {
+                attn_gqa_f16_group(p->attn_out, p->attn_q,
+                                   (const uint16_t *)p->attn_k, (const uint16_t *)p->attn_v,
+                                   nkv * hd, kh * hd, hcur, hend - hcur,
+                                   hd, seg_slots, seg_lens, n_segs, p->attn_scale);
+            } else {
+                int hd_blocks = hd / 32;
+                attn_gqa_q8_group(p->attn_out, p->attn_q,
+                                  (const block_q8_0_t *)p->attn_k, (const block_q8_0_t *)p->attn_v,
+                                  nkv * hd_blocks, kh * hd_blocks, hcur, hend - hcur,
+                                  hd, seg_slots, seg_lens, n_segs, p->attn_scale);
             }
-        }
-        float sum_e = vec_exp_sub_sum(scores, len, max_s);
-        float inv_s = sum_e > 0.0f ? 1.0f / sum_e : 0.0f;
-        float *oh = attn_out + (size_t)h * head_dim;
-        memset(oh, 0, (size_t)head_dim * sizeof(float));
-        out_idx = 0;
-        for (int sg = 0; sg < n_segs; sg++) {
-            int sbase = seg_slots[sg];
-            int slen = seg_lens[sg];
-            for (int j = 0; j < slen; j++) {
-                const uint16_t *vt = v_cache + (size_t)(sbase + j) * head_dim;
-                axpy_f16_to_f32(oh, vt, scores[out_idx++] * inv_s, head_dim);
-            }
+            hcur = hend;
         }
     }
 }
 
-/* 3-Thread spin-then-park worker pool (pure ARMv8.0 acquire/release, ZERO LSE!) */
 static inline void exec_slice(biscuit_pool_t *p, int tid) {
+    if (p->job_kind != POOL_JOB_GEMV) {
+        exec_attn_slice(p, tid);
+        return;
+    }
     int al = (p->kernel == KERNEL_Q8_SMULL) ? (((p->N & 3) == 0) ? 4 : 2) : 16;
     int tiles = p->N / al;
     int r0 = ((tiles * tid) / p->num_threads) * al;
@@ -1179,6 +1729,7 @@ void pool_dispatch(
     int N,
     int K
 ) {
+    p->job_kind = POOL_JOB_GEMV;
     p->kernel = kernel;
     p->w = w;
     p->x = x;
@@ -1207,4 +1758,85 @@ void pool_dispatch(
             cpu_relax();
         }
     }
+}
+
+static void pool_dispatch_attn_common(
+    biscuit_pool_t *p,
+    int job_kind,
+    float *attn_out,
+    const float *q,
+    const void *k_cache,
+    const void *v_cache,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    int pos,
+    int window,
+    int cache_cap,
+    float attn_scale
+) {
+    p->job_kind = job_kind;
+    p->attn_out = attn_out;
+    p->attn_q = q;
+    p->attn_k = k_cache;
+    p->attn_v = v_cache;
+    p->attn_num_heads = num_heads;
+    p->attn_num_kv_heads = num_kv_heads;
+    p->attn_head_dim = head_dim;
+    p->attn_pos = pos;
+    p->attn_window = window;
+    p->attn_cache_cap = cache_cap;
+    p->attn_scale = attn_scale;
+
+    if (p->num_threads <= 1) {
+        exec_attn_slice(p, 0);
+        return;
+    }
+    if (atomic_load_explicit(&p->state, memory_order_acquire) != POOL_ACTIVE) {
+        pool_begin_burst(p);
+    }
+    int ep = ++p->local_epoch;
+    atomic_store_explicit(&p->epoch, ep, memory_order_release);
+    exec_attn_slice(p, 0);
+    for (int t = 1; t < p->num_threads; t++) {
+        while (atomic_load_explicit(&p->done[t].done_epoch, memory_order_acquire) != ep) {
+            cpu_relax();
+        }
+    }
+}
+
+void pool_dispatch_attn_f16(
+    biscuit_pool_t *p,
+    float *attn_out,
+    const float *q,
+    const uint16_t *k_cache,
+    const uint16_t *v_cache,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    int pos,
+    int window,
+    int cache_cap,
+    float attn_scale
+) {
+    pool_dispatch_attn_common(p, POOL_JOB_ATTN_F16, attn_out, q, k_cache, v_cache,
+                              num_heads, num_kv_heads, head_dim, pos, window, cache_cap, attn_scale);
+}
+
+void pool_dispatch_attn_q8(
+    biscuit_pool_t *p,
+    float *attn_out,
+    const float *q,
+    const block_q8_0_t *k_cache,
+    const block_q8_0_t *v_cache,
+    int num_heads,
+    int num_kv_heads,
+    int head_dim,
+    int pos,
+    int window,
+    int cache_cap,
+    float attn_scale
+) {
+    pool_dispatch_attn_common(p, POOL_JOB_ATTN_Q8, attn_out, q, k_cache, v_cache,
+                              num_heads, num_kv_heads, head_dim, pos, window, cache_cap, attn_scale);
 }

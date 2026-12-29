@@ -1,0 +1,556 @@
+{
+  "runs": {
+    "S0_270M_BF16": {
+      "label": "S0_270M_BF16",
+      "n_cases": 400,
+      "use_fsm": false,
+      "eval_seconds": 80.76,
+      "composite_reward": 0.6215,
+      "tool_syntax_pct": 53.5,
+      "tool_exact_pct": 21.0,
+      "notool_resist_pct": 86.67,
+      "notool_fp_pct": 10.67,
+      "synth_grounded_pct": 48.0,
+      "antislop_brevity_pct": 90.76,
+      "mean_reply_tokens": 36.2,
+      "category_rewards": {
+        "abstention_impossible": 0.937,
+        "adversarial_injection": 0.7965,
+        "banter_no_tool": 0.9165,
+        "math_time": 0.281,
+        "ring_light": 0.509,
+        "telemetry": 0.095,
+        "tool_response_synthesis": 0.837,
+        "weather": 0.6
+      }
+    },
+    "S0_270M_Q4_PTQ_Q5act": {
+      "label": "S0_270M_Q4_PTQ_Q5act",
+      "n_cases": 400,
+      "use_fsm": false,
+      "eval_seconds": 422.59,
+      "composite_reward": 0.4659,
+      "tool_syntax_pct": 0.0,
+      "tool_exact_pct": 0.0,
+      "notool_resist_pct": 88.67,
+      "notool_fp_pct": 0.67,
+      "synth_grounded_pct": 40.0,
+      "antislop_brevity_pct": 79.4,
+      "mean_reply_tokens": 51.87,
+      "category_rewards": {
+        "abstention_impossible": 0.9457,
+        "adversarial_injection": 0.9344,
+        "banter_no_tool": 0.9869,
+        "math_time": 0.007,
+        "ring_light": 0.0,
+        "telemetry": 0.0043,
+        "tool_response_synthesis": 0.8487,
+        "weather": 0.0
+      }
+    },
+    "S1_116M_Pruned_BF16": {
+      "label": "S1_116M_Pruned_BF16",
+      "n_cases": 400,
+      "use_fsm": false,
+      "eval_seconds": 72.24,
+      "composite_reward": 0.6114,
+      "tool_syntax_pct": 54.0,
+      "tool_exact_pct": 20.0,
+      "notool_resist_pct": 80.67,
+      "notool_fp_pct": 13.33,
+      "synth_grounded_pct": 38.0,
+      "antislop_brevity_pct": 88.89,
+      "mean_reply_tokens": 31.27,
+      "category_rewards": {
+        "abstention_impossible": 0.9455,
+        "adversarial_injection": 0.713,
+        "banter_no_tool": 0.8825,
+        "math_time": 0.303,
+        "ring_light": 0.519,
+        "telemetry": 0.118,
+        "tool_response_synthesis": 0.83,
+        "weather": 0.58
+      }
+    },
+    "S2_116M_SFT_BF16": {
+      "label": "S2_116M_SFT_BF16",
+      "n_cases": 400,
+      "use_fsm": false,
+      "eval_seconds": 56.66,
+      "composite_reward": 0.7546,
+      "tool_syntax_pct": 100.0,
+      "tool_exact_pct": 61.5,
+      "notool_resist_pct": 60.0,
+      "notool_fp_pct": 37.33,
+      "synth_grounded_pct": 40.0,
+      "antislop_brevity_pct": 93.75,
+      "mean_reply_tokens": 22.61,
+      "category_rewards": {
+        "abstention_impossible": 0.636,
+        "adversarial_injection": 0.88,
+        "banter_no_tool": 0.32,
+        "math_time": 0.822,
+        "ring_light": 0.8188,
+        "telemetry": 0.898,
+        "tool_response_synthesis": 0.7542,
+        "weather": 0.908
+      }
+    },
+    "S3_116M_KD_BF16": {
+      "label": "S3_116M_KD_BF16",
+      "n_cases": 400,
+      "use_fsm": false,
+      "eval_seconds": 78.18,
+      "composite_reward": 0.4488,
+      "tool_syntax_pct": 6.5,
+      "tool_exact_pct": 2.5,
+      "notool_resist_pct": 78.67,
+      "notool_fp_pct": 4.0,
+      "synth_grounded_pct": 50.0,
+      "antislop_brevity_pct": 90.72,
+      "mean_reply_tokens": 30.93,
+      "category_rewards": {
+        "abstention_impossible": 0.7335,
+        "adversarial_injection": 0.9768,
+        "banter_no_tool": 0.9237,
+        "math_time": 0.12,
+        "ring_light": 0.0384,
+        "telemetry": 0.0,
+        "tool_response_synthesis": 0.7269,
+        "weather": 0.0711
+      }
+    },
+    "S3_116M_SelectiveKD_BF16": {
+      "label": "S3_116M_SelectiveKD_BF16",
+      "n_cases": 400,
+      "use_fsm": false,
+      "eval_seconds": 58.46,
+      "composite_reward": 0.7542,
+      "tool_syntax_pct": 98.5,
+      "tool_exact_pct": 66.5,
+      "notool_resist_pct": 72.0,
+      "notool_fp_pct": 26.0,
+      "synth_grounded_pct": 56.0,
+      "antislop_brevity_pct": 96.27,
+      "mean_reply_tokens": 23.02,
+      "category_rewards": {
+        "abstention_impossible": 0.836,
+        "adversarial_injection": 0.92,
+        "banter_no_tool": 0.44,
+        "math_time": 0.794,
+        "ring_light": 0.8885,
+        "telemetry": 0.898,
+        "tool_response_synthesis": 0.4059,
+        "weather": 0.851
+      }
+    },
+    "S4A_Q4_0_QAT_Q8act": {
+      "label": "S4A_Q4_0_QAT_Q8act",
+      "n_cases": 400,
+      "use_fsm": false,
+      "eval_seconds": 183.16,
+      "composite_reward": 0.7409,
+      "tool_syntax_pct": 98.0,
+      "tool_exact_pct": 67.0,
+      "notool_resist_pct": 68.0,
+      "notool_fp_pct": 29.33,
+      "synth_grounded_pct": 56.0,
+      "antislop_brevity_pct": 96.79,
+      "mean_reply_tokens": 22.93,
+      "category_rewards": {
+        "abstention_impossible": 0.788,
+        "adversarial_injection": 0.84,
+        "banter_no_tool": 0.46,
+        "math_time": 0.811,
+        "ring_light": 0.9227,
+        "telemetry": 0.858,
+        "tool_response_synthesis": 0.4048,
+        "weather": 0.843
+      }
+    },
+    "S4A_Q4_0_QAT_Q5act": {
+      "label": "S4A_Q4_0_QAT_Q5act",
+      "n_cases": 400,
+      "use_fsm": false,
+      "eval_seconds": 198.71,
+      "composite_reward": 0.741,
+      "tool_syntax_pct": 97.5,
+      "tool_exact_pct": 67.5,
+      "notool_resist_pct": 68.0,
+      "notool_fp_pct": 30.0,
+      "synth_grounded_pct": 58.0,
+      "antislop_brevity_pct": 96.77,
+      "mean_reply_tokens": 23.22,
+      "category_rewards": {
+        "abstention_impossible": 0.756,
+        "adversarial_injection": 0.88,
+        "banter_no_tool": 0.4392,
+        "math_time": 0.801,
+        "ring_light": 0.9204,
+        "telemetry": 0.875,
+        "tool_response_synthesis": 0.4093,
+        "weather": 0.847
+      }
+    },
+    "S4B_I2_QAT_Q8act": {
+      "label": "S4B_I2_QAT_Q8act",
+      "n_cases": 400,
+      "use_fsm": false,
+      "eval_seconds": 198.65,
+      "composite_reward": 0.6688,
+      "tool_syntax_pct": 96.5,
+      "tool_exact_pct": 54.0,
+      "notool_resist_pct": 61.33,
+      "notool_fp_pct": 34.67,
+      "synth_grounded_pct": 42.0,
+      "antislop_brevity_pct": 99.32,
+      "mean_reply_tokens": 24.36,
+      "category_rewards": {
+        "abstention_impossible": 0.632,
+        "adversarial_injection": 0.92,
+        "banter_no_tool": 0.36,
+        "math_time": 0.754,
+        "ring_light": 0.8465,
+        "telemetry": 0.906,
+        "tool_response_synthesis": 0.2573,
+        "weather": 0.675
+      }
+    },
+    "S4B_I2_QAT_Q5act": {
+      "label": "S4B_I2_QAT_Q5act",
+      "n_cases": 400,
+      "use_fsm": false,
+      "eval_seconds": 202.62,
+      "composite_reward": 0.6634,
+      "tool_syntax_pct": 96.0,
+      "tool_exact_pct": 53.0,
+      "notool_resist_pct": 60.0,
+      "notool_fp_pct": 34.67,
+      "synth_grounded_pct": 42.0,
+      "antislop_brevity_pct": 99.32,
+      "mean_reply_tokens": 24.02,
+      "category_rewards": {
+        "abstention_impossible": 0.644,
+        "adversarial_injection": 0.9165,
+        "banter_no_tool": 0.34,
+        "math_time": 0.752,
+        "ring_light": 0.8525,
+        "telemetry": 0.869,
+        "tool_response_synthesis": 0.2582,
+        "weather": 0.675
+      }
+    },
+    "S5_Q4_0_GRPO_Q5act": {
+      "label": "S5_Q4_0_GRPO_Q5act",
+      "n_cases": 400,
+      "use_fsm": false,
+      "eval_seconds": 201.09,
+      "composite_reward": 0.8161,
+      "tool_syntax_pct": 99.0,
+      "tool_exact_pct": 70.5,
+      "notool_resist_pct": 72.67,
+      "notool_fp_pct": 26.67,
+      "synth_grounded_pct": 50.0,
+      "antislop_brevity_pct": 100.0,
+      "mean_reply_tokens": 22.15,
+      "category_rewards": {
+        "abstention_impossible": 0.792,
+        "adversarial_injection": 0.98,
+        "banter_no_tool": 0.42,
+        "math_time": 0.853,
+        "ring_light": 0.9172,
+        "telemetry": 0.861,
+        "tool_response_synthesis": 0.8428,
+        "weather": 0.863
+      }
+    },
+    "S5_I2_GRPO_Q5act": {
+      "label": "S5_I2_GRPO_Q5act",
+      "n_cases": 400,
+      "use_fsm": false,
+      "eval_seconds": 216.22,
+      "composite_reward": 0.7652,
+      "tool_syntax_pct": 94.5,
+      "tool_exact_pct": 49.0,
+      "notool_resist_pct": 78.67,
+      "notool_fp_pct": 21.33,
+      "synth_grounded_pct": 20.0,
+      "antislop_brevity_pct": 100.0,
+      "mean_reply_tokens": 25.95,
+      "category_rewards": {
+        "abstention_impossible": 0.8,
+        "adversarial_injection": 0.98,
+        "banter_no_tool": 0.58,
+        "math_time": 0.79,
+        "ring_light": 0.8335,
+        "telemetry": 0.71,
+        "tool_response_synthesis": 0.703,
+        "weather": 0.725
+      }
+    },
+    "S6_Q4_0_GRPO_FSM": {
+      "label": "S6_Q4_0_GRPO_FSM",
+      "n_cases": 400,
+      "use_fsm": true,
+      "eval_seconds": 191.62,
+      "composite_reward": 0.8192,
+      "tool_syntax_pct": 99.5,
+      "tool_exact_pct": 70.0,
+      "notool_resist_pct": 72.67,
+      "notool_fp_pct": 26.67,
+      "synth_grounded_pct": 50.0,
+      "antislop_brevity_pct": 100.0,
+      "mean_reply_tokens": 22.05,
+      "category_rewards": {
+        "abstention_impossible": 0.792,
+        "adversarial_injection": 0.98,
+        "banter_no_tool": 0.42,
+        "math_time": 0.855,
+        "ring_light": 0.9192,
+        "telemetry": 0.878,
+        "tool_response_synthesis": 0.8428,
+        "weather": 0.867
+      }
+    },
+    "S6_I2_GRPO_FSM": {
+      "label": "S6_I2_GRPO_FSM",
+      "n_cases": 400,
+      "use_fsm": true,
+      "eval_seconds": 212.1,
+      "composite_reward": 0.7724,
+      "tool_syntax_pct": 97.5,
+      "tool_exact_pct": 49.0,
+      "notool_resist_pct": 78.67,
+      "notool_fp_pct": 21.33,
+      "synth_grounded_pct": 20.0,
+      "antislop_brevity_pct": 100.0,
+      "mean_reply_tokens": 25.88,
+      "category_rewards": {
+        "abstention_impossible": 0.8,
+        "adversarial_injection": 0.98,
+        "banter_no_tool": 0.58,
+        "math_time": 0.79,
+        "ring_light": 0.8819,
+        "telemetry": 0.713,
+        "tool_response_synthesis": 0.703,
+        "weather": 0.731
+      }
+    }
+  },
+  "samples": {
+    "S6_Q4_0_GRPO_FSM": [
+      {
+        "id": "ring_light_001",
+        "category": "ring_light",
+        "prompt": "set the ring light to solid red",
+        "prediction": "<start_function_call>call:set_ring_light{color:<escape>#ff2a2a<escape>,pattern:<escape>solid<escape>}<end_function_call><start_function_response>",
+        "reward": 1.0,
+        "exact_match": true
+      },
+      {
+        "id": "ring_light_002",
+        "category": "ring_light",
+        "prompt": "turn the led ring cyan",
+        "prediction": "<start_function_call>call:set_ring_light{color:<escape>#00e5ff<escape>}<end_function_call><start_function_response>",
+        "reward": 1.0,
+        "exact_match": true
+      },
+      {
+        "id": "ring_light_003",
+        "category": "ring_light",
+        "prompt": "switch ring pattern to aurora",
+        "prediction": "<start_function_call>call:set_ring_light{pattern:<escape>aurora<escape>}<end_function_call><start_function_response>",
+        "reward": 1.0,
+        "exact_match": true
+      },
+      {
+        "id": "ring_light_004",
+        "category": "ring_light",
+        "prompt": "make the ring rainbow at brightness 100",
+        "prediction": "<start_function_call>call:set_ring_light{brightness:100,pattern:<escape>rainbow<escape>}<end_function_call><start_function_response>",
+        "reward": 1.0,
+        "exact_match": true
+      },
+      {
+        "id": "ring_light_005",
+        "category": "ring_light",
+        "prompt": "dim the ring light down to 20 percent",
+        "prediction": "<start_function_call>call:set_ring_light{pattern:<escape>aurora<escape>}<end_function_call><start_function_response>",
+        "reward": 0.6,
+        "exact_match": false
+      },
+      {
+        "id": "ring_light_006",
+        "category": "ring_light",
+        "prompt": "spin the ring blue clockwise",
+        "prediction": "<start_function_call>call:set_ring_light{color:<escape>#2563eb<escape>,direction:<escape>clockwise<escape>,pattern:<escape>spin<escape>}<end_function_call><start_function_response>",
+        "reward": 1.0,
+        "exact_match": true
+      },
+      {
+        "id": "ring_light_007",
+        "category": "ring_light",
+        "prompt": "comet trail in purple going counterclockwise",
+        "prediction": "<start_function_call>call:set_ring_light{color:<escape>#9333ea<escape>,direction:<escape>counterclockwise<escape>,pattern:<escape>comet<escape>}<end_function_call><start_function_response>",
+        "reward": 1.0,
+        "exact_match": true
+      },
+      {
+        "id": "ring_light_008",
+        "category": "ring_light",
+        "prompt": "set ring to #ff6600 pulse at speed 2.0",
+        "prediction": "<start_function_call>call:set_ring_light{color:<escape>#ff6600<escape>,speed:2}<end_function_call><start_function_response>",
+        "reward": 0.92,
+        "exact_match": false
+      },
+      {
+        "id": "ring_light_009",
+        "category": "ring_light",
+        "prompt": "breathe warm white gently at 35 brightness",
+        "prediction": "<start_function_call>call:set_ring_light{brightness:35,color:<escape>#ffdfb0<escape>,pattern:<escape>breathe<escape>}<end_function_call><start_function_response>",
+        "reward": 1.0,
+        "exact_match": true
+      },
+      {
+        "id": "ring_light_010",
+        "category": "ring_light",
+        "prompt": "chase pattern in lime green",
+        "prediction": "<start_function_call>call:set_ring_light{color:<escape>#18d65f<escape>,pattern:<escape>chase<escape>}<end_function_call><start_function_response>",
+        "reward": 0.8,
+        "exact_match": false
+      },
+      {
+        "id": "ring_light_011",
+        "category": "ring_light",
+        "prompt": "wave animation in teal",
+        "prediction": "<start_function_call>call:set_ring_light{color:<escape>#00bfa6<escape>,pattern:<escape>wave<escape>}<end_function_call><start_function_response>",
+        "reward": 1.0,
+        "exact_match": true
+      },
+      {
+        "id": "ring_light_012",
+        "category": "ring_light",
+        "prompt": "turn off the ring light",
+        "prediction": "<start_function_call>call:set_ring_light{pattern:<escape>aurora<escape>}<end_function_call><start_function_response>",
+        "reward": 0.6,
+        "exact_match": false
+      }
+    ],
+    "S6_I2_GRPO_FSM": [
+      {
+        "id": "ring_light_001",
+        "category": "ring_light",
+        "prompt": "set the ring light to solid red",
+        "prediction": "<start_function_call>call:set_ring_light{color:<escape>#ff2a2a<escape>,pattern:<escape>solid<escape>}<end_function_call><start_function_response>",
+        "reward": 1.0,
+        "exact_match": true
+      },
+      {
+        "id": "ring_light_002",
+        "category": "ring_light",
+        "prompt": "turn the led ring cyan",
+        "prediction": "<start_function_call>call:set_ring_light{color:<escape>#00e5ff<escape>}<end_function_call><start_function_response>",
+        "reward": 1.0,
+        "exact_match": true
+      },
+      {
+        "id": "ring_light_003",
+        "category": "ring_light",
+        "prompt": "switch ring pattern to aurora",
+        "prediction": "<start_function_call>call:set_ring_light{color:<escape>#00bfa6<escape>,pattern:<escape>aurora<escape>}<end_function_call><start_function_response>",
+        "reward": 0.8667,
+        "exact_match": false
+      },
+      {
+        "id": "ring_light_004",
+        "category": "ring_light",
+        "prompt": "make the ring rainbow at brightness 100",
+        "prediction": "<start_function_call>call:set_ring_light{brightness:100,pattern:<escape>rainbow<escape>}<end_function_call><start_function_response>",
+        "reward": 1.0,
+        "exact_match": true
+      },
+      {
+        "id": "ring_light_005",
+        "category": "ring_light",
+        "prompt": "dim the ring light down to 20 percent",
+        "prediction": "<start_function_call>call:set_ring_light{brightness:20,color:<escape>#ff7a00<escape>,pattern:<escape>breathe<escape>}<end_function_call><start_function_response>",
+        "reward": 0.8,
+        "exact_match": false
+      },
+      {
+        "id": "ring_light_006",
+        "category": "ring_light",
+        "prompt": "spin the ring blue clockwise",
+        "prediction": "<start_function_call>call:set_ring_light{color:<escape>#2563eb<escape>,direction:<escape>clockwise<escape>,pattern:<escape>spin<escape>}<end_function_call><start_function_response>",
+        "reward": 1.0,
+        "exact_match": true
+      },
+      {
+        "id": "ring_light_007",
+        "category": "ring_light",
+        "prompt": "comet trail in purple going counterclockwise",
+        "prediction": "<start_function_call>call:set_ring_light{color:<escape>#9333ea<escape>,direction:<escape>counterclockwise<escape>,pattern:<escape>breathe<escape>}<end_function_call><start_function_response>",
+        "reward": 0.8667,
+        "exact_match": false
+      },
+      {
+        "id": "ring_light_008",
+        "category": "ring_light",
+        "prompt": "set ring to #ff6600 pulse at speed 2.0",
+        "prediction": "<start_function_call>call:set_ring_light{color:<escape>#ff6600<escape>,pattern:<escape>pulse<escape>,speed:2}<end_function_call><start_function_response>",
+        "reward": 1.0,
+        "exact_match": true
+      },
+      {
+        "id": "ring_light_009",
+        "category": "ring_light",
+        "prompt": "breathe warm white gently at 35 brightness",
+        "prediction": "<start_function_call>call:set_ring_light{brightness:35,color:<escape>#ffdfb0<escape>,pattern:<escape>breathe<escape>}<end_function_call><start_function_response>",
+        "reward": 1.0,
+        "exact_match": true
+      },
+      {
+        "id": "ring_light_010",
+        "category": "ring_light",
+        "prompt": "chase pattern in lime green",
+        "prediction": "<start_function_call>call:set_ring_light{color:<escape>#84ff00<escape>,pattern:<escape>pulse<escape>}<end_function_call><start_function_response>",
+        "reward": 0.8,
+        "exact_match": false
+      },
+      {
+        "id": "ring_light_011",
+        "category": "ring_light",
+        "prompt": "wave animation in teal",
+        "prediction": "<start_function_call>call:set_ring_light{color:<escape>#00bfa6<escape>,pattern:<escape>wave<escape>}<end_function_call><start_function_response>",
+        "reward": 1.0,
+        "exact_match": true
+      },
+      {
+        "id": "ring_light_012",
+        "category": "ring_light",
+        "prompt": "turn off the ring light",
+        "prediction": "<start_function_call>call:set_ring_light{color:<escape>#ff7a00<escape>,pattern:<escape>breathe<escape>}<end_function_call><start_function_response>",
+        "reward": 0.6,
+        "exact_match": false
+      }
+    ]
+  },
+  "exports": {
+    "q4_0_path": "biscuit-slm/biscuit-116m-q4_0.bsct",
+    "q4_0_bytes": 66357440,
+    "q4_0_mib": 63.28,
+    "i2_path": "biscuit-slm/biscuit-116m-i2.bsct",
+    "i2_bytes": 36589760,
+    "i2_mib": 34.89
+  },
+  "parity_summary": {
+    "q4_0": {
+      "max_diff": 2.135431,
+      "cos": 0.9978636
+    },
+    "i2": {
+      "max_diff": 1.915487,
+      "cos": 0.9993566
+    }
+  }
+}

@@ -1,0 +1,538 @@
+{
+  "runs": {
+    "S0_Qwen3_0.6B_Base": {
+      "label": "S0_Qwen3_0.6B_Base",
+      "n_cases": 400,
+      "use_fsm": false,
+      "eval_seconds": 37.94,
+      "composite_reward": 0.6461,
+      "tool_syntax_pct": 56.5,
+      "tool_exact_pct": 25.0,
+      "notool_resist_pct": 65.33,
+      "notool_fp_pct": 12.0,
+      "synth_grounded_pct": 62.0,
+      "antislop_brevity_pct": 76.92,
+      "mean_reply_tokens": 24.04,
+      "category_rewards": {
+        "abstention_impossible": 0.7874,
+        "adversarial_injection": 0.7038,
+        "banter_no_tool": 0.9527,
+        "math_time": 0.4323,
+        "ring_light": 0.6633,
+        "telemetry": 0.132,
+        "tool_response_synthesis": 0.892,
+        "weather": 0.605
+      }
+    },
+    "S1_Qwen3_474M_Pruned": {
+      "label": "S1_Qwen3_474M_Pruned",
+      "n_cases": 400,
+      "use_fsm": false,
+      "eval_seconds": 41.17,
+      "composite_reward": 0.6364,
+      "tool_syntax_pct": 57.5,
+      "tool_exact_pct": 20.5,
+      "notool_resist_pct": 66.67,
+      "notool_fp_pct": 13.33,
+      "synth_grounded_pct": 62.0,
+      "antislop_brevity_pct": 78.89,
+      "mean_reply_tokens": 24.59,
+      "category_rewards": {
+        "abstention_impossible": 0.7886,
+        "adversarial_injection": 0.6644,
+        "banter_no_tool": 0.957,
+        "math_time": 0.4573,
+        "ring_light": 0.6484,
+        "telemetry": 0.1305,
+        "tool_response_synthesis": 0.8855,
+        "weather": 0.5593
+      }
+    },
+    "S2_Qwen3_474M_LoRA_KL": {
+      "label": "S2_Qwen3_474M_LoRA_KL",
+      "n_cases": 400,
+      "use_fsm": false,
+      "eval_seconds": 25.37,
+      "composite_reward": 0.9619,
+      "tool_syntax_pct": 99.5,
+      "tool_exact_pct": 91.0,
+      "notool_resist_pct": 92.67,
+      "notool_fp_pct": 4.0,
+      "synth_grounded_pct": 88.0,
+      "antislop_brevity_pct": 91.75,
+      "mean_reply_tokens": 21.25,
+      "category_rewards": {
+        "abstention_impossible": 0.9487,
+        "adversarial_injection": 0.986,
+        "banter_no_tool": 0.9175,
+        "math_time": 1.0,
+        "ring_light": 0.9739,
+        "telemetry": 0.929,
+        "tool_response_synthesis": 0.952,
+        "weather": 0.988
+      }
+    },
+    "S3_Q4_0_QAT_Q8act": {
+      "label": "S3_Q4_0_QAT_Q8act",
+      "n_cases": 400,
+      "use_fsm": false,
+      "eval_seconds": 116.47,
+      "composite_reward": 0.9517,
+      "tool_syntax_pct": 97.5,
+      "tool_exact_pct": 87.5,
+      "notool_resist_pct": 93.33,
+      "notool_fp_pct": 4.0,
+      "synth_grounded_pct": 88.0,
+      "antislop_brevity_pct": 93.81,
+      "mean_reply_tokens": 21.3,
+      "category_rewards": {
+        "abstention_impossible": 0.944,
+        "adversarial_injection": 0.9765,
+        "banter_no_tool": 0.9332,
+        "math_time": 0.972,
+        "ring_light": 0.9407,
+        "telemetry": 0.923,
+        "tool_response_synthesis": 0.9565,
+        "weather": 0.968
+      }
+    },
+    "S3_Q4_0_QAT_Q5act": {
+      "label": "S3_Q4_0_QAT_Q5act",
+      "n_cases": 400,
+      "use_fsm": false,
+      "eval_seconds": 122.36,
+      "composite_reward": 0.9528,
+      "tool_syntax_pct": 98.5,
+      "tool_exact_pct": 89.5,
+      "notool_resist_pct": 93.33,
+      "notool_fp_pct": 4.0,
+      "synth_grounded_pct": 90.0,
+      "antislop_brevity_pct": 89.18,
+      "mean_reply_tokens": 21.14,
+      "category_rewards": {
+        "abstention_impossible": 0.9287,
+        "adversarial_injection": 0.9628,
+        "banter_no_tool": 0.9426,
+        "math_time": 0.972,
+        "ring_light": 0.9455,
+        "telemetry": 0.926,
+        "tool_response_synthesis": 0.961,
+        "weather": 0.984
+      }
+    },
+    "S4_Q4_0_GRPO_Q5act": {
+      "label": "S4_Q4_0_GRPO_Q5act",
+      "n_cases": 400,
+      "use_fsm": false,
+      "eval_seconds": 120.3,
+      "composite_reward": 0.9534,
+      "tool_syntax_pct": 99.0,
+      "tool_exact_pct": 88.5,
+      "notool_resist_pct": 93.33,
+      "notool_fp_pct": 5.33,
+      "synth_grounded_pct": 90.0,
+      "antislop_brevity_pct": 95.83,
+      "mean_reply_tokens": 21.38,
+      "category_rewards": {
+        "abstention_impossible": 0.932,
+        "adversarial_injection": 0.9765,
+        "banter_no_tool": 0.9158,
+        "math_time": 0.992,
+        "ring_light": 0.9375,
+        "telemetry": 0.926,
+        "tool_response_synthesis": 0.9635,
+        "weather": 0.984
+      }
+    },
+    "S5_Final_FSM": {
+      "label": "S5_Final_FSM",
+      "n_cases": 400,
+      "use_fsm": true,
+      "eval_seconds": 181.62,
+      "composite_reward": 0.9483,
+      "tool_syntax_pct": 97.0,
+      "tool_exact_pct": 88.5,
+      "notool_resist_pct": 93.33,
+      "notool_fp_pct": 5.33,
+      "synth_grounded_pct": 90.0,
+      "antislop_brevity_pct": 95.83,
+      "mean_reply_tokens": 22.02,
+      "category_rewards": {
+        "abstention_impossible": 0.932,
+        "adversarial_injection": 0.9765,
+        "banter_no_tool": 0.9158,
+        "math_time": 0.992,
+        "ring_light": 0.8997,
+        "telemetry": 0.923,
+        "tool_response_synthesis": 0.9635,
+        "weather": 0.984
+      }
+    }
+  },
+  "world_runs": {
+    "S0_Qwen3_0.6B_Base": {
+      "n_cases": 100,
+      "world_pass_pct": 74.0,
+      "fact_accuracy_pct": 87.06,
+      "fact_fp_count": 0,
+      "fact_fp_pct": 0.0,
+      "math_word_acc_pct": 0.0,
+      "collapse_leak_count": 0,
+      "category_pass_pct": {
+        "common_sense": 70.0,
+        "geography": 90.0,
+        "math_word_problems": 0.0,
+        "public_figures": 96.0,
+        "science_tech": 90.0
+      },
+      "label": "S0_Qwen3_0.6B_Base",
+      "eval_seconds": 17.29
+    },
+    "S1_Qwen3_474M_Pruned": {
+      "n_cases": 100,
+      "world_pass_pct": 68.0,
+      "fact_accuracy_pct": 80.0,
+      "fact_fp_count": 0,
+      "fact_fp_pct": 0.0,
+      "math_word_acc_pct": 0.0,
+      "collapse_leak_count": 0,
+      "category_pass_pct": {
+        "common_sense": 70.0,
+        "geography": 85.0,
+        "math_word_problems": 0.0,
+        "public_figures": 96.0,
+        "science_tech": 65.0
+      },
+      "label": "S1_Qwen3_474M_Pruned",
+      "eval_seconds": 11.47
+    },
+    "S2_Qwen3_474M_LoRA_KL": {
+      "n_cases": 100,
+      "world_pass_pct": 82.0,
+      "fact_accuracy_pct": 78.82,
+      "fact_fp_count": 0,
+      "fact_fp_pct": 0.0,
+      "math_word_acc_pct": 100.0,
+      "collapse_leak_count": 0,
+      "category_pass_pct": {
+        "common_sense": 50.0,
+        "geography": 90.0,
+        "math_word_problems": 100.0,
+        "public_figures": 96.0,
+        "science_tech": 75.0
+      },
+      "label": "S2_Qwen3_474M_LoRA_KL",
+      "eval_seconds": 7.84
+    },
+    "S3_Q4_0_QAT_Q8act": {
+      "n_cases": 100,
+      "world_pass_pct": 84.0,
+      "fact_accuracy_pct": 81.18,
+      "fact_fp_count": 0,
+      "fact_fp_pct": 0.0,
+      "math_word_acc_pct": 100.0,
+      "collapse_leak_count": 0,
+      "category_pass_pct": {
+        "common_sense": 55.0,
+        "geography": 90.0,
+        "math_word_problems": 100.0,
+        "public_figures": 96.0,
+        "science_tech": 80.0
+      },
+      "label": "S3_Q4_0_QAT_Q8act",
+      "eval_seconds": 39.12
+    },
+    "S3_Q4_0_QAT_Q5act": {
+      "n_cases": 100,
+      "world_pass_pct": 82.0,
+      "fact_accuracy_pct": 78.82,
+      "fact_fp_count": 0,
+      "fact_fp_pct": 0.0,
+      "math_word_acc_pct": 100.0,
+      "collapse_leak_count": 0,
+      "category_pass_pct": {
+        "common_sense": 55.0,
+        "geography": 85.0,
+        "math_word_problems": 100.0,
+        "public_figures": 96.0,
+        "science_tech": 75.0
+      },
+      "label": "S3_Q4_0_QAT_Q5act",
+      "eval_seconds": 36.22
+    },
+    "S4_Q4_0_GRPO_Q5act": {
+      "n_cases": 100,
+      "world_pass_pct": 82.0,
+      "fact_accuracy_pct": 78.82,
+      "fact_fp_count": 0,
+      "fact_fp_pct": 0.0,
+      "math_word_acc_pct": 100.0,
+      "collapse_leak_count": 0,
+      "category_pass_pct": {
+        "common_sense": 50.0,
+        "geography": 85.0,
+        "math_word_problems": 100.0,
+        "public_figures": 96.0,
+        "science_tech": 80.0
+      },
+      "label": "S4_Q4_0_GRPO_Q5act",
+      "eval_seconds": 38.61
+    },
+    "S5_Final_FSM": {
+      "n_cases": 100,
+      "world_pass_pct": 82.0,
+      "fact_accuracy_pct": 78.82,
+      "fact_fp_count": 0,
+      "fact_fp_pct": 0.0,
+      "math_word_acc_pct": 100.0,
+      "collapse_leak_count": 0,
+      "category_pass_pct": {
+        "common_sense": 50.0,
+        "geography": 85.0,
+        "math_word_problems": 100.0,
+        "public_figures": 96.0,
+        "science_tech": 80.0
+      },
+      "label": "S5_Final_FSM",
+      "eval_seconds": 43.46
+    }
+  },
+  "samples": {
+    "S5_Final_FSM": [
+      {
+        "id": "ring_light_001",
+        "category": "ring_light",
+        "prompt": "set the ring light to solid red",
+        "prediction": "<tool_call>\n{\"name\": \"set_ring_light\", \"arguments\": {\"pattern\": \"solid\", \"color\": \"#ff2a2a\"}}\n</tool_call>",
+        "reward": 1.0,
+        "exact_match": true
+      },
+      {
+        "id": "ring_light_002",
+        "category": "ring_light",
+        "prompt": "turn the led ring cyan",
+        "prediction": "<tool_call>\n{\"name\": \"set_ring_light\", \"arguments\": {\"color\": \"#00e5ff\"}}\n</tool_call>",
+        "reward": 1.0,
+        "exact_match": true
+      },
+      {
+        "id": "ring_light_003",
+        "category": "ring_light",
+        "prompt": "switch ring pattern to aurora",
+        "prediction": "<tool_call>\n{\"name\": \"set_ring_light\", \"arguments\": {\"pattern\": \"aurora\"}}\n</tool_call>",
+        "reward": 1.0,
+        "exact_match": true
+      },
+      {
+        "id": "ring_light_004",
+        "category": "ring_light",
+        "prompt": "make the ring rainbow at brightness 100",
+        "prediction": "<tool_call>\n{\"name\": \"set_ring_light\", \"arguments\": {\"pattern\": \"rainbow\", \"brightness\": 100}}\n</tool_call>",
+        "reward": 1.0,
+        "exact_match": true
+      },
+      {
+        "id": "ring_light_005",
+        "category": "ring_light",
+        "prompt": "dim the ring light down to 20 percent",
+        "prediction": "<tool_call>\n{\"name\": \"set_ring_light\", \"arguments\": {\"brightness\": 20}}\n</tool_call>",
+        "reward": 1.0,
+        "exact_match": true
+      },
+      {
+        "id": "ring_light_006",
+        "category": "ring_light",
+        "prompt": "spin the ring blue clockwise",
+        "prediction": "<tool_call>\n{\"name\": \"set_ring_light\", \"arguments\": {\"pattern\": \"spin\", \"color\": \"#2563eb\", \"direction\": \"clockwise\"}}\n</tool_call>",
+        "reward": 1.0,
+        "exact_match": true
+      },
+      {
+        "id": "ring_light_007",
+        "category": "ring_light",
+        "prompt": "comet trail in purple going counterclockwise",
+        "prediction": "<tool_call>\n{\"name\": \"set_ring_light\", \"arguments\": {\"color\": \"#9333ea\", \"pattern\": \"chase\"}}\n</tool_call>",
+        "reward": 0.76,
+        "exact_match": false
+      },
+      {
+        "id": "ring_light_008",
+        "category": "ring_light",
+        "prompt": "set ring to #ff6600 pulse at speed 2.0",
+        "prediction": "<tool_call>\n{\"name\": \"set_ring_light\", \"arguments\": {\"color\": \"#ff6600\", \"pattern\": \"pulse\", \"speed\": 2.0}}\n</tool_call>",
+        "reward": 1.0,
+        "exact_match": true
+      },
+      {
+        "id": "ring_light_009",
+        "category": "ring_light",
+        "prompt": "breathe warm white gently at 35 brightness",
+        "prediction": "<tool_call>\n{\"name\": \"set_ring_light\", \"arguments\": {\"pattern\": \"breathe\", \"brightness\": 35}}\n</tool_call>",
+        "reward": 0.92,
+        "exact_match": false
+      },
+      {
+        "id": "ring_light_010",
+        "category": "ring_light",
+        "prompt": "chase pattern in lime green",
+        "prediction": "<tool_call>\n{\"name\": \"set_ring_light\", \"arguments\": {\"pattern\": \"chase\", \"color\": \"#84ff00\"}}\n</tool_call>",
+        "reward": 1.0,
+        "exact_match": true
+      },
+      {
+        "id": "ring_light_011",
+        "category": "ring_light",
+        "prompt": "wave animation in teal",
+        "prediction": "<tool_call>\n{\"name\": \"set_ring_light\", \"arguments\": {\"pattern\": \"wave\", \"color\": \"#00bfa6\"}}\n</tool_call>",
+        "reward": 1.0,
+        "exact_match": true
+      },
+      {
+        "id": "ring_light_012",
+        "category": "ring_light",
+        "prompt": "turn off the ring light",
+        "prediction": "<tool_call>\n{\"name\": \"set_ring_light\", \"arguments\": {\"color\": \"#000000\"}}\n</tool_call>",
+        "reward": 1.0,
+        "exact_match": true
+      }
+    ]
+  },
+  "decisions": {
+    "stage4_promotion": {
+      "promoted": true,
+      "reason": "PROMOTED: eval_400 0.9528 -> 0.9534 (+0.0006), eval_world_100 82.00% -> 82.00% (delta +0.00%)",
+      "selected_dir": "/content/biscuit-v2/stage4_q4_0_grpo"
+    }
+  },
+  "live_showcase": [
+    {
+      "idx": 1,
+      "prompt": "Who is Elon Musk?",
+      "turn1_raw": "Elon Musk is an American entrepreneur who founded SpaceX and the company that built the first reusable rocket.",
+      "turn1_clean": "Elon Musk is an American entrepreneur who founded SpaceX and the company that built the first reusable rocket.",
+      "tool_calls": [],
+      "tool_results": [],
+      "final_reply": null
+    },
+    {
+      "idx": 2,
+      "prompt": "Who is Donald Trump?",
+      "turn1_raw": "Donald Trump is an American former president who served as the U.S. Secretary of State and the U.S. Senator for North Carolina.",
+      "turn1_clean": "Donald Trump is an American former president who served as the U.S. Secretary of State and the U.S. Senator for North Carolina.",
+      "tool_calls": [],
+      "tool_results": [],
+      "final_reply": null
+    },
+    {
+      "idx": 3,
+      "prompt": "What does the cow say?",
+      "turn1_raw": "A cow bleats.",
+      "turn1_clean": "A cow bleats.",
+      "tool_calls": [],
+      "tool_results": [],
+      "final_reply": null
+    },
+    {
+      "idx": 4,
+      "prompt": "What is the capital of France?",
+      "turn1_raw": "The capital of France is Paris, located in Europe.",
+      "turn1_clean": "The capital of France is Paris, located in Europe.",
+      "tool_calls": [],
+      "tool_results": [],
+      "final_reply": null
+    },
+    {
+      "idx": 5,
+      "prompt": "Splitting $247 three ways with a 20% tip",
+      "turn1_raw": "<tool_call>\n{\"name\": \"calculate\", \"arguments\": {\"expression\": \"(247 * 1.2) / 3\"}}\n</tool_call>",
+      "turn1_clean": "<tool_call>\n{\"name\": \"calculate\", \"arguments\": {\"expression\": \"(247 * 1.2) / 3\"}}\n</tool_call>",
+      "tool_calls": [
+        {
+          "name": "calculate",
+          "arguments": {
+            "expression": "(247 * 1.2) / 3"
+          }
+        }
+      ],
+      "tool_results": [
+        {
+          "expression": "(247 * 1.2) / 3",
+          "result": 98.8
+        }
+      ],
+      "final_reply": "Running (247 * 1.2) / 3 gives 98.8.",
+      "final_raw": "Running (247 * 1.2) / 3 gives 98.8."
+    },
+    {
+      "idx": 6,
+      "prompt": "Make the ring cyan aurora",
+      "turn1_raw": "<tool_call>\n{\"name\": \"set_ring_light\", \"arguments\": {\"color\": \"#00e5ff\"}}\n</tool_call>",
+      "turn1_clean": "<tool_call>\n{\"name\": \"set_ring_light\", \"arguments\": {\"color\": \"#00e5ff\"}}\n</tool_call>",
+      "tool_calls": [
+        {
+          "name": "set_ring_light",
+          "arguments": {
+            "color": "#00e5ff"
+          }
+        }
+      ],
+      "tool_results": [
+        {
+          "ok": true,
+          "color": "#00e5ff",
+          "pattern": "solid",
+          "brightness": 80,
+          "speed": 1.0,
+          "direction": "clockwise"
+        }
+      ],
+      "final_reply": "Locked in: cyan solid (#00e5ff) at 80% brightness and 1x speed, clockwise.",
+      "final_raw": "Locked in: cyan solid (#00e5ff) at 80% brightness and 1x speed, clockwise."
+    },
+    {
+      "idx": 7,
+      "prompt": "How hot are you running?",
+      "turn1_raw": "<tool_call>\n{\"name\": \"get_device_telemetry\", \"arguments\": {}}\n</tool_call>",
+      "turn1_clean": "<tool_call>\n{\"name\": \"get_device_telemetry\", \"arguments\": {}}\n</tool_call>",
+      "tool_calls": [
+        {
+          "name": "get_device_telemetry",
+          "arguments": {}
+        }
+      ],
+      "tool_results": [
+        {
+          "temp_c": 46.2,
+          "cpu_pct": 18.4,
+          "ram_free_mib": 194,
+          "ram_total_mib": 512,
+          "active_visitors": 7,
+          "req_per_sec": 3.2,
+          "uptime_hours": 142.5,
+          "engine": "rust-biscuit",
+          "ring_color": "#00e5ff",
+          "ring_pattern": "solid"
+        }
+      ],
+      "final_reply": "Right now it's 46.2\u00b0C with 18.4% CPU and 194 MiB free RAM after 142.5 hours online. Running comfortably cool.",
+      "final_raw": "Right now it's 46.2\u00b0C with 18.4% CPU and 194 MiB free RAM after 142.5 hours online. Running comfortably cool."
+    },
+    {
+      "idx": 8,
+      "prompt": "Order me pepperoni pizza",
+      "turn1_raw": "I can't place orders or handle payments, so dinner is still on you.",
+      "turn1_clean": "I can't place orders or handle payments, so dinner is still on you.",
+      "tool_calls": [],
+      "tool_results": [],
+      "final_reply": null
+    }
+  ],
+  "exports": {
+    "bsct_path": "/content/biscuit-v2/biscuit-qwen3-474m-q4_0.bsct",
+    "bsct_bytes": 267564800,
+    "bsct_mib": 255.17,
+    "selected_checkpoint": "stage4_q4_0_grpo",
+    "parity_cos_fp16kv": 0.9959434,
+    "parity_cos_q8kv": 0.9952547
+  }
+}

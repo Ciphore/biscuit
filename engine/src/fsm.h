@@ -19,6 +19,7 @@ typedef enum {
 
 typedef struct {
     const tokenizer_t *tok;
+    uint32_t arch_type; /* BSCT_ARCH_GEMMA3 or BSCT_ARCH_QWEN3 */
     uint32_t vocab_size;
     uint32_t sfc_id;    /* <start_function_call> (48) */
     uint32_t efc_id;    /* <end_function_call> (49) */
@@ -27,6 +28,14 @@ typedef struct {
     uint32_t sfd_id;    /* <start_function_declaration> (46) */
     uint32_t efd_id;    /* <end_function_declaration> (47) */
     uint32_t escape_id; /* <escape> (52) */
+    uint32_t im_start_id;
+    uint32_t im_end_id;
+    uint32_t think_start_id;
+    uint32_t think_end_id;
+    uint32_t tc_start_id;
+    uint32_t tc_end_id;
+    uint32_t tr_start_id;
+    uint32_t tr_end_id;
     uint32_t bos_id;
     uint32_t eos_id;
     uint32_t eot_id;
@@ -52,15 +61,21 @@ typedef struct {
     uint8_t  *cand_bytes;
     size_t    cand_bytes_len;
 
+    /* Compact sorted list of Qwen3 non-atomic tokens containing '"' (for closing JSON strings). */
+    uint32_t *quote_ids;
+    uint32_t  num_quote_ids;
+
     /* Active generation FSM state */
     fsm_state_t state;
+    uint8_t     q3_phase;
+    uint8_t     q3_ws;
     char        call_buf[FSM_CALL_BUF_CAP];
     int         call_len;
     int         tool_idx;     /* 0..4 or -1 */
     int         key_idx;      /* active key index or -1 */
     uint32_t    used_keys;    /* bitmask */
-    int         in_escape;    /* 1 while between <escape> ... <escape> */
-    int         esc_len;      /* bytes emitted inside current <escape> */
+    int         in_escape;    /* 1 while between <escape> ... <escape> or "..." */
+    int         esc_len;      /* bytes emitted inside current string/buffer */
     int         num_started;  /* numeric value digits emitted */
     int         num_has_dot;  /* decimal point emitted in float value */
     int         num_after_dot;
@@ -82,8 +97,11 @@ int  fsm_apply_mask(const biscuit_fsm_t *f, float *logits);
 /* Advance FSM state after a token is sampled/emitted. */
 void fsm_advance(biscuit_fsm_t *f, uint32_t token_id);
 
-/* Returns 1 once <end_function_call> has been emitted. */
+/* Returns 1 once <end_function_call> / </tool_call> has been emitted. */
 int  fsm_should_stop(const biscuit_fsm_t *f);
+
+/* Returns 1 whenever the FSM is inside an active tool call (both Gemma-3 and Qwen3). */
+int  fsm_in_tool_call(const biscuit_fsm_t *f);
 
 /* Human-readable FSM state name. */
 const char *fsm_state_name(const biscuit_fsm_t *f);

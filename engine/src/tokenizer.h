@@ -46,6 +46,7 @@ typedef struct {
 } tok_scratch_t;
 
 typedef struct {
+    uint32_t tok_type; /* BSCT_TOK_GEMMA_SP or BSCT_TOK_GPT2_BPE */
     uint32_t num_tokens;
     uint32_t num_merges;
     uint32_t byte_fallback_start;
@@ -60,6 +61,13 @@ typedef struct {
     uint32_t *atomic_ids;
     uint32_t  num_atomic;
     uint8_t   atomic_first_byte[32]; /* 256-bit bitmap */
+
+    /* GPT-2 byte-level BPE bijective lookup tables */
+    uint16_t b2u[256];
+    uint8_t  b2u_utf8[256][2];
+    uint8_t  b2u_utf8_len[256];
+    uint8_t  u2b[0x144];
+    uint8_t  u2b_valid[0x144];
 
     tok_scratch_t scratch;
 } tokenizer_t;

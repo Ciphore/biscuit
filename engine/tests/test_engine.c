@@ -240,9 +240,9 @@ static void test_quant_lut_gelu_attn_parity(void) {
         assert(bsum8[b] == ref_s8);
     }
 
-    /* 3. Fast NEON vec_gelu_tanh_mul accuracy across [-10, 10] + saturation extremes */
+    /* 3. Fast NEON vec_gelu_tanh_mul & vec_silu_mul accuracy across [-10, 10] + saturation extremes */
     const int GN = 2051; /* intentionally odd to cover 8, 4, and scalar tail */
-    float gate[2051], up[2051], gout[2051];
+    float gate[2051], up[2051], gout[2051], sout[2051];
     for (int i = 0; i < GN; i++) {
         gate[i] = -10.0f + 20.0f * ((float)i / (float)(GN - 1));
         up[i] = 1.0f;
@@ -250,7 +250,9 @@ static void test_quant_lut_gelu_attn_parity(void) {
     gate[0] = -1000.0f; gate[1] = -50.0f; gate[2] = -0.0f; gate[3] = 50.0f; gate[4] = 1000.0f;
     gate[2049] = -8.0f; gate[2050] = 8.0f;
     vec_gelu_tanh_mul(gout, gate, up, GN);
+    vec_silu_mul(sout, gate, up, GN);
     float max_gelu_err = 0.0f;
+    float max_silu_err = 0.0f;
     for (int i = 0; i < GN; i++) {
         float z = gate[i];
         float inner = 0.7978845608028654f * (z + 0.044715f * z * z * z);
@@ -258,9 +260,16 @@ static void test_quant_lut_gelu_attn_parity(void) {
         float err = fabsf(gout[i] - ref);
         if (err > max_gelu_err) max_gelu_err = err;
         assert_close(gout[i], ref, 1e-5f, "vec_gelu_tanh_mul");
+
+        float sref = (z < -87.0f) ? 0.0f : ((z > 87.0f) ? z : z / (1.0f + expf(-z)));
+        float serr = fabsf(sout[i] - sref);
+        if (serr > max_silu_err) max_silu_err = serr;
+        assert_close(sout[i], sref, 1e-5f, "vec_silu_mul");
     }
     assert(gout[0] == 0.0f);
     assert(gout[4] == 1000.0f);
+    assert(sout[0] == 0.0f);
+    assert(sout[4] == 1000.0f);
 
     /* 4. 4-head tiled online-softmax vec_attn_mqa_layer parity (wrapped ring buffer + odd head count) */
     {
@@ -299,7 +308,78 @@ static void test_quant_lut_gelu_attn_parity(void) {
         }
     }
 
-    printf("PASS: test_quant_lut_gelu_attn_parity (bit-exact quant+LUT, gelu max_err=%.3e, MQA4 wrapped OK)\n", max_gelu_err);
+    /* 5. Q8_0 KV cache accuracy vs FP16 + 1-thread vs 3-thread parallel GQA/MQA equivalence */
+    {
+        biscuit_pool_t p1, p3;
+        assert(pool_init(&p1, 1) == 0);
+        assert(pool_init(&p3, 3) == 0);
+        pool_begin_burst(&p3);
+
+        /* Gemma-3 MQA shape: 4 Q / 1 KV / HD=64, wrapped */
+        const int MNH = 4, MNKV = 1, MHD = 64, MCAP = 32, MWIN = 28, MPOS = 177;
+        float mq[4 * 64], mo1[4 * 64], mo3[4 * 64];
+        uint16_t mkc[32 * 64], mvc[32 * 64];
+        for (int i = 0; i < MNH * MHD; i++) mq[i] = rng_f32() * 1.2f;
+        for (int i = 0; i < MCAP * MHD; i++) {
+            mkc[i] = bsct_f32_to_f16(rng_f32() * 0.7f);
+            mvc[i] = bsct_f32_to_f16(rng_f32() * 0.7f);
+        }
+        float mscale = 1.0f / sqrtf((float)MHD);
+        pool_dispatch_attn_f16(&p1, mo1, mq, mkc, mvc, MNH, MNKV, MHD, MPOS, MWIN, MCAP, mscale);
+        pool_dispatch_attn_f16(&p3, mo3, mq, mkc, mvc, MNH, MNKV, MHD, MPOS, MWIN, MCAP, mscale);
+        for (int i = 0; i < MNH * MHD; i++) {
+            assert_close(mo1[i], mo3[i], 1e-5f, "attn_mqa_f16_1v3");
+        }
+
+        /* Qwen3 GQA shape: 16 Q / 8 KV / HD=128, pos=120 */
+        const int QNH = 16, QNKV = 8, QHD = 128, QCAP = 128, QPOS = 120;
+        const int q_dim = QNH * QHD, kv_dim = QNKV * QHD, kv_blks = kv_dim / 32;
+        float *qq = (float *)malloc((size_t)q_dim * sizeof(float));
+        float *qo_f16_1 = (float *)malloc((size_t)q_dim * sizeof(float));
+        float *qo_f16_3 = (float *)malloc((size_t)q_dim * sizeof(float));
+        float *qo_q8_1  = (float *)malloc((size_t)q_dim * sizeof(float));
+        float *qo_q8_3  = (float *)malloc((size_t)q_dim * sizeof(float));
+        uint16_t *qkc_f16 = (uint16_t *)malloc((size_t)QCAP * kv_dim * sizeof(uint16_t));
+        uint16_t *qvc_f16 = (uint16_t *)malloc((size_t)QCAP * kv_dim * sizeof(uint16_t));
+        block_q8_0_t *qkc_q8 = (block_q8_0_t *)malloc((size_t)QCAP * kv_blks * sizeof(block_q8_0_t));
+        block_q8_0_t *qvc_q8 = (block_q8_0_t *)malloc((size_t)QCAP * kv_blks * sizeof(block_q8_0_t));
+        float *tmp_kv = (float *)malloc((size_t)kv_dim * sizeof(float));
+        for (int i = 0; i < q_dim; i++) qq[i] = rng_f32() * 1.2f;
+        for (int t = 0; t < QCAP; t++) {
+            for (int i = 0; i < kv_dim; i++) tmp_kv[i] = rng_f32() * 0.8f;
+            vec_store_kv_f16(qkc_f16 + (size_t)t * kv_dim, tmp_kv, kv_dim);
+            kv_quantize_q8_0(qkc_q8 + (size_t)t * kv_blks, tmp_kv, kv_dim);
+            for (int i = 0; i < kv_dim; i++) tmp_kv[i] = rng_f32() * 0.8f;
+            vec_store_kv_f16(qvc_f16 + (size_t)t * kv_dim, tmp_kv, kv_dim);
+            kv_quantize_q8_0(qvc_q8 + (size_t)t * kv_blks, tmp_kv, kv_dim);
+        }
+        float qscale = 1.0f / sqrtf((float)QHD);
+        pool_dispatch_attn_f16(&p1, qo_f16_1, qq, qkc_f16, qvc_f16, QNH, QNKV, QHD, QPOS, QCAP, QCAP, qscale);
+        pool_dispatch_attn_f16(&p3, qo_f16_3, qq, qkc_f16, qvc_f16, QNH, QNKV, QHD, QPOS, QCAP, QCAP, qscale);
+        pool_dispatch_attn_q8(&p1, qo_q8_1, qq, qkc_q8, qvc_q8, QNH, QNKV, QHD, QPOS, QCAP, QCAP, qscale);
+        pool_dispatch_attn_q8(&p3, qo_q8_3, qq, qkc_q8, qvc_q8, QNH, QNKV, QHD, QPOS, QCAP, QCAP, qscale);
+        float max_q8_vs_f16 = 0.0f;
+        double dot_ab = 0.0, na = 0.0, nb2 = 0.0;
+        for (int i = 0; i < q_dim; i++) {
+            assert_close(qo_f16_1[i], qo_f16_3[i], 1e-5f, "attn_gqa_f16_1v3");
+            assert_close(qo_q8_1[i],  qo_q8_3[i],  1e-5f, "attn_gqa_q8_1v3");
+            float d = fabsf(qo_q8_3[i] - qo_f16_3[i]);
+            if (d > max_q8_vs_f16) max_q8_vs_f16 = d;
+            dot_ab += (double)qo_q8_3[i] * qo_f16_3[i];
+            na += (double)qo_q8_3[i] * qo_q8_3[i];
+            nb2 += (double)qo_f16_3[i] * qo_f16_3[i];
+        }
+        double cos_q8 = dot_ab / (sqrt(na) * sqrt(nb2));
+        assert(max_q8_vs_f16 < 5e-3f);
+        assert(cos_q8 > 0.9999);
+        free(qq); free(qo_f16_1); free(qo_f16_3); free(qo_q8_1); free(qo_q8_3);
+        free(qkc_f16); free(qvc_f16); free(qkc_q8); free(qvc_q8); free(tmp_kv);
+        pool_end_burst(&p3);
+        pool_destroy(&p3);
+        pool_destroy(&p1);
+        printf("PASS: test_quant_lut_gelu_attn_parity (gelu=%.2e, silu=%.2e, Q8vF16=%.2e cos=%.6f, 1v3<1e-5)\n",
+               max_gelu_err, max_silu_err, max_q8_vs_f16, cos_q8);
+    }
 }
 
 static void test_gemv_parity(void) {
@@ -770,14 +850,405 @@ static void *mock_http_thread(void *arg) {
     return NULL;
 }
 
+/* Encode a Unicode codepoint <= 0x143 as UTF-8 for building GPT-2 byte-BPE test vocabs. */
+static void gpt2_cp_utf8(uint16_t cp, char out[4]) {
+    if (cp < 0x80u) {
+        out[0] = (char)cp;
+        out[1] = '\0';
+    } else {
+        out[0] = (char)(0xC0u | (cp >> 6));
+        out[1] = (char)(0x80u | (cp & 0x3Fu));
+        out[2] = '\0';
+    }
+}
+
+static void build_test_qwen3_bsct_v2(const char *path, uint32_t L) {
+    /* V=288: 0..255 = GPT-2 byte-level base tokens; 256..264 = Qwen3 specials;
+     * 265..287 = multi-char BPE & JSON syntax tokens. */
+    const uint32_t V = 288, H = 64, FF = 128, NH = 4, NKV = 2, HD = 32, MAXS = 64;
+    uint16_t b2u[256];
+    uint8_t direct[256];
+    memset(direct, 0, sizeof(direct));
+    for (int b = 0x21; b <= 0x7E; b++) direct[b] = 1;
+    for (int b = 0xA1; b <= 0xAC; b++) direct[b] = 1;
+    for (int b = 0xAE; b <= 0xFF; b++) direct[b] = 1;
+    uint16_t extra = 0x100u;
+    for (int b = 0; b < 256; b++) b2u[b] = direct[b] ? (uint16_t)b : extra++;
+
+    uint8_t vbuf[32768];
+    memset(vbuf, 0, sizeof(vbuf));
+    uint8_t *vp = vbuf + 16;
+
+    for (uint32_t b = 0; b < 256; b++) {
+        char u[4];
+        gpt2_cp_utf8(b2u[b], u);
+        add_tok(&vp, u, 0);
+    }
+    const char *q3_specials[9] = {
+        "<|endoftext|>", "<|im_start|>", "<|im_end|>",
+        "<think>", "</think>", "<tool_call>", "</tool_call>",
+        "<tool_response>", "</tool_response>"
+    };
+    for (int i = 0; i < 9; i++) add_tok(&vp, q3_specials[i], 1); /* IDs 256..264 */
+
+    /* Helper lambda via raw GPT-2 UTF-8 strings for multi-char pieces (IDs 265..287) */
+    const char *q3_pieces[23] = {
+        "he",       /* 265 */
+        "ll",       /* 266 */
+        "hell",     /* 267 */
+        "hello",    /* 268 */
+        "\xc4\xa0w",/* 269: " w" */
+        "\xc4\xa0wo",/* 270 */
+        "\xc4\xa0world", /* 271: " world" */
+        "{\"",      /* 272 */
+        "\":\xc4\xa0\"", /* 273: "\": \"" */
+        "\",\xc4\xa0\"", /* 274: "\", \"" */
+        "\":\xc4\xa0{",  /* 275: "\": {" */
+        "\"}}",          /* 276: "\"}}" */
+        "\"}}\xc4\x8a",  /* 277: "\"}}\n" */
+        "name",          /* 278 */
+        "arguments",     /* 279 */
+        "set_ring_light",/* 280 */
+        "get_device_telemetry", /* 281 */
+        "get_weather",   /* 282 */
+        "calculate",     /* 283 */
+        "get_time",      /* 284 */
+        "aurora",        /* 285 */
+        "location",      /* 286 */
+        "brightness"     /* 287 */
+    };
+    for (int i = 0; i < 23; i++) add_tok(&vp, q3_pieces[i], 0);
+
+    uint32_t num_merges = 0;
+    write_u32(&vp, (uint32_t)'h'); write_u32(&vp, (uint32_t)'e'); write_u32(&vp, 265); num_merges++;
+    write_u32(&vp, (uint32_t)'l'); write_u32(&vp, (uint32_t)'l'); write_u32(&vp, 266); num_merges++;
+    write_u32(&vp, 265); write_u32(&vp, 266); write_u32(&vp, 267); num_merges++;
+    write_u32(&vp, 267); write_u32(&vp, (uint32_t)'o'); write_u32(&vp, 268); num_merges++;
+
+    uint8_t *vh = vbuf;
+    write_u32(&vh, V); write_u32(&vh, num_merges); write_u32(&vh, 0); write_u32(&vh, 0);
+    uint64_t vbytes = (uint64_t)(vp - vbuf);
+    uint64_t woff = bsct_align64(512 + vbytes);
+
+    uint32_t q_dim = NH * HD, kv_dim = NKV * HD, qkv_dim = q_dim + 2 * kv_dim;
+    size_t embed_b = bsct_matrix_bytes(BSCT_QUANT_Q4_0_TILE, V, H);
+    size_t qkv_b   = bsct_matrix_bytes(BSCT_QUANT_Q4_0_TILE, qkv_dim, H);
+    size_t o_b     = bsct_matrix_bytes(BSCT_QUANT_Q4_0_TILE, H, q_dim);
+    size_t gu_b    = bsct_matrix_bytes(BSCT_QUANT_Q4_0_TILE, 2 * FF, H);
+    size_t down_b  = bsct_matrix_bytes(BSCT_QUANT_Q4_0_TILE, H, FF);
+
+    uint64_t cur = woff;
+    cur = bsct_align64(cur + embed_b);
+    for (uint32_t l = 0; l < L; l++) {
+        cur = bsct_align64(cur + H * 4);
+        cur = bsct_align64(cur + HD * 4);
+        cur = bsct_align64(cur + HD * 4);
+        cur = bsct_align64(cur + qkv_b);
+        cur = bsct_align64(cur + o_b);
+        cur = bsct_align64(cur + H * 4);
+        cur = bsct_align64(cur + gu_b);
+        cur = bsct_align64(cur + down_b);
+    }
+    cur = bsct_align64(cur + H * 4); /* final_norm at END for Qwen3 */
+    uint64_t total = cur;
+
+    uint8_t *filebuf = (uint8_t *)calloc(1, total);
+    assert(filebuf != NULL);
+
+    bsct_header_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    memcpy(hdr.magic, BSCT_MAGIC, 4);
+    hdr.version = BSCT_VERSION_V2;
+    hdr.arch_type = BSCT_ARCH_QWEN3;
+    hdr.kv_quant = BSCT_KV_Q8_0;
+    hdr.tok_type = BSCT_TOK_GPT2_BPE;
+    hdr.vocab_size = V; hdr.hidden_size = H; hdr.intermediate_size = FF;
+    hdr.num_layers = L; hdr.num_heads = NH; hdr.num_kv_heads = NKV; hdr.head_dim = HD;
+    hdr.sliding_window = MAXS; hdr.sliding_window_pattern = 1; hdr.max_seq_len = MAXS;
+    hdr.body_quant = BSCT_QUANT_Q4_0_TILE; hdr.lm_head_quant = BSCT_QUANT_Q4_0_TILE;
+    hdr.act_quant_default = BSCT_ACT_Q8;
+    hdr.bos_id = 256; hdr.eos_id = 256; hdr.eot_id = 258;
+    hdr.im_start_id = 257; hdr.im_end_id = 258;
+    hdr.think_start_id = 259; hdr.think_end_id = 260;
+    hdr.tc_start_id = 261; hdr.tc_end_id = 262;
+    hdr.tr_start_id = 263; hdr.tr_end_id = 264;
+    hdr.rope_local_theta = 1000000.0f; hdr.rope_global_theta = 1000000.0f;
+    hdr.rms_norm_eps = 1e-6f; hdr.query_pre_attn_scalar = (float)HD;
+    hdr.vocab_table_offset = 512; hdr.vocab_table_bytes = vbytes;
+    hdr.weights_offset = woff; hdr.total_bytes = total;
+    snprintf(hdr.model_name, sizeof(hdr.model_name), "qwen3-synthetic");
+    memcpy(filebuf, &hdr, sizeof(hdr));
+    memcpy(filebuf + 512, vbuf, vbytes);
+
+    uint64_t pos = woff;
+    float *tmpW = (float *)malloc((size_t)V * FF * 4);
+    for (size_t i = 0; i < (size_t)V * H; i++) tmpW[i] = rng_f32() * 0.05f;
+    pack_q4_tile(tmpW, filebuf + pos, (int)V, (int)H);
+    pos = bsct_align64(pos + embed_b);
+
+    for (uint32_t l = 0; l < L; l++) {
+        float *in_ln = (float *)(filebuf + pos);
+        for (uint32_t i = 0; i < H; i++) in_ln[i] = 1.0f;
+        pos = bsct_align64(pos + H * 4);
+        float *qn = (float *)(filebuf + pos);
+        for (uint32_t i = 0; i < HD; i++) qn[i] = 1.0f;
+        pos = bsct_align64(pos + HD * 4);
+        float *kn = (float *)(filebuf + pos);
+        for (uint32_t i = 0; i < HD; i++) kn[i] = 1.0f;
+        pos = bsct_align64(pos + HD * 4);
+
+        size_t elems_qkv = (size_t)qkv_dim * H;
+        for (size_t i = 0; i < elems_qkv; i++) tmpW[i] = rng_f32() * 0.05f;
+        pack_q4_tile(tmpW, filebuf + pos, (int)qkv_dim, (int)H);
+        pos = bsct_align64(pos + qkv_b);
+
+        size_t elems_o = (size_t)H * q_dim;
+        for (size_t i = 0; i < elems_o; i++) tmpW[i] = rng_f32() * 0.05f;
+        pack_q4_tile(tmpW, filebuf + pos, (int)H, (int)q_dim);
+        pos = bsct_align64(pos + o_b);
+
+        float *pa_ln = (float *)(filebuf + pos);
+        for (uint32_t i = 0; i < H; i++) pa_ln[i] = 1.0f;
+        pos = bsct_align64(pos + H * 4);
+
+        size_t elems_gu = (size_t)(2 * FF) * H;
+        for (size_t i = 0; i < elems_gu; i++) tmpW[i] = rng_f32() * 0.05f;
+        pack_q4_tile(tmpW, filebuf + pos, (int)(2 * FF), (int)H);
+        pos = bsct_align64(pos + gu_b);
+
+        size_t elems_d = (size_t)H * FF;
+        for (size_t i = 0; i < elems_d; i++) tmpW[i] = rng_f32() * 0.05f;
+        pack_q4_tile(tmpW, filebuf + pos, (int)H, (int)FF);
+        pos = bsct_align64(pos + down_b);
+    }
+    float *fn = (float *)(filebuf + pos);
+    for (uint32_t i = 0; i < H; i++) fn[i] = 1.0f;
+    pos = bsct_align64(pos + H * 4);
+    assert(pos == total);
+    free(tmpW);
+
+    FILE *f = fopen(path, "wb");
+    assert(f != NULL);
+    assert(fwrite(filebuf, 1, total, f) == total);
+    fclose(f);
+    free(filebuf);
+}
+
+static void test_qwen3_bpe_fsm_forward_and_greedy(const char *tmp_q3) {
+    /* Verify 28-layer Qwen3-0.6B BSCT v2 loads cleanly and runs forward pass */
+    biscuit_engine_t eng;
+    char err[128];
+    assert(engine_init(&eng, tmp_q3, 3, 16, err, sizeof(err)) == 0);
+    assert(eng.model.header.version == 2);
+    assert(eng.model.header.arch_type == BSCT_ARCH_QWEN3);
+    assert(eng.model.header.kv_quant == BSCT_KV_Q8_0);
+    assert(eng.model.header.tok_type == BSCT_TOK_GPT2_BPE);
+    assert(eng.model.header.num_layers == 28);
+
+    /* 1. GPT-2 byte-BPE roundtrip: ASCII, contractions, digits, emoji, em-dash, special tokens */
+    const char *tests[] = {
+        "hello Don't stop! We're testing 123.",
+        "fast\xe2\x80\x94local \xf0\x9f\x9a\x80\xf0\x9f\x94\xa5",
+        "<|im_start|>user\nhello<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n{\"name\": \"calculate\", \"arguments\": {\"expression\": \"2+2\"}}\n</tool_call><|im_end|>\n"
+    };
+    for (size_t ti = 0; ti < 3; ti++) {
+        uint32_t ids[512];
+        int n = tok_encode(&eng.tok, tests[ti], strlen(tests[ti]), ids, 512);
+        assert(n > 0);
+        char dec[512];
+        tok_decode_ids(&eng.tok, ids, n, 0, dec, sizeof(dec));
+        assert(strcmp(dec, tests[ti]) == 0);
+    }
+    /* Check individual digits + BPE merge + special token verbatim + skip_special */
+    {
+        uint32_t ids[64];
+        const char *s = "<|im_start|>hello 42<|im_end|>";
+        int n = tok_encode(&eng.tok, s, strlen(s), ids, 64);
+        assert(ids[0] == 257); /* <|im_start|> */
+        assert(ids[1] == 268); /* hello merged */
+        assert(ids[2] == (uint32_t)' ');
+        assert(ids[3] == (uint32_t)'4');
+        assert(ids[4] == (uint32_t)'2');
+        assert(ids[5] == 258); /* <|im_end|> */
+        assert(n == 6);
+        char dec_nospec[128];
+        tok_decode_ids(&eng.tok, ids, n, 1, dec_nospec, sizeof(dec_nospec));
+        assert(strcmp(dec_nospec, "hello 42") == 0);
+    }
+    /* Streaming byte-by-byte decode of 4-byte emoji without Mojibake */
+    {
+        const char *emoji = "\xf0\x9f\x98\x80";
+        tok_utf8_state_t st;
+        tok_utf8_reset(&st);
+        char piece[16];
+        assert(tok_decode_token(&eng.tok, 0xF0, 0, &st, piece, sizeof(piece)) == 0);
+        assert(tok_decode_token(&eng.tok, 0x9F, 0, &st, piece, sizeof(piece)) == 0);
+        assert(tok_decode_token(&eng.tok, 0x98, 0, &st, piece, sizeof(piece)) == 0);
+        assert(tok_decode_token(&eng.tok, 0x80, 0, &st, piece, sizeof(piece)) == 4);
+        assert(strcmp(piece, emoji) == 0);
+    }
+
+    /* 2. Qwen3 forward pass: 1-thread vs 3-thread equivalence + pin exactness + finite logits */
+    uint32_t seq[8] = {257, 268, 32, 52, 50, 258, 10, 257};
+    assert(engine_pin_prefix(&eng, seq, 4) == 0);
+    engine_reset_to_prefix(&eng);
+    assert(engine_prefill(&eng, seq + 4, 4, 1) == 0);
+    float l_pin[288];
+    memcpy(l_pin, eng.logits, sizeof(l_pin));
+
+    engine_reset(&eng);
+    assert(engine_prefill(&eng, seq, 8, 1) == 0);
+    for (uint32_t i = 0; i < 288; i++) {
+        assert(isfinite(eng.logits[i]));
+        assert_close(eng.logits[i], l_pin[i], 1e-6f, "qwen3_pin_exact");
+    }
+
+    /* 3. Qwen3 FSM mask + glued BPE pieces + greedy-in-tool-call enforcement */
+    biscuit_fsm_t *fsm = &eng.fsm;
+    fsm_reset(fsm);
+    float logits[288];
+    assert(fsm_in_tool_call(fsm) == 0);
+
+    /* FSM_FREE allows id 0 ('!'), <tool_call> (261), <|im_end|> (258); masks <think> (259), </think> (260), </tool_call> (262) */
+    for (int i = 0; i < 288; i++) logits[i] = 1.0f;
+    fsm_apply_mask(fsm, logits);
+    assert(isfinite(logits[(uint32_t)'!']));
+    assert(isfinite(logits[261]));
+    assert(isfinite(logits[258]));
+    assert(!isfinite(logits[259])); /* <think> masked! */
+    assert(!isfinite(logits[260])); /* </think> masked! */
+    assert(!isfinite(logits[262])); /* </tool_call> masked! */
+    assert(!isfinite(logits[257])); /* <|im_start|> masked! */
+
+    /* Walk <tool_call>\n{"name": "set_ring_light", "arguments": {"brightness": 80, "pattern": "aurora"}}\n</tool_call> */
+    fsm_advance(fsm, 261); /* <tool_call> */
+    assert(fsm_in_tool_call(fsm) == 1);
+    fsm_advance(fsm, (uint32_t)'\n');
+    fsm_advance(fsm, 272); /* {" */
+    /* Inside key "name": reject "arguments" */
+    for (int i = 0; i < 288; i++) logits[i] = 1.0f;
+    fsm_apply_mask(fsm, logits);
+    assert(isfinite(logits[278])); /* "name" */
+    assert(!isfinite(logits[279])); /* "arguments" blocked! */
+    fsm_advance(fsm, 278); /* name */
+    fsm_advance(fsm, 273); /* ": " */
+    for (int i = 0; i < 288; i++) logits[i] = 1.0f;
+    fsm_apply_mask(fsm, logits);
+    assert(isfinite(logits[280])); /* set_ring_light */
+    assert(!isfinite(logits[285])); /* aurora blocked as tool name! */
+    fsm_advance(fsm, 280); /* set_ring_light */
+    fsm_advance(fsm, 274); /* ", " */
+    fsm_advance(fsm, 279); /* arguments */
+    fsm_advance(fsm, 275); /* ": { */
+    fsm_advance(fsm, (uint32_t)'"');
+    fsm_advance(fsm, 287); /* brightness */
+    fsm_advance(fsm, (uint32_t)'"');
+    fsm_advance(fsm, (uint32_t)':');
+    fsm_advance(fsm, (uint32_t)' ');
+    fsm_advance(fsm, (uint32_t)'8');
+    fsm_advance(fsm, (uint32_t)'0');
+    fsm_advance(fsm, (uint32_t)',');
+    fsm_advance(fsm, (uint32_t)' ');
+    fsm_advance(fsm, (uint32_t)'"');
+    const char *pk = "pattern";
+    for (int i = 0; pk[i]; i++) fsm_advance(fsm, (uint32_t)pk[i]);
+    fsm_advance(fsm, 273); /* ": " */
+    /* Verify greedy enforcement inside tool call even when cfg->temperature == 100.0f! */
+    biscuit_gen_cfg_t hot_cfg = {
+        .act_mode = BSCT_ACT_Q8, .fsm_enabled = 1,
+        .temperature = 100.0f, .top_p = 1.0f, .repetition_penalty = 1.0f, .max_tokens = 16
+    };
+    for (int iter = 0; iter < 30; iter++) {
+        /* Stay in ESCAPE_STR without advancing: copy/restore state around sample test */
+        biscuit_fsm_t saved = *fsm;
+        for (int i = 0; i < 288; i++) eng.logits[i] = 0.0f;
+        eng.logits[285] = 1.0f; /* "aurora" slightly highest */
+        eng.logits[(uint32_t)'s'] = 0.9f;
+        eng.logits[(uint32_t)'c'] = 0.85f;
+        uint32_t picked = engine_sample_next(&eng, &hot_cfg, 1.0, 0, 0, NULL);
+        assert(picked == 285); /* ALWAYS argmax! */
+        *fsm = saved;
+    }
+    fsm_advance(fsm, 285); /* aurora */
+    fsm_advance(fsm, 277); /* "}}\n */
+    assert(strcmp(fsm_state_name(fsm), "CALL_CLOSE") == 0);
+    for (int i = 0; i < 288; i++) logits[i] = 1.0f;
+    assert(fsm_apply_mask(fsm, logits) == 1);
+    assert(isfinite(logits[262])); /* ONLY </tool_call> allowed! */
+    fsm_advance(fsm, 262);
+    assert(fsm_should_stop(fsm) == 1);
+    assert(fsm_in_tool_call(fsm) == 0);
+
+    /* Test calculate blocks '"' and '\\' inside expression string, allows glued "}}" to close */
+    fsm_reset(fsm);
+    fsm_advance(fsm, 261); fsm_advance(fsm, 272); fsm_advance(fsm, 278); fsm_advance(fsm, 273);
+    fsm_advance(fsm, 283); /* calculate */
+    fsm_advance(fsm, 274); fsm_advance(fsm, 279); fsm_advance(fsm, 275);
+    fsm_advance(fsm, (uint32_t)'"');
+    const char *ek = "expression";
+    for (int i = 0; ek[i]; i++) fsm_advance(fsm, (uint32_t)ek[i]);
+    fsm_advance(fsm, 273); /* ": " */
+    for (int i = 0; i < 288; i++) logits[i] = 1.0f;
+    fsm_apply_mask(fsm, logits);
+    assert(!isfinite(logits[(uint32_t)'"']));  /* empty expression cannot close yet */
+    assert(!isfinite(logits[(uint32_t)'\\'])); /* backslash forbidden */
+    fsm_advance(fsm, (uint32_t)'2');
+    fsm_advance(fsm, (uint32_t)'+');
+    fsm_advance(fsm, (uint32_t)'2');
+    for (int i = 0; i < 288; i++) logits[i] = 1.0f;
+    fsm_apply_mask(fsm, logits);
+    assert(!isfinite(logits[(uint32_t)'\\']));
+    assert(isfinite(logits[276])); /* glued "}}" allowed once expression non-empty! */
+    fsm_advance(fsm, 276);
+    fsm_advance(fsm, 262);
+    assert(fsm_should_stop(fsm) == 1);
+
+    /* Test get_weather blocks '}' until required 'location' is emitted */
+    fsm_reset(fsm);
+    fsm_advance(fsm, 261); fsm_advance(fsm, 272); fsm_advance(fsm, 278); fsm_advance(fsm, 273);
+    fsm_advance(fsm, 282); /* get_weather */
+    fsm_advance(fsm, 274); fsm_advance(fsm, 279); fsm_advance(fsm, 275);
+    for (int i = 0; i < 288; i++) logits[i] = 1.0f;
+    fsm_apply_mask(fsm, logits);
+    assert(!isfinite(logits[(uint32_t)'}']));
+    assert(isfinite(logits[(uint32_t)'"']));
+
+    engine_free(&eng);
+    printf("PASS: test_qwen3_bpe_fsm_forward_and_greedy (28L Q8_0 KV, GPT-2 BPE, JSON FSM, greedy lock OK)\n");
+}
+
 static void test_tools_and_mock_http(void) {
-    /* Parser tests */
+    /* Parser tests (FunctionGemma + Qwen3 JSON) */
     parsed_tool_call_t c;
     assert(tool_parse_call("<start_function_call>call:set_ring_light{brightness:80,color:<escape>cyber<escape>,pattern:<escape>aurora<escape>,speed:1.5}<end_function_call>", &c) == 0);
     assert(strcmp(c.name, "set_ring_light") == 0);
     assert(c.num_args == 4);
     assert(tool_parse_call("<start_function_call>call:calculate{expression:<escape>1+1<escape>,}<end_function_call>", &c) != 0); /* trailing comma */
     assert(tool_parse_call("<start_function_call>call:calculate{expression:<escape>1+1<escape>", &c) != 0); /* unclosed */
+
+    assert(tool_parse_call("<tool_call>\n{\"name\": \"set_ring_light\", \"arguments\": {\"brightness\": 80, \"color\": \"magenta\", \"pattern\": \"aurora\", \"speed\": 1.5}}\n</tool_call>", &c) == 0);
+    assert(strcmp(c.name, "set_ring_light") == 0 && c.num_args == 4);
+    assert(tool_parse_call("<tool_call>{\"arguments\": {\"expression\": \"2+2\"}, \"name\": \"calculate\"}</tool_call>", &c) == 0);
+    assert(strcmp(c.name, "calculate") == 0 && c.num_args == 1 && strcmp(c.args[0].str_val, "2+2") == 0);
+    assert(tool_parse_call("<tool_call>{\"name\": \"get_device_telemetry\", \"arguments\": {}}</tool_call>", &c) == 0);
+    assert(strcmp(c.name, "get_device_telemetry") == 0 && c.num_args == 0);
+    assert(tool_parse_call("<tool_call>{\"name\": \"calculate\", \"arguments\": {\"expression\": \"1+1\",}}</tool_call>", &c) != 0);
+    assert(tool_parse_call("<tool_call>{\"name\": \"calculate\"}</tool_call>", &c) != 0);
+    assert(tool_parse_call("<tool_call>{\"name\": \"calculate\", \"arguments\": {}}", &c) != 0);
+
+    /* Qwen3 tool_execute_for_arch response wrapping (including full get_time JSON fields!) */
+    {
+        char qresp[1024], jout[512];
+        assert(tool_parse_call("<tool_call>\n{\"name\": \"calculate\", \"arguments\": {\"expression\": \"6 * 7\"}}\n</tool_call>", &c) == 0);
+        assert(tool_execute_for_arch(&c, "127.0.0.1:1", BSCT_ARCH_QWEN3, qresp, sizeof(qresp), jout, sizeof(jout)) == 0);
+        assert(strstr(qresp, "<|im_start|>user\n<tool_response>\n") != NULL);
+        assert(strstr(qresp, "\"result\":42") != NULL);
+        assert(strstr(qresp, "\n</tool_response><|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n") != NULL);
+
+        assert(tool_parse_call("<tool_call>\n{\"name\": \"get_time\", \"arguments\": {\"timezone\": \"Tokyo\"}}\n</tool_call>", &c) == 0);
+        assert(tool_execute_for_arch(&c, "127.0.0.1:1", BSCT_ARCH_QWEN3, qresp, sizeof(qresp), jout, sizeof(jout)) == 0);
+        assert(strstr(jout, "\"local_time\":\"") && strstr(jout, "\"timezone\":\"Asia/Tokyo\"") && strstr(jout, "\"utc_offset\":\"+0900\""));
+    }
 
     /* Color normalization */
     char hex[8];
@@ -906,6 +1377,10 @@ static void test_daemon_turnstile(const char *tmp_bsct) {
     unix_http(sock, "POST /ai/prompt HTTP/1.1\r\nHost: local\r\nX-Client-IP: 10.0.0.1\r\nContent-Length: 18\r\n\r\n{\"prompt\":\"hello\"}", resp, sizeof(resp));
     assert(strstr(resp, "202 Accepted"));
 
+    /* Check /ai/status reports arch + kv_quant */
+    unix_http(sock, "GET /ai/status HTTP/1.1\r\nHost: local\r\n\r\n", resp, sizeof(resp));
+    assert(strstr(resp, "\"arch\":\"gemma3\"") && strstr(resp, "\"kv_quant\":\"fp16\""));
+
     /* Spectator polls /ai/poll and sees live tokens with top5 + entropy + fsm_state + turn_done */
     int saw_token = 0, saw_done = 0;
     for (int i = 0; i < 60; i++) {
@@ -915,6 +1390,18 @@ static void test_daemon_turnstile(const char *tmp_bsct) {
         if (strstr(resp, "\"type\":\"turn_done\"")) { saw_done = 1; break; }
     }
     assert(saw_token && saw_done);
+    /* Verify KV-cache turn boundary persistence: cur_pos must exceed prefix(4) + prompt + emitted tokens */
+    {
+        const char *dp = strstr(resp, "\"type\":\"turn_done\"");
+        assert(dp != NULL);
+        double done_pos = 0.0, done_toks = 0.0;
+        assert(biscuit_json_get_num(dp, "pos", &done_pos) == 0);
+        assert(biscuit_json_get_num(dp, "tokens", &done_toks) == 0);
+        uint32_t pids[64];
+        const char *turn_txt = "<start_of_turn>user\nhello<end_of_turn>\n<start_of_turn>model\n";
+        int ptoks = tok_encode(&eng.tok, turn_txt, strlen(turn_txt), pids, 64);
+        assert((int)done_pos == 4 + ptoks + (int)done_toks + 1); /* +1 for trailing '\n' separator! */
+    }
 
     /* Config toggle Q5 + FSM off */
     unix_http(sock, "POST /ai/config HTTP/1.1\r\nHost: local\r\nX-Client-IP: 10.0.0.1\r\nContent-Length: 29\r\n\r\n{\"act_mode\":\"q5\",\"fsm\":false}", resp, sizeof(resp));
@@ -1071,17 +1558,78 @@ static void test_daemon_sse_stream(const char *tmp_bsct) {
     printf("PASS: test_daemon_sse_stream\n");
 }
 
+static void test_daemon_qwen3_status_and_kv_boundary(const char *tmp_q3) {
+    const char *sock = "/tmp/biscuit-test-q3.sock";
+    unlink(sock);
+    biscuit_engine_t eng;
+    char err[128];
+    assert(engine_init(&eng, tmp_q3, 2, 16, err, sizeof(err)) == 0);
+    uint32_t pref[4] = {257, 268, 258, 10};
+    assert(engine_pin_prefix(&eng, pref, 4) == 0);
+
+    dthread_arg_t da;
+    da.engine = &eng;
+    memset(&da.cfg, 0, sizeof(da.cfg));
+    da.cfg.unix_path = sock;
+    da.cfg.blood_addr = "127.0.0.1:1";
+    da.cfg.max_tokens = 6;
+    da.cfg.fsm_enabled = 1;
+    da.cfg.act_mode = BSCT_ACT_Q8;
+    da.cfg.top_p = 0.95f;
+
+    pthread_t th;
+    assert(pthread_create(&th, NULL, daemon_runner, &da) == 0);
+    for (int i = 0; i < 50 && access(sock, F_OK) != 0; i++) usleep(10000);
+    assert(access(sock, F_OK) == 0);
+
+    char resp[16384];
+    unix_http(sock, "GET /ai/status HTTP/1.1\r\nHost: local\r\n\r\n", resp, sizeof(resp));
+    assert(strstr(resp, "\"arch\":\"qwen3\"") && strstr(resp, "\"kv_quant\":\"q8_0\""));
+
+    unix_http(sock, "POST /ai/lease HTTP/1.1\r\nHost: local\r\nX-Client-IP: 10.0.0.5\r\nContent-Length: 2\r\n\r\n{}", resp, sizeof(resp));
+    assert(strstr(resp, "\"you_are_active\":true"));
+    unix_http(sock, "POST /ai/prompt HTTP/1.1\r\nHost: local\r\nX-Client-IP: 10.0.0.5\r\nContent-Length: 18\r\n\r\n{\"prompt\":\"hello\"}", resp, sizeof(resp));
+    assert(strstr(resp, "202 Accepted"));
+
+    int saw_done = 0;
+    for (int i = 0; i < 80; i++) {
+        usleep(25000);
+        unix_http(sock, "GET /ai/poll?since=0&client_id=q3s HTTP/1.1\r\nHost: local\r\nX-Client-IP: 10.0.0.6\r\n\r\n", resp, sizeof(resp));
+        if (strstr(resp, "\"type\":\"turn_done\"")) { saw_done = 1; break; }
+    }
+    assert(saw_done);
+    const char *dp = strstr(resp, "\"type\":\"turn_done\"");
+    double done_pos = 0.0, done_toks = 0.0;
+    assert(biscuit_json_get_num(dp, "pos", &done_pos) == 0);
+    assert(biscuit_json_get_num(dp, "tokens", &done_toks) == 0);
+    uint32_t pids[64];
+    const char *qturn = "<|im_start|>user\nhello<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    int ptoks = tok_encode(&eng.tok, qturn, strlen(qturn), pids, 64);
+    assert((int)done_pos == 4 + ptoks + (int)done_toks + 1); /* stop/last token + trailing '\n' in KV! */
+
+    kill(getpid(), SIGTERM);
+    pthread_join(th, NULL);
+    engine_free(&eng);
+    unlink(sock);
+    printf("PASS: test_daemon_qwen3_status_and_kv_boundary\n");
+}
+
 int main(void) {
     const char *tmp = "/tmp/biscuit-unit-test.bsct";
+    const char *tmp_q3 = "/tmp/biscuit-unit-test-qwen3.bsct";
     build_test_bsct(tmp, 1);
+    build_test_qwen3_bsct_v2(tmp_q3, 28);
     test_fp16_and_dequant();
     test_quant_lut_gelu_attn_parity();
     test_gemv_parity();
     test_tokenizer_and_fsm(tmp);
+    test_qwen3_bpe_fsm_forward_and_greedy(tmp_q3);
     test_tools_and_mock_http();
     test_daemon_turnstile(tmp);
     test_daemon_sse_stream(tmp);
+    test_daemon_qwen3_status_and_kv_boundary(tmp_q3);
     unlink(tmp);
+    unlink(tmp_q3);
     printf("ALL C UNIT & INTEGRATION TESTS PASSED!\n");
     return 0;
 }

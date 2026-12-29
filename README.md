@@ -1,8 +1,24 @@
 # Project Biscuit
 
-**A 2016 Amazon Echo Dot (4× Cortex-A53, 512 MiB RAM, power brick only over 5 GHz Wi-Fi) serving live public traffic at [https://biscuit.ciphore.com/](https://biscuit.ciphore.com/) — featuring clean-room Cloudflare HTTP/2 + Cap'n Proto tunnel + web engines in Rust and [Blood](https://github.com/anomalyco/blood) `v0.0.26` (hitting `39.1 µs` CPU/req, `27.9k` cyc/req, `3.58 MiB` RSS, and `7,176 req/s` peak on v4.3 PGO, plus `+2.14 KB`/SSE spectator), a leak-fixed [`Myaku-ARM64`](myaku-arm64/) port of Blood's stackful M:N fiber runtime, and NEON-tuned Cortex-A53 AI kernels.**
+**A 2016 Amazon Echo Dot (4× Cortex-A53, 512 MiB RAM, power brick only over 5 GHz Wi-Fi) serving live public traffic at [biscuit.ciphore.com](https://biscuit.ciphore.com/) and on-device `Qwen3-474M` AI at [/ai](https://biscuit.ciphore.com/ai).**
 
-Not a static demo proxied through a real server. The puck itself terminates the Cloudflare Tunnel TLS 1.3 + HTTP/2 connection, runs the HTTP application, tracks active visitors, streams hardware PMUv3 performance counters and calibrated room lux, and lets strangers change its physical 12-LED light ring.
+Not a static demo proxied through a real server. The puck itself terminates the Cloudflare Tunnel TLS 1.3 + HTTP/2 connection, runs the HTTP application in zero-GC [Blood](https://github.com/anomalyco/blood) `v0.0.26`, tracks active visitors, streams hardware PMUv3 performance counters and calibrated room lux, lets strangers control its 12-LED ring, and runs a 474M-parameter tool-calling SLM 100% locally in pure C11/ARMv8.0-A NEON.
+
+| | Headline Result |
+|---|---|
+| **Live Site** | [https://biscuit.ciphore.com/](https://biscuit.ciphore.com/) · AI demo: [https://biscuit.ciphore.com/ai](https://biscuit.ciphore.com/ai) |
+| **Model Weights** | [huggingface.co/Ciphore/biscuit-qwen3-474m](https://huggingface.co/Ciphore/biscuit-qwen3-474m) (`255.17 MiB`, `Q4_0_TILE`, Apache-2.0) |
+| **Blood v4.1 (18-run shootout)** | **`5,842 req/s`** peak (`5,669 avg`), `0.042 ms` CPU/req, `3.3 MiB` RSS, `0` errors |
+| **Blood v4.3 (Full-LTO + PGO)** | **`39.1 µs`** CPU/req, **`27.9k`** cyc/req, `3.58 MiB` RSS, **`7,176 req/s`** `cubic` peak |
+| **Biscuit AI v2 (`Qwen3-474M`)** | **`13.59 tok/s`** (`q5`), **`255.17 MiB`**, **`World100 82%`**, **`Eval400 0.953`** (`0.948` FSM) |
+
+### 3-Command Local Quickstart (`biscuit-llm`)
+
+```bash
+make -C engine native && make -C engine test
+hf download Ciphore/biscuit-qwen3-474m biscuit-qwen3-474m-q4_0.bsct --local-dir .
+./engine/build/biscuit-llm --model biscuit-qwen3-474m-q4_0.bsct --system-prefix --prompt "Make the ring cyan aurora"
+```
 
 ---
 
@@ -150,6 +166,49 @@ Follow-up engineering on top of the 18-run shootout and v4.2 SSE reactor pushed 
 | `gemv_q8_smull (1024×1024 / 3072×1024, 3 thr)` | `0.4200 → 0.3336` / `1.2948 → 1.0415` | **`1.26×` / `1.24×`** (`0.8871 ms` / `3.77 GB/s` @ 4 thr) |
 | `gemv_q4_tbl_s8 (3072×1024, 3 thr)` | `0.4570 → 0.4383` | **`+4.3%`** (`4.04 GB/s`; `1024×1024` hits `6.68 GB/s` / `23.74 GOPS` @ 4 thr) |
 | `gemv_i2_tbl_s8 (1024×1024 / 3072×1024)` | `0.0623` / `0.2000` (3 thr) | **`33.68 GOPS`** @ 3 thr / **`0.0472 ms` (`44.45 GOPS` / `5.90 GB/s`)** @ 4 thr; `3072×1024` `31.46` / **`39.17 GOPS`** @ 4 thr |
+
+---
+
+## Biscuit AI v2 — On-Device `Qwen3-474M` Tool-Calling SLM ([`/ai`](https://biscuit.ciphore.com/ai))
+
+Live at **[https://biscuit.ciphore.com/ai](https://biscuit.ciphore.com/ai)**: a **474M-parameter (`474,021,888`), 28-layer, `32,768`-vocab Qwen3-0.6B-derived** SLM (`biscuit-qwen3-474m-q4_0.bsct`, `255.17 MiB`, full `Q4_0_TILE` weights + `Q8_0` KV cache) trained through an anti-forgetting LoRA+KL → `Q4_0` QAT → verifiable-only GRPO pipeline and served 100% locally by the zero-malloc C11/ARMv8.0-A NEON daemon `biscuit-llm-arm64` (`375 KiB`, `0` LSE / `0` DOT / `0` FP16-ALU) running on CPU 1–3 behind Blood's zero-stack SSE reactor (`/api/ai/stream`). Every streamed token exposes live top-5 probabilities, Shannon entropy, JSON tool-call FSM grammar state, and Cortex-A53 `PMUv3` cycle/IPC counters, controlling the physical 12-LED ring (`setBy: "biscuit ai"`), live telemetry, real Open-Meteo weather, safe math, and world time.
+
+### Live Echo Dot End-to-End Benchmarks (`--threads 3 --bench 32`, `nice 10`, `Q8_0` KV)
+
+| Model Artifact | Size (MiB) | Act Mode / Kernel | `tok/s` | `ms/tok` | `PMUv3` cyc/tok | `PMUv3` ins/tok | Eff. LPDDR3 | `VmRSS` (anon) | SoC °C |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| **`biscuit-qwen3-474m-q4_0.bsct`** (live) | 255.17 | `q5` (`Q4_0_TBL_S8`) | **13.59** | **73.56** | **107.26M** | 83.86M | **3.62 GB/s** | 312.3 MiB (`67.4`) | 56.5 → 80.4 |
+| `biscuit-qwen3-474m-q4_0.bsct` | 255.17 | `q8` (`Q4_0_TBL_NVZ`) | 9.05 | 110.52 | 152.35M | 134.01M | 2.41 GB/s | 312.3 MiB (`67.4`) | 56.6 → 81.1 |
+| *v1 `biscuit-116m-q4_0.bsct` (prev)* | *63.28* | *`q5` (`Q4_0_TBL_S8`)* | *50.87* | *19.66* | *29.20M* | *22.19M* | *3.32 GB/s* | *87.4 MiB (`23.4`)* | *42.0 → 63.5* |
+| *v1 `biscuit-116m-i2.bsct` (prev 1.58b)* | *34.89* | *`q5` (`I2_TBL_S8`)* | *78.37* | *12.76* | *18.95M* | *14.52M* | *2.78 GB/s* | *58.4 MiB (`23.2`)* | *57.6 → 66.6* |
+
+*`arena_mib: 67.18` with `pmu_available: true`, `~24 s` one-time boot KV prefix pinning (`275` exact system+tool tokens), and **`~287 MiB` `MemAvailable`** out of `468 MiB` usable RAM (`138.5 MiB` free on `/data`). `Q5_S8` delivers **`1.50×` (`+50.2%`)** decode speedup over `Q8_0` while sustaining `3.62 GB/s` effective LPDDR3 bandwidth.*
+
+### v1 (`FunctionGemma-116M`) → v2 (`Qwen3-474M`) Evolution
+
+| Metric | v1 (`S6_Q4_0_GRPO_FSM`) | v2 (`Qwen3-474M`) |
+|---|---:|---:|
+| **`eval_400` composite reward** | 0.8192 | **0.9534** (`0.9483` FSM) |
+| **`banter_no_tool` reward** | 0.420 | **0.943** (`S3` Q5) / `0.916` (`S4–S5`) |
+| **Tool exact match** | 70.0% | **88.5%** (`91.0%` `S2`) |
+| **`world_100` math word problems** | failed (`0.0%` base) | **100.0%** (`S2–S5`) |
+| **`world_100` general knowledge** | collapsed | **82.0%** (`84.0%` `S3` Q8, `0` FP, `0` leaks) |
+| **Grounded synthesis** | 50.0% | **90.0%** |
+| **No-tool false-positive rate** | 26.7% | **4.0%** (`S2–S3`) / **5.3%** (`S4–S5`) |
+
+### Biscuit v2 Anti-Forgetting Ablation (`eval_world_100` + `eval_400`)
+
+| Stage | FSM | World100 | Fact | MathWord | World FP / Leaks | Eval400 | Syntax | Exact | FP % | Grounded | Anti-Slop |
+|---|:---:|---:|---:|---:|:---:|---:|---:|---:|---:|---:|---:|
+| `S0_Qwen3_0.6B_Base` | No | 74.0% | 87.1% | 0.0% | 0 / 0 | 0.6461 | 56.5% | 25.0% | 12.0% | 62.0% | 76.9% |
+| `S1_Qwen3_474M_Pruned` | No | 68.0% | 80.0% | 0.0% | 0 / 0 | 0.6364 | 57.5% | 20.5% | 13.3% | 62.0% | 78.9% |
+| `S2_Qwen3_474M_LoRA_KL` | No | 82.0% | 78.8% | **100.0%** | 0 / 0 | **0.9619** | **99.5%** | **91.0%** | **4.0%** | 88.0% | 91.8% |
+| `S3_Q4_0_QAT_Q8act` | No | **84.0%** | 81.2% | **100.0%** | 0 / 0 | 0.9517 | 97.5% | 87.5% | **4.0%** | 88.0% | 93.8% |
+| `S3_Q4_0_QAT_Q5act` | No | 82.0% | 78.8% | **100.0%** | 0 / 0 | 0.9528 | 98.5% | 89.5% | **4.0%** | **90.0%** | 89.2% |
+| `S4_Q4_0_GRPO_Q5act` | No | 82.0% | 78.8% | **100.0%** | 0 / 0 | **0.9534** | 99.0% | 88.5% | 5.3% | **90.0%** | **95.8%** |
+| **`S5_Final_FSM`** (live) | **Yes** | 82.0% | 78.8% | **100.0%** | 0 / 0 | 0.9483 | 97.0% | 88.5% | 5.3% | **90.0%** | **95.8%** |
+
+- **Parity & FSM fix:** PyTorch → BSCT v2 cosine hit `0.99525` (`Q8_0` KV) / `0.99594` (FP16 KV), and the native C11 engine matched reference top-10 logits at `cos = 0.99973–0.99988` with **5/5 argmax exact match**. Pre-deploy prompt verification also caught and fixed a Qwen3 FSM bug that blocked BPE quote-merged tokens (e.g. `Ġ"#`, `Ġ"(`), restoring exact `#00e5ff` hex colors and `(247 * 1.2) / 3` math expressions under `--fsm 1`.
 
 ---
 
@@ -308,7 +367,8 @@ blood-biscuit/              Clean-room Blood v0.0.26 engine (static aarch64 musl
   src/hw/                   Ring, ALS, buttons, PMUv3, watchdog
   src/site/                 HTTP/1.1 server, router, telemetry, assets
 myaku-arm64/                World-first Linux ARM64 port of NathanFlurry/myaku (soak leak fixed)
-engine/                     ARMv8.0-A NEON local AI kernels (biscuit-llm-arm64, 0 LSE/DOT/FP16-ALU)
+engine/                     Pure C11 / ARMv8.0-A NEON runtime (biscuit-llm, 0 LSE/DOT/FP16-ALU)
+training/                   v1 (116M) & v2 (Qwen3-474M) LoRA+KL → QAT → GRPO pipeline, BSCT v2 spec & evals
 research/shootout-20261229-v43/ Blood v4.3 PGO, irq206/bbr-vs-cubic, Myaku soak fix, NEON kernel summary
 research/shootout-20261229-v3/ Final 18-run A-B-C-C-B-A shootout, 3-min 1,000 req/s soak, and ceiling runs
 research/shootout-20261229-myaku-arm64/ 5-way concurrency shootout (500c & 1,000c SSE + async waits)
@@ -316,6 +376,13 @@ research/shootout-20261229/    Earlier 15-run v1 shootout baseline archive
 ```
 
 ### Testing & Building Locally
+
+**Clean-room AI engine (`engine/`):**
+```bash
+make -C engine native && make -C engine test   # native build + C/parity tests
+make -C engine aarch64                        # static Cortex-A53 musl build + 0 LSE/DOT/FP16-ALU check
+```
+*(Weights: [Ciphore/biscuit-qwen3-474m](https://huggingface.co/Ciphore/biscuit-qwen3-474m) — `biscuit-qwen3-474m-q4_0.bsct`, plus v1 116M archives in `archive/`.)*
 
 **Clean-room Blood v4.3 (`blood-biscuit/`):**
 ```bash
