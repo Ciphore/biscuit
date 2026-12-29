@@ -71,7 +71,7 @@ typedef struct {
     uint8_t     q3_ws;
     char        call_buf[FSM_CALL_BUF_CAP];
     int         call_len;
-    int         tool_idx;     /* 0..4 or -1 */
+    int         tool_idx;     /* 0..5 or -1 */
     int         key_idx;      /* active key index or -1 */
     uint32_t    used_keys;    /* bitmask */
     int         in_escape;    /* 1 while between <escape> ... <escape> or "..." */

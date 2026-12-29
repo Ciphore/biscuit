@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define TOOL_COUNT 5
+#define TOOL_COUNT 6
 #define MAX_TOOL_KEYS 5
 
 typedef enum {
@@ -63,6 +63,12 @@ static const tool_grammar_t kTools[TOOL_COUNT] = {
         "get_time", 1,
         {
             { "timezone", ARG_STR_TZ, 1, 0, {0} }
+        }
+    },
+    {
+        "web_search", 1,
+        {
+            { "query", ARG_STR_FREE, 1, 0, {0} }
         }
     }
 };
@@ -164,20 +170,25 @@ static int is_syntax_candidate_arch(const uint8_t *b, int len, uint32_t arch_typ
             "\n{\"name\": \"get_weather\", \"arguments\": {",
             "\n{\"name\": \"calculate\", \"arguments\": {",
             "\n{\"name\": \"get_time\", \"arguments\": {",
+            "\n{\"name\": \"web_search\", \"arguments\": {",
             "{\"name\":\"set_ring_light\",\"arguments\":{",
             "{\"name\":\"get_device_telemetry\",\"arguments\":{}}",
             "{\"name\":\"get_weather\",\"arguments\":{",
             "{\"name\":\"calculate\",\"arguments\":{",
             "{\"name\":\"get_time\",\"arguments\":{",
+            "{\"name\":\"web_search\",\"arguments\":{",
             ", \"brightness\": ", ", \"color\": \"", ", \"direction\": \"",
             ", \"pattern\": \"", ", \"speed\": ", ", \"location\": \"",
             ", \"units\": \"", ", \"expression\": \"", ", \"timezone\": \"",
+            ", \"query\": \"",
             ",\"brightness\":", ",\"color\":\"", ",\"direction\":\"",
             ",\"pattern\":\"", ",\"speed\":", ",\"location\":\"",
             ",\"units\":\"", ",\"expression\":\"", ",\"timezone\":\"",
+            ",\"query\":\"",
             "\"brightness\": ", "\"color\": \"", "\"direction\": \"",
             "\"pattern\": \"", "\"speed\": ", "\"location\": \"",
             "\"units\": \"", "\"expression\": \"", "\"timezone\": \"",
+            "\"query\": \"",
             "clockwise", "counterclockwise",
             "solid", "spin", "comet", "chase", "breathe", "pulse", "wave", "aurora", "rainbow",
             "celsius", "fahrenheit",
@@ -217,7 +228,8 @@ static int is_syntax_candidate_arch(const uint8_t *b, int len, uint32_t arch_typ
         "call:get_weather{units:",
         "call:calculate{expression:",
         "call:get_time{timezone:",
-        ",brightness:", ",color:", ",direction:", ",pattern:", ",speed:", ",units:", ",location:",
+        "call:web_search{query:",
+        ",brightness:", ",color:", ",direction:", ",pattern:", ",speed:", ",units:", ",location:", ",query:",
         "{}", "},", "}:",
         "clockwise", "counterclockwise",
         "solid", "spin", "comet", "chase", "breathe", "pulse", "wave", "aurora", "rainbow",

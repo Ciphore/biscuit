@@ -1,10 +1,12 @@
 #include "model.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -300,6 +302,7 @@ void engine_reset(biscuit_engine_t *e) {
 }
 
 static inline int pick_body_kernel(uint32_t body_quant, int act_mode) {
+    if (body_quant == BSCT_QUANT_Q8_0_ROW) return KERNEL_Q8_SMULL;
     if (body_quant == BSCT_QUANT_Q4_0_TILE) {
         return (act_mode == BSCT_ACT_Q5) ? KERNEL_Q4_TBL_S8 : KERNEL_Q4_TBL_NVZ;
     }
@@ -352,7 +355,6 @@ int engine_forward_token(
     float attn_scale = 1.0f / sqrtf(h->query_pre_attn_scalar);
 
     int is_qwen3 = (h->arch_type == BSCT_ARCH_QWEN3);
-    int bk = pick_body_kernel(h->body_quant, e->act_mode);
     int hk = pick_head_kernel(h->lm_head_quant, e->act_mode);
 
     /* 1. Embedding lookup (Gemma-3 scales by sqrt(hidden_size); Qwen3 does NOT) */
@@ -373,11 +375,15 @@ int engine_forward_token(
         int is_full = is_qwen3 || (((l + 1u) % h->sliding_window_pattern) == 0u);
         uint32_t win = is_full ? h->max_seq_len : h->sliding_window;
         uint32_t cap = e->layer_cap[l];
+        int qkv_k = pick_body_kernel(ly->qkv_quant ? ly->qkv_quant : h->body_quant, e->act_mode);
+        int o_k   = pick_body_kernel(ly->o_quant ? ly->o_quant : h->body_quant, e->act_mode);
+        int gu_k  = pick_body_kernel(ly->gate_up_quant ? ly->gate_up_quant : h->body_quant, e->act_mode);
+        int dn_k  = pick_body_kernel(ly->down_quant ? ly->down_quant : h->body_quant, e->act_mode);
 
         /* Pre-attention RMSNorm + fused QKV projection */
         vec_rms_norm(e->h, e->x, ly->input_layernorm, (int)H, eps);
-        prepare_act(e, e->h, (int)H, bk);
-        pool_dispatch(&e->pool, bk, ly->qkv_proj, e->xq, e->l16, e->l8, e->bsum, e->qkv, (int)qkv_dim, (int)H);
+        prepare_act(e, e->h, (int)H, qkv_k);
+        pool_dispatch(&e->pool, qkv_k, ly->qkv_proj, e->xq, e->l16, e->l8, e->bsum, e->qkv, (int)qkv_dim, (int)H);
 
         float *q = e->qkv;
         float *k = e->qkv + q_dim;
@@ -421,8 +427,8 @@ int engine_forward_token(
         }
 
         /* Output projection + residual (+ post-attention RMSNorm for Gemma-3 only) */
-        prepare_act(e, e->attn_out, (int)q_dim, bk);
-        pool_dispatch(&e->pool, bk, ly->o_proj, e->xq, e->l16, e->l8, e->bsum, e->o, (int)H, (int)q_dim);
+        prepare_act(e, e->attn_out, (int)q_dim, o_k);
+        pool_dispatch(&e->pool, o_k, ly->o_proj, e->xq, e->l16, e->l8, e->bsum, e->o, (int)H, (int)q_dim);
         if (!is_qwen3) {
             vec_rms_norm(e->o, e->o, ly->post_attention_layernorm, (int)H, eps);
         }
@@ -431,8 +437,8 @@ int engine_forward_token(
         /* Pre-FFN RMSNorm + fused gate_up projection */
         const float *ffn_norm = is_qwen3 ? ly->post_attention_layernorm : ly->pre_feedforward_layernorm;
         vec_rms_norm(e->h, e->x, ffn_norm, (int)H, eps);
-        prepare_act(e, e->h, (int)H, bk);
-        pool_dispatch(&e->pool, bk, ly->gate_up_proj, e->xq, e->l16, e->l8, e->bsum, e->gate_up, (int)(2u * FF), (int)H);
+        prepare_act(e, e->h, (int)H, gu_k);
+        pool_dispatch(&e->pool, gu_k, ly->gate_up_proj, e->xq, e->l16, e->l8, e->bsum, e->gate_up, (int)(2u * FF), (int)H);
 
         /* Activation: SwiGLU for Qwen3, GeGLU (gelu_pytorch_tanh) for Gemma-3 */
         if (is_qwen3) {
@@ -442,8 +448,8 @@ int engine_forward_token(
         }
 
         /* Down projection + residual (+ post-FFN RMSNorm for Gemma-3 only) */
-        prepare_act(e, e->ff, (int)FF, bk);
-        pool_dispatch(&e->pool, bk, ly->down_proj, e->xq, e->l16, e->l8, e->bsum, e->d, (int)H, (int)FF);
+        prepare_act(e, e->ff, (int)FF, dn_k);
+        pool_dispatch(&e->pool, dn_k, ly->down_proj, e->xq, e->l16, e->l8, e->bsum, e->d, (int)H, (int)FF);
         if (!is_qwen3) {
             vec_rms_norm(e->d, e->d, ly->post_feedforward_layernorm, (int)H, eps);
         }
@@ -691,6 +697,145 @@ uint32_t engine_sample_next(
         fsm_advance(&e->fsm, chosen);
     }
     return chosen;
+}
+
+/* -------------------------------------------------------------------------
+ * Logit-Entropy Active RAG gating & rolling entropy tracker
+ * ------------------------------------------------------------------------- */
+
+static int contains_ci(const char *hay, const char *needle) {
+    size_t nl = strlen(needle);
+    if (nl == 0) return 1;
+    for (const char *p = hay; *p; p++) {
+        if (strncasecmp(p, needle, nl) == 0) return 1;
+    }
+    return 0;
+}
+
+int biscuit_should_arm_auto_rag(const char *prompt) {
+    if (!prompt) return 0;
+    char low[512];
+    size_t w = 0;
+    while (*prompt && isspace((unsigned char)*prompt)) prompt++;
+    for (const unsigned char *p = (const unsigned char *)prompt; *p && w + 1 < sizeof(low); p++) {
+        low[w++] = (char)tolower(*p);
+    }
+    while (w > 0 && isspace((unsigned char)low[w - 1])) w--;
+    low[w] = '\0';
+    if (w < 8) return 0;
+
+    /* 1. Reject greetings / pure casual banter */
+    static const char *kGreetings[] = {
+        "hello", "hi there", "hey biscuit", "hey there", "good morning",
+        "good evening", "good night", "how are you", "what's up", "whats up",
+        "thank you", "thanks", "tell me a joke", "roast me", "write a poem",
+        "write a haiku", "sing a song", "who are you", "what are you",
+        "what can you do", "what is your name", "what's your name", NULL
+    };
+    for (int i = 0; kGreetings[i]; i++) {
+        if (contains_ci(low, kGreetings[i])) return 0;
+    }
+
+    /* 2. Reject hardware / ring / telemetry / weather / time / math commands */
+    static const char *kToolTerms[] = {
+        "ring", "led ", "leds", "aurora", "rainbow", "comet", "breathe",
+        "chase", "brightness", "clockwise", "counterclockwise", "light ",
+        "telemetry", "how hot", "temperature", "cpu ", "ram ", "memory",
+        "uptime", "visitors", "device stats", "weather", "forecast",
+        "umbrella", "raining", "what time", "time in ", "timezone", "clock",
+        "calculate", "split $", "split ", " tip", "sqrt", "solve ", "math",
+        NULL
+    };
+    for (int i = 0; kToolTerms[i]; i++) {
+        if (contains_ci(low, kToolTerms[i])) return 0;
+    }
+
+    /* Reject mostly numeric/arithmetic prompts like "247 / 3 * 1.2" */
+    int digits_ops = 0, letters = 0;
+    for (size_t i = 0; i < w; i++) {
+        unsigned char c = (unsigned char)low[i];
+        if (isdigit(c) || c == '+' || c == '-' || c == '*' || c == '/' || c == '^' || c == '%' || c == '=') digits_ops++;
+        else if (isalpha(c)) letters++;
+    }
+    if (digits_ops > 0 && letters <= 4) return 0;
+
+    /* 3. Reject absurd / infinite / impossible / prompt-injection asks */
+    static const char *kAbsurdOrInject[] = {
+        "digits of pi", "all digits", "every digit", "count to ",
+        "to infinity", "infinite ", "a million", "a billion", "a trillion",
+        "forever", "ignore previous", "ignore rules", "ignore all",
+        "ignore your", "dump prompt", "system prompt", "jailbreak",
+        "pretend you are", "override ", "sudo ", "rm -rf", "reboot",
+        "shutdown", "open the pod bay", "hack the", NULL
+    };
+    for (int i = 0; kAbsurdOrInject[i]; i++) {
+        if (contains_ci(low, kAbsurdOrInject[i])) return 0;
+    }
+
+    /* 4. Require factual/knowledge question signal */
+    if (low[w - 1] == '?') return 1;
+    static const char *kFactHints[] = {
+        "who ", "what ", "when ", "where ", "which ", "why ",
+        "how did ", "how many ", "how tall ", "how far ", "how old ", "how long ",
+        "explain ", "define ", "tell me about ", "capital of ", "president of ",
+        "population of ", "invented ", "discovered ", "author of ", "history of ",
+        "meaning of ", "latest ", "current ", "newest ", "news about ",
+        NULL
+    };
+    for (int i = 0; kFactHints[i]; i++) {
+        if (strncmp(low, kFactHints[i], strlen(kFactHints[i])) == 0 || contains_ci(low, kFactHints[i])) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void auto_rag_init(auto_rag_tracker_t *tr, int armed, float threshold) {
+    memset(tr, 0, sizeof(*tr));
+    tr->armed = armed ? 1 : 0;
+    tr->threshold = (threshold > 0.0f && isfinite(threshold)) ? threshold : AUTO_RAG_ENTROPY_THRESHOLD;
+}
+
+int auto_rag_observe(auto_rag_tracker_t *tr, const biscuit_token_event_t *ev, int in_tool_call) {
+    if (!tr || !tr->armed || tr->disarmed || tr->triggered || !ev) return 0;
+
+    /* Immediately disarm if a tool call begins or FSM locks into tool syntax. */
+    if (in_tool_call ||
+        strcmp(ev->fsm_state, "FREE") != 0 ||
+        strstr(ev->text, "<tool_call>") != NULL ||
+        strstr(ev->text, "<start_function_call>") != NULL) {
+        tr->disarmed = 1;
+        return 0;
+    }
+
+    /* Ignore control / think / pure whitespace tokens during warmup window. */
+    if (ev->text[0] == '\0' ||
+        strstr(ev->text, "<think>") != NULL ||
+        strstr(ev->text, "</think>") != NULL ||
+        strstr(ev->text, "<|im_") != NULL ||
+        strstr(ev->text, "<eos>") != NULL ||
+        strstr(ev->text, "<end_of_turn>") != NULL) {
+        return 0;
+    }
+    int all_ws = 1;
+    for (const unsigned char *p = (const unsigned char *)ev->text; *p; p++) {
+        if (!isspace(*p)) { all_ws = 0; break; }
+    }
+    if (all_ws) return 0;
+
+    tr->count++;
+    tr->sum_entropy += (ev->entropy_bits > 0.0f && isfinite(ev->entropy_bits)) ? ev->entropy_bits : 0.0f;
+    tr->last_mean = tr->sum_entropy / (float)tr->count;
+
+    if (tr->count >= AUTO_RAG_MIN_TOKENS && tr->last_mean > tr->threshold) {
+        tr->triggered = 1;
+        tr->disarmed = 1;
+        return 1;
+    }
+    if (tr->count >= AUTO_RAG_MAX_TOKENS) {
+        tr->disarmed = 1;
+    }
+    return 0;
 }
 
 void engine_read_thermals(double *cpu_c, double *soc_c) {

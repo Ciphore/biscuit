@@ -1,0 +1,52 @@
+{
+  "total_train": 3028,
+  "total_rl": 600,
+  "pillars": {
+    "commonsense": 524,
+    "web_search_total": 694,
+    "search_abstention": 224,
+    "absurd_deflect": 350,
+    "existing_tools_total": 661,
+    "general_replay": 575
+  },
+  "category_counts": {
+    "absurd_deflect": 350,
+    "calculate_math": 154,
+    "commonsense": 524,
+    "general_replay": 575,
+    "ring_multi_arg": 180,
+    "search_abstention": 224,
+    "telemetry": 44,
+    "time": 68,
+    "tool_response_synthesis": 125,
+    "weather": 90,
+    "web_search_call": 412,
+    "web_search_synth": 282
+  },
+  "task_type_counts": {
+    "absurd_deflect": 350,
+    "commonsense": 524,
+    "general_replay": 575,
+    "search_abstention": 224,
+    "tool_call": 948,
+    "tool_response_synthesis": 407
+  },
+  "rl_category_counts": {
+    "absurd_deflect": 80,
+    "calculate_math": 60,
+    "commonsense": 55,
+    "general_replay": 25,
+    "ring_multi_arg": 70,
+    "search_abstention": 70,
+    "search_calib_must_search": 110,
+    "telemetry": 20,
+    "time": 25,
+    "weather": 25,
+    "web_search_synth": 60
+  },
+  "eval_overlap_train": 0,
+  "eval_overlap_rl": 0,
+  "dropped_leak": 10,
+  "dropped_dup": 7,
+  "dropped_dirty": 0
+}

@@ -146,6 +146,27 @@ uint32_t engine_sample_next(
     biscuit_token_event_t *ev_out
 );
 
+#define AUTO_RAG_ENTROPY_THRESHOLD 2.2f
+#define AUTO_RAG_MIN_TOKENS 6
+#define AUTO_RAG_MAX_TOKENS 10
+
+typedef struct {
+    int   armed;
+    int   disarmed;
+    int   triggered;
+    int   count;
+    float threshold;
+    float sum_entropy;
+    float last_mean;
+} auto_rag_tracker_t;
+
+/* Guardrail: returns 1 only when prompt looks like a factual/knowledge question
+ * (excludes greetings, hardware/ring/weather/math/time commands, impossible/infinite asks, injections). */
+int  biscuit_should_arm_auto_rag(const char *prompt);
+void auto_rag_init(auto_rag_tracker_t *tr, int armed, float threshold);
+/* Observe one generated non-tool, non-think token; returns 1 on the exact step Active RAG triggers. */
+int  auto_rag_observe(auto_rag_tracker_t *tr, const biscuit_token_event_t *ev, int in_tool_call);
+
 /* Read Echo Dot thermal sensors in Celsius (-1.0 if unavailable). */
 void engine_read_thermals(double *cpu_c, double *soc_c);
 

@@ -8,6 +8,7 @@
 #include <math.h>
 #include <netdb.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +16,7 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1254,10 +1256,11 @@ int biscuit_http_request(
     return 0;
 }
 
-static void url_encode(const char *src, char *dst, size_t cap) {
+void tool_url_encode(const char *src, char *dst, size_t cap) {
+    if (!dst || cap == 0) return;
     static const char hex[] = "0123456789ABCDEF";
     size_t w = 0;
-    for (const unsigned char *p = (const unsigned char *)src; *p && w + 4 < cap; p++) {
+    for (const unsigned char *p = (const unsigned char *)src; p && *p && w + 4 < cap; p++) {
         unsigned char c = *p;
         if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
             dst[w++] = (char)c;
@@ -1268,6 +1271,691 @@ static void url_encode(const char *src, char *dst, size_t cap) {
         }
     }
     dst[w] = '\0';
+}
+
+static void url_encode(const char *src, char *dst, size_t cap) {
+    tool_url_encode(src, dst, cap);
+}
+
+void tool_wiki_slug_encode(const char *src, char *dst, size_t cap) {
+    if (!dst || cap == 0) return;
+    static const char hex[] = "0123456789ABCDEF";
+    size_t w = 0;
+    for (const unsigned char *p = (const unsigned char *)src; p && *p && w + 4 < cap; p++) {
+        unsigned char c = *p;
+        if (c == ' ') {
+            dst[w++] = '_';
+        } else if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+            dst[w++] = (char)c;
+        } else {
+            dst[w++] = '%';
+            dst[w++] = hex[c >> 4];
+            dst[w++] = hex[c & 0x0Fu];
+        }
+    }
+    dst[w] = '\0';
+}
+
+int tool_sanitize_search_query(const char *in, char *out, size_t out_cap) {
+    if (!in || !out || out_cap < 2) return -1;
+    out[0] = '\0';
+    size_t w = 0;
+    int prev_sp = 1;
+    for (const unsigned char *p = (const unsigned char *)in; *p && w + 1 < out_cap && w < 128u; p++) {
+        unsigned char c = *p;
+        if (c < 0x20u || c == 0x7Fu || isspace(c)) {
+            if (!prev_sp && w + 1 < out_cap && w < 128u) {
+                out[w++] = ' ';
+                prev_sp = 1;
+            }
+            continue;
+        }
+        out[w++] = (char)c;
+        prev_sp = 0;
+    }
+    while (w > 0 && out[w - 1] == ' ') w--;
+    out[w] = '\0';
+    return (w > 0) ? 0 : -1;
+}
+
+int tool_extract_search_query(const char *prompt, char *out, size_t out_cap) {
+    char clean[160];
+    if (tool_sanitize_search_query(prompt, clean, sizeof(clean)) != 0) return -1;
+    const char *p = clean;
+    static const char *kPrefixes[] = {
+        "can you please tell me ", "could you please tell me ",
+        "can you tell me ", "could you tell me ", "please tell me ",
+        "tell me about ", "what is the ", "what are the ",
+        "what is ", "what was ", "what were ", "what are ",
+        "who is the ", "who is ", "who was ", "who were ",
+        "where is the ", "where is ", "where was ",
+        "when did ", "when was ", "when is ",
+        "why is ", "why do ", "why did ",
+        "explain ", "define ", "search for ", "look up ",
+        NULL
+    };
+    for (int pass = 0; pass < 2; pass++) {
+        int matched = 0;
+        for (int i = 0; kPrefixes[i]; i++) {
+            size_t pl = strlen(kPrefixes[i]);
+            if (strncasecmp(p, kPrefixes[i], pl) == 0 && p[pl] != '\0') {
+                p += pl;
+                matched = 1;
+                break;
+            }
+        }
+        if (!matched) break;
+    }
+    size_t len = strlen(p);
+    while (len > 0 && (p[len - 1] == '?' || p[len - 1] == '!' || p[len - 1] == '.' || p[len - 1] == ' ')) {
+        len--;
+    }
+    if (len == 0) {
+        return tool_sanitize_search_query(clean, out, out_cap);
+    }
+    if (len >= out_cap) len = out_cap - 1;
+    memcpy(out, p, len);
+    out[len] = '\0';
+    return 0;
+}
+
+/* Strip residual HTML tags/entities, collapse whitespace, and cleanly truncate on sentence/word/UTF-8 boundary. */
+size_t tool_clean_and_truncate_snippet(const char *src, char *dst, size_t dst_cap, size_t max_bytes) {
+    if (!dst || dst_cap == 0) return 0;
+    dst[0] = '\0';
+    if (!src || !src[0]) return 0;
+    size_t limit = max_bytes;
+    if (limit == 0 || limit >= dst_cap) limit = dst_cap - 1;
+
+    size_t w = 0;
+    int in_tag = 0;
+    int prev_sp = 1;
+    int was_truncated = 0;
+    for (const unsigned char *p = (const unsigned char *)src; *p; ) {
+        unsigned char c = *p;
+        if (in_tag) {
+            if (c == '>') in_tag = 0;
+            p++;
+            continue;
+        }
+        if (c == '<') {
+            in_tag = 1;
+            p++;
+            continue;
+        }
+        if (c == '&') {
+            const char *semi = strchr((const char *)p, ';');
+            if (semi && (size_t)(semi - (const char *)p) <= 10) {
+                char ent[12];
+                size_t el = (size_t)(semi - (const char *)p) + 1;
+                memcpy(ent, p, el);
+                ent[el] = '\0';
+                char rep = 0;
+                if (strcmp(ent, "&amp;") == 0) rep = '&';
+                else if (strcmp(ent, "&lt;") == 0) rep = '<';
+                else if (strcmp(ent, "&gt;") == 0) rep = '>';
+                else if (strcmp(ent, "&quot;") == 0) rep = '"';
+                else if (strcmp(ent, "&#39;") == 0 || strcmp(ent, "&apos;") == 0) rep = '\'';
+                else if (strcmp(ent, "&nbsp;") == 0) rep = ' ';
+                if (rep != 0) {
+                    if (rep == ' ') {
+                        if (!prev_sp) {
+                            if (w >= limit) { was_truncated = 1; break; }
+                            dst[w++] = ' '; prev_sp = 1;
+                        }
+                    } else {
+                        if (w >= limit) { was_truncated = 1; break; }
+                        dst[w++] = rep; prev_sp = 0;
+                    }
+                    p += el;
+                    continue;
+                }
+            }
+        }
+        if (c < 0x20u || c == 0x7Fu || c == '\n' || c == '\r' || c == '\t' || c == ' ') {
+            if (!prev_sp) {
+                if (w >= limit) { was_truncated = 1; break; }
+                dst[w++] = ' ';
+                prev_sp = 1;
+            }
+            p++;
+            continue;
+        }
+        /* Copy complete UTF-8 sequence without splitting multibyte chars */
+        size_t ulen = 1;
+        if ((c & 0xE0u) == 0xC0u) ulen = 2;
+        else if ((c & 0xF0u) == 0xE0u) ulen = 3;
+        else if ((c & 0xF8u) == 0xF0u) ulen = 4;
+        for (size_t k = 1; k < ulen; k++) {
+            if (!p[k]) { ulen = k; break; }
+        }
+        if (w + ulen > limit) { was_truncated = 1; break; }
+        memcpy(dst + w, p, ulen);
+        w += ulen;
+        p += ulen;
+        prev_sp = 0;
+    }
+    while (w > 0 && dst[w - 1] == ' ') w--;
+
+    /* If we truncated before the end of src, snap cleanly to sentence end or word end. */
+    if (was_truncated) {
+        size_t min_sent = (limit > 320) ? 280 : (limit / 2);
+        size_t sent_cut = 0;
+        for (size_t i = min_sent; i < w; i++) {
+            if ((dst[i] == '.' || dst[i] == '!' || dst[i] == '?') &&
+                (i + 1 == w || dst[i + 1] == ' ')) {
+                sent_cut = i + 1;
+            }
+        }
+        if (sent_cut > 0) {
+            w = sent_cut;
+        } else {
+            size_t sp = w;
+            while (sp > limit / 2 && dst[sp - 1] != ' ') sp--;
+            if (sp > limit / 2) {
+                w = sp - 1;
+                while (w > 0 && (dst[w - 1] == ',' || dst[w - 1] == ';' || dst[w - 1] == ' ')) w--;
+            }
+        }
+    }
+    dst[w] = '\0';
+    return w;
+}
+
+int tool_parse_wikipedia_summary(
+    const char *json,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap
+) {
+    if (out_title && title_cap > 0) out_title[0] = '\0';
+    if (out_snippet && snip_cap > 0) out_snippet[0] = '\0';
+    if (!json || !json[0]) return -1;
+
+    char type[96];
+    if (biscuit_json_get_str(json, "type", type, sizeof(type)) == 0) {
+        if (strcmp(type, "disambiguation") == 0 ||
+            strcmp(type, "no-extract") == 0 ||
+            strstr(type, "not_found") != NULL) {
+            return -1;
+        }
+    }
+    char raw_title[160];
+    raw_title[0] = '\0';
+    biscuit_json_get_str(json, "title", raw_title, sizeof(raw_title));
+
+    char raw_ext[4096];
+    if (biscuit_json_get_str(json, "extract", raw_ext, sizeof(raw_ext)) != 0 || !raw_ext[0]) {
+        return -1;
+    }
+    char cleaned[1024];
+    size_t clen = tool_clean_and_truncate_snippet(raw_ext, cleaned, sizeof(cleaned), 700);
+    if (clen < 16) return -1;
+
+    if (out_title && title_cap > 0) {
+        tool_clean_and_truncate_snippet(raw_title, out_title, title_cap, title_cap - 1);
+    }
+    if (out_snippet && snip_cap > 0) {
+        size_t copy = clen < snip_cap - 1 ? clen : snip_cap - 1;
+        memcpy(out_snippet, cleaned, copy);
+        out_snippet[copy] = '\0';
+    }
+    return 0;
+}
+
+int tool_parse_ddg_instant_answer(
+    const char *json,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap
+) {
+    if (out_title && title_cap > 0) out_title[0] = '\0';
+    if (out_snippet && snip_cap > 0) out_snippet[0] = '\0';
+    if (!json || !json[0]) return -1;
+
+    char raw_title[160];
+    raw_title[0] = '\0';
+    biscuit_json_get_str(json, "Heading", raw_title, sizeof(raw_title));
+
+    char raw_txt[4096];
+    raw_txt[0] = '\0';
+    if (biscuit_json_get_str(json, "AbstractText", raw_txt, sizeof(raw_txt)) != 0 || !raw_txt[0]) {
+        if (biscuit_json_get_str(json, "Answer", raw_txt, sizeof(raw_txt)) != 0 || !raw_txt[0]) {
+            if (biscuit_json_get_str(json, "Definition", raw_txt, sizeof(raw_txt)) != 0 || !raw_txt[0]) {
+                const char *rt = strstr(json, "\"RelatedTopics\"");
+                if (rt) {
+                    biscuit_json_get_str(rt, "Text", raw_txt, sizeof(raw_txt));
+                }
+            }
+        }
+    }
+    if (!raw_txt[0]) return -1;
+
+    char cleaned[1024];
+    size_t clen = tool_clean_and_truncate_snippet(raw_txt, cleaned, sizeof(cleaned), 700);
+    if (clen < 8) return -1;
+
+    if (out_title && title_cap > 0) {
+        tool_clean_and_truncate_snippet(raw_title, out_title, title_cap, title_cap - 1);
+    }
+    if (out_snippet && snip_cap > 0) {
+        size_t copy = clen < snip_cap - 1 ? clen : snip_cap - 1;
+        memcpy(out_snippet, cleaned, copy);
+        out_snippet[copy] = '\0';
+    }
+    return 0;
+}
+
+static int is_search_stopword(const char *tok) {
+    static const char *kStop[] = {
+        "the", "and", "for", "who", "what", "where", "when", "why", "how",
+        "is", "are", "was", "were", "of", "in", "on", "to", "a", "an",
+        "current", "latest", "today", "now", NULL
+    };
+    for (int i = 0; kStop[i]; i++) {
+        if (strcasecmp(tok, kStop[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+static int score_wiki_search_hit(const char *query, const char *title, const char *snippet) {
+    if (!query || !query[0]) return 0;
+    char qbuf[160];
+    snprintf(qbuf, sizeof(qbuf), "%s", query);
+    int score = 0;
+    char *p = qbuf;
+    while (*p) {
+        while (*p && !isalnum((unsigned char)*p)) p++;
+        if (!*p) break;
+        char *start = p;
+        while (*p && isalnum((unsigned char)*p)) p++;
+        char saved = *p;
+        *p = '\0';
+        if (strlen(start) >= 2 && !is_search_stopword(start)) {
+            if ((title && ci_strstr(title, start) != NULL) ||
+                (snippet && ci_strstr(snippet, start) != NULL)) {
+                score++;
+            }
+        }
+        *p = saved;
+    }
+    return score;
+}
+
+int tool_parse_wikipedia_search(
+    const char *json,
+    const char *query,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap
+) {
+    if (out_title && title_cap > 0) out_title[0] = '\0';
+    if (out_snippet && snip_cap > 0) out_snippet[0] = '\0';
+    if (!json || !json[0]) return -1;
+
+    const char *arr = strstr(json, "\"search\"");
+    if (!arr) return -1;
+    arr = strchr(arr, '[');
+    if (!arr) return -1;
+    const char *p = arr + 1;
+
+    int best_score = -1;
+    char best_title[160];
+    char best_snip[1024];
+    best_title[0] = best_snip[0] = '\0';
+
+    for (int idx = 0; idx < 5; idx++) {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',') p++;
+        if (*p != '{') break;
+        const char *obj_start = p;
+        int depth = 0, in_str = 0, esc = 0;
+        while (*p) {
+            char c = *p++;
+            if (in_str) {
+                if (esc) esc = 0;
+                else if (c == '\\') esc = 1;
+                else if (c == '"') in_str = 0;
+            } else {
+                if (c == '"') in_str = 1;
+                else if (c == '{') depth++;
+                else if (c == '}') {
+                    depth--;
+                    if (depth == 0) break;
+                }
+            }
+        }
+        size_t obj_len = (size_t)(p - obj_start);
+        if (depth != 0 || obj_len == 0 || obj_len >= 4096) break;
+        char obj[4096];
+        memcpy(obj, obj_start, obj_len);
+        obj[obj_len] = '\0';
+
+        char raw_title[160], raw_snip[2048];
+        raw_title[0] = raw_snip[0] = '\0';
+        biscuit_json_get_str(obj, "title", raw_title, sizeof(raw_title));
+        if (biscuit_json_get_str(obj, "snippet", raw_snip, sizeof(raw_snip)) != 0 || !raw_snip[0]) {
+            continue;
+        }
+        char ctitle[160], csnip[1024];
+        tool_clean_and_truncate_snippet(raw_title, ctitle, sizeof(ctitle), sizeof(ctitle) - 1);
+        size_t clen = tool_clean_and_truncate_snippet(raw_snip, csnip, sizeof(csnip), 700);
+        if (clen < 16) continue;
+
+        int sc = score_wiki_search_hit(query, ctitle, csnip);
+        if (sc > best_score) {
+            best_score = sc;
+            snprintf(best_title, sizeof(best_title), "%s", ctitle);
+            snprintf(best_snip, sizeof(best_snip), "%s", csnip);
+        }
+    }
+
+    if (best_score < 0 || !best_snip[0]) return -1;
+    if (out_title && title_cap > 0) snprintf(out_title, title_cap, "%s", best_title);
+    if (out_snippet && snip_cap > 0) snprintf(out_snippet, snip_cap, "%s", best_snip);
+    return 0;
+}
+
+static int64_t tools_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000LL);
+}
+
+static const char *find_curl_bin(void) {
+    const char *env_bin = getenv("BISCUIT_CURL_BIN");
+    if (env_bin && env_bin[0]) {
+        return (access(env_bin, X_OK) == 0) ? env_bin : NULL;
+    }
+    static const char *kBins[] = {
+        "/data/local/ai/curl",
+        "/data/local/curl",
+        "/usr/bin/curl",
+        "/opt/homebrew/bin/curl",
+        NULL
+    };
+    for (int i = 0; kBins[i]; i++) {
+        if (access(kBins[i], X_OK) == 0) return kBins[i];
+    }
+    return NULL;
+}
+
+static const char *find_ca_bundle(void) {
+    const char *env_ca = getenv("BISCUIT_CA_BUNDLE");
+    if (env_ca && env_ca[0] && access(env_ca, R_OK) == 0) return env_ca;
+    static const char *kCas[] = {
+        "/data/local/ai/cacert.pem",
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/ssl/cert.pem",
+        NULL
+    };
+    for (int i = 0; kCas[i]; i++) {
+        if (access(kCas[i], R_OK) == 0) return kCas[i];
+    }
+    return NULL;
+}
+
+/* Safe fork/execv HTTPS GET via curl (NEVER system() or popen(), strict timeout, no shell). */
+static int https_get_curl(
+    const char *url,
+    int timeout_ms,
+    int *out_status,
+    char *out_body,
+    size_t out_body_cap
+) {
+    if (out_status) *out_status = 0;
+    if (out_body && out_body_cap > 0) out_body[0] = '\0';
+    if (!url || strncmp(url, "https://", 8) != 0) return -1;
+    for (const unsigned char *p = (const unsigned char *)url; *p; p++) {
+        if (*p <= 0x20u || *p == 0x7Fu) return -1;
+    }
+
+    const char *curl_bin = find_curl_bin();
+    if (!curl_bin) return -2; /* curl missing on device */
+
+    if (timeout_ms <= 0 || timeout_ms > 3000) timeout_ms = 3000;
+    int max_sec = (timeout_ms + 999) / 1000;
+    if (max_sec < 1) max_sec = 1;
+    if (max_sec > 3) max_sec = 3;
+    int conn_sec = (max_sec < 2) ? max_sec : 2;
+    char max_s[16], conn_s[16];
+    snprintf(max_s, sizeof(max_s), "%d", max_sec);
+    snprintf(conn_s, sizeof(conn_s), "%d", conn_sec);
+
+    int pipefd[2];
+    if (pipe(pipefd) != 0) return -1;
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > 2) close(devnull);
+        }
+        dup2(pipefd[1], STDOUT_FILENO);
+        close(pipefd[0]);
+        close(pipefd[1]);
+
+        const char *ca = find_ca_bundle();
+        char *argv[28];
+        int ai = 0;
+        argv[ai++] = (char *)curl_bin;
+        argv[ai++] = (char *)"-sS";
+        argv[ai++] = (char *)"-L";
+        argv[ai++] = (char *)"--proto";
+        argv[ai++] = (char *)"=https";
+        argv[ai++] = (char *)"--proto-redir";
+        argv[ai++] = (char *)"=https";
+        argv[ai++] = (char *)"--connect-timeout";
+        argv[ai++] = conn_s;
+        argv[ai++] = (char *)"--max-time";
+        argv[ai++] = max_s;
+        argv[ai++] = (char *)"--max-redirs";
+        argv[ai++] = (char *)"2";
+        argv[ai++] = (char *)"--max-filesize";
+        argv[ai++] = (char *)"32768";
+        argv[ai++] = (char *)"-w";
+        argv[ai++] = (char *)"\n%{http_code}";
+        argv[ai++] = (char *)"-A";
+        argv[ai++] = (char *)"ProjectBiscuit/2.1 (https://github.com/Ciphore/biscuit)";
+        if (ca) {
+            argv[ai++] = (char *)"--cacert";
+            argv[ai++] = (char *)ca;
+        }
+        argv[ai++] = (char *)"--";
+        argv[ai++] = (char *)url;
+        argv[ai] = NULL;
+        execv(curl_bin, argv);
+        _exit(127);
+    }
+
+    close(pipefd[1]);
+    int fl = fcntl(pipefd[0], F_GETFL, 0);
+    if (fl >= 0) fcntl(pipefd[0], F_SETFL, fl | O_NONBLOCK);
+
+    int64_t deadline = tools_now_ms() + timeout_ms;
+    size_t rcv = 0;
+    int killed = 0;
+    for (;;) {
+        int64_t rem = deadline - tools_now_ms();
+        if (rem <= 0) {
+            kill(pid, SIGKILL);
+            killed = 1;
+            break;
+        }
+        struct pollfd pfd = { pipefd[0], POLLIN, 0 };
+        int pr = poll(&pfd, 1, (int)rem);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            kill(pid, SIGKILL);
+            killed = 1;
+            break;
+        }
+        if (pr == 0) {
+            kill(pid, SIGKILL);
+            killed = 1;
+            break;
+        }
+        if (rcv + 1 >= out_body_cap) {
+            kill(pid, SIGKILL);
+            killed = 1;
+            break;
+        }
+        ssize_t n = read(pipefd[0], out_body + rcv, out_body_cap - 1 - rcv);
+        if (n > 0) {
+            rcv += (size_t)n;
+        } else if (n == 0) {
+            break;
+        } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            break;
+        }
+    }
+    close(pipefd[0]);
+    out_body[rcv] = '\0';
+
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    if (killed || !WIFEXITED(st) || WEXITSTATUS(st) != 0) return -1;
+
+    char *last_nl = strrchr(out_body, '\n');
+    if (last_nl) {
+        int code = atoi(last_nl + 1);
+        if (code >= 100 && code <= 599) {
+            if (out_status) *out_status = code;
+            *last_nl = '\0';
+        }
+    }
+    return 0;
+}
+
+int tool_web_search(
+    const char *query,
+    int timeout_ms,
+    char *out_source,
+    size_t src_cap,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (out_source && src_cap > 0) out_source[0] = '\0';
+    if (out_title && title_cap > 0) out_title[0] = '\0';
+    if (out_snippet && snip_cap > 0) out_snippet[0] = '\0';
+
+    char qclean[160];
+    if (tool_sanitize_search_query(query, qclean, sizeof(qclean)) != 0) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "empty query");
+        return -1;
+    }
+    if (timeout_ms <= 0 || timeout_ms > 3000) timeout_ms = 3000;
+    int64_t deadline = tools_now_ms() + timeout_ms;
+
+    /* Optional loopback HTTP proxy (e.g. BISCUIT_SEARCH_PROXY=127.0.0.1:8081) for Blood TLS offload or tests */
+    const char *proxy = getenv("BISCUIT_SEARCH_PROXY");
+    if (proxy && proxy[0]) {
+        char phost[64], pport[16];
+        const char *colon = strrchr(proxy, ':');
+        if (colon) {
+            size_t hl = (size_t)(colon - proxy);
+            if (hl >= sizeof(phost)) hl = sizeof(phost) - 1;
+            memcpy(phost, proxy, hl);
+            phost[hl] = '\0';
+            snprintf(pport, sizeof(pport), "%s", colon + 1);
+        } else {
+            snprintf(phost, sizeof(phost), "%s", proxy);
+            snprintf(pport, sizeof(pport), "8081");
+        }
+        char qenc[384], ppath[448], body[8192];
+        tool_url_encode(qclean, qenc, sizeof(qenc));
+        snprintf(ppath, sizeof(ppath), "/search?q=%s", qenc);
+        int status = 0;
+        if (biscuit_http_request(phost, pport, "GET", ppath, NULL, NULL, timeout_ms, &status, body, sizeof(body)) == 0 &&
+            status == 200) {
+            char raw_src[32], raw_title[160], raw_snip[2048];
+            raw_src[0] = raw_title[0] = raw_snip[0] = '\0';
+            biscuit_json_get_str(body, "source", raw_src, sizeof(raw_src));
+            biscuit_json_get_str(body, "title", raw_title, sizeof(raw_title));
+            if (biscuit_json_get_str(body, "snippet", raw_snip, sizeof(raw_snip)) == 0 && raw_snip[0]) {
+                if (out_source && src_cap) snprintf(out_source, src_cap, "%s", raw_src[0] ? raw_src : "proxy");
+                if (out_title && title_cap) tool_clean_and_truncate_snippet(raw_title, out_title, title_cap, title_cap - 1);
+                if (out_snippet && snip_cap) tool_clean_and_truncate_snippet(raw_snip, out_snippet, snip_cap, 700);
+                return 0;
+            }
+            if (tool_parse_wikipedia_summary(body, out_title, title_cap, out_snippet, snip_cap) == 0) {
+                if (out_source && src_cap) snprintf(out_source, src_cap, "wikipedia");
+                return 0;
+            }
+            if (tool_parse_ddg_instant_answer(body, out_title, title_cap, out_snippet, snip_cap) == 0) {
+                if (out_source && src_cap) snprintf(out_source, src_cap, "duckduckgo");
+                return 0;
+            }
+        }
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "no summary found");
+        return -1;
+    }
+
+    char qshort[160];
+    if (tool_extract_search_query(qclean, qshort, sizeof(qshort)) != 0) {
+        snprintf(qshort, sizeof(qshort), "%s", qclean);
+    }
+
+    char resp[16384];
+    char slug[384], url[512];
+    tool_wiki_slug_encode(qshort, slug, sizeof(slug));
+    snprintf(url, sizeof(url), "https://en.wikipedia.org/api/rest_v1/page/summary/%s", slug);
+
+    int status = 0;
+    int rc = https_get_curl(url, timeout_ms, &status, resp, sizeof(resp));
+    if (rc == -2) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "https client unavailable");
+        return -1;
+    }
+    if (rc == 0 && status == 200 &&
+        tool_parse_wikipedia_summary(resp, out_title, title_cap, out_snippet, snip_cap) == 0) {
+        if (out_source && src_cap) snprintf(out_source, src_cap, "wikipedia");
+        return 0;
+    }
+
+    int64_t rem = deadline - tools_now_ms();
+    if (rem >= 400) {
+        char qenc[384];
+        tool_url_encode(qclean, qenc, sizeof(qenc));
+        snprintf(url, sizeof(url), "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=%s&srlimit=3&format=json", qenc);
+        status = 0;
+        rc = https_get_curl(url, (int)rem, &status, resp, sizeof(resp));
+        if (rc == 0 && status == 200 &&
+            tool_parse_wikipedia_search(resp, qclean, out_title, title_cap, out_snippet, snip_cap) == 0) {
+            if (out_source && src_cap) snprintf(out_source, src_cap, "wikipedia");
+            return 0;
+        }
+    }
+
+    rem = deadline - tools_now_ms();
+    if (rem >= 400) {
+        char qenc[384];
+        tool_url_encode(qclean, qenc, sizeof(qenc));
+        snprintf(url, sizeof(url), "https://api.duckduckgo.com/?q=%s&format=json&no_html=1&skip_disambig=1", qenc);
+        status = 0;
+        rc = https_get_curl(url, (int)rem, &status, resp, sizeof(resp));
+        if (rc == 0 && status == 200 &&
+            tool_parse_ddg_instant_answer(resp, out_title, title_cap, out_snippet, snip_cap) == 0) {
+            if (out_source && src_cap) snprintf(out_source, src_cap, "duckduckgo");
+            return 0;
+        }
+    }
+
+    if (err_buf && err_cap) snprintf(err_buf, err_cap, "no summary found");
+    return -1;
 }
 
 static const char *wmo_condition(int code) {
@@ -1653,6 +2341,44 @@ static int tool_execute_core(
         return 0;
     }
 
+    if (strcmp(name, "web_search") == 0) {
+        const tool_arg_t *aq = find_arg(call, "query");
+        if (!aq || aq->type != TVAL_STR || !aq->str_val[0]) {
+            snprintf(out_fg, out_fg_cap, TOK_SFR "response:web_search{error:" TOK_ESC "missing query" TOK_ESC ",ok:false}" TOK_EFR);
+            if (out_json && out_json_cap) snprintf(out_json, out_json_cap, "{\"ok\":false,\"error\":\"missing query\"}");
+            return -1;
+        }
+        char source[32], title[160], snippet[768], err[128];
+        if (tool_web_search(aq->str_val, 3000, source, sizeof(source), title, sizeof(title), snippet, sizeof(snippet), err, sizeof(err)) != 0) {
+            char esc_q[256], esc_err[192];
+            biscuit_json_escape(aq->str_val, esc_q, sizeof(esc_q));
+            biscuit_json_escape(err[0] ? err : "no summary found", esc_err, sizeof(esc_err));
+            snprintf(out_fg, out_fg_cap, TOK_SFR "response:web_search{error:" TOK_ESC "%s" TOK_ESC ",ok:false}" TOK_EFR, err[0] ? err : "no summary found");
+            if (out_json && out_json_cap) {
+                snprintf(out_json, out_json_cap, "{\"ok\":false,\"query\":\"%s\",\"error\":\"%s\"}", esc_q, esc_err);
+            }
+            return -1;
+        }
+        char esc_q[256], esc_title[256], esc_snip[960];
+        biscuit_json_escape(aq->str_val, esc_q, sizeof(esc_q));
+        biscuit_json_escape(title, esc_title, sizeof(esc_title));
+        biscuit_json_escape(snippet, esc_snip, sizeof(esc_snip));
+        snprintf(
+            out_fg, out_fg_cap,
+            TOK_SFR "response:web_search{ok:true,snippet:" TOK_ESC "%s" TOK_ESC
+            ",source:" TOK_ESC "%s" TOK_ESC ",title:" TOK_ESC "%s" TOK_ESC "}" TOK_EFR,
+            snippet, source, title
+        );
+        if (out_json && out_json_cap) {
+            snprintf(
+                out_json, out_json_cap,
+                "{\"ok\":true,\"query\":\"%s\",\"source\":\"%s\",\"title\":\"%s\",\"snippet\":\"%s\"}",
+                esc_q, source, esc_title, esc_snip
+            );
+        }
+        return 0;
+    }
+
     snprintf(out_fg, out_fg_cap, TOK_SFR "response:%s{error:" TOK_ESC "unknown tool" TOK_ESC ",ok:false}" TOK_EFR, name);
     if (out_json && out_json_cap) snprintf(out_json, out_json_cap, "{\"ok\":false,\"error\":\"unknown tool\"}");
     return -1;
@@ -1667,8 +2393,8 @@ int tool_execute_for_arch(
     char *out_json,
     size_t out_json_cap
 ) {
-    char fg_buf[1024];
-    char json_buf[768];
+    char fg_buf[1536];
+    char json_buf[1280];
     json_buf[0] = '\0';
     int rc = tool_execute_core(call, blood_host_port, fg_buf, sizeof(fg_buf), json_buf, sizeof(json_buf));
     if (out_json && out_json_cap > 0) {

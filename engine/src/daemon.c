@@ -22,7 +22,7 @@
 #include <unistd.h>
 
 #define DAEMON_RING_SIZE    512
-#define DAEMON_EVENT_JSON   1024
+#define DAEMON_EVENT_JSON   1536
 #define DAEMON_QUEUE_CAP    64
 #define DAEMON_SPEC_CAP     128
 #define DAEMON_MAX_CONNS    32
@@ -203,8 +203,11 @@ typedef struct {
     int  thermal_cooldown;
 
     /* Live ablation config */
-    int act_mode;
-    int fsm_enabled;
+    int   act_mode;
+    int   fsm_enabled;
+    int   auto_rag_enabled;
+    int   prompt_auto_rag;
+    float auto_rag_threshold;
 
     /* Cached vitals (updated safely on gen thread or periodic poll) */
     double  cpu_c;
@@ -426,6 +429,46 @@ static int feed_text_kv(biscuit_engine_t *e, const char *txt) {
     return n;
 }
 
+typedef struct {
+    daemon_state_t *d;
+    const char     *prompt;
+} rag_cb_ctx_t;
+
+static int on_rag_trigger_cb(void *vctx, float entropy, char *out_snippet, size_t snip_cap) {
+    rag_cb_ctx_t *rctx = (rag_cb_ctx_t *)vctx;
+    daemon_state_t *d = rctx->d;
+    char query[160], source[32], title[160], snippet[768], err[128];
+    query[0] = source[0] = title[0] = snippet[0] = err[0] = '\0';
+    if (tool_extract_search_query(rctx->prompt, query, sizeof(query)) != 0) {
+        snprintf(query, sizeof(query), "%s", rctx->prompt);
+    }
+    int ok = (tool_web_search(query, 3000, source, sizeof(source), title, sizeof(title), snippet, sizeof(snippet), err, sizeof(err)) == 0 &&
+              snippet[0] != '\0');
+
+    char esc_q[224], esc_src[48], esc_title[224], esc_snip[896];
+    biscuit_json_escape(query, esc_q, sizeof(esc_q));
+    biscuit_json_escape(source[0] ? source : "none", esc_src, sizeof(esc_src));
+    biscuit_json_escape(title, esc_title, sizeof(esc_title));
+    biscuit_json_escape(ok ? snippet : "", esc_snip, sizeof(esc_snip));
+
+    char body[DAEMON_EVENT_JSON - 64];
+    snprintf(
+        body, sizeof(body),
+        "\"type\":\"rag_trigger\",\"entropy\":%.3f,\"query\":\"%s\","
+        "\"source\":\"%s\",\"title\":\"%s\",\"found\":%s,\"snippet\":\"%s\"",
+        entropy, esc_q, esc_src, esc_title, ok ? "true" : "false", esc_snip
+    );
+    pthread_mutex_lock(&d->lock);
+    append_event_locked(d, body);
+    pthread_mutex_unlock(&d->lock);
+
+    if (ok && out_snippet && snip_cap > 0) {
+        snprintf(out_snippet, snip_cap, "%s", snippet);
+        return 1;
+    }
+    return 0;
+}
+
 /* Dedicated generation thread (keeps HTTP/Unix control thread <0.5 ms!) */
 static int run_turn_gen_timed(
     daemon_state_t *d,
@@ -433,6 +476,11 @@ static int run_turn_gen_timed(
     double last_ms,
     uint64_t last_cyc,
     uint64_t last_ins,
+    auto_rag_tracker_t *rag_tr,
+    rag_cb_ctx_t *rag_ctx,
+    char *out_rag_snippet,
+    size_t out_rag_snip_cap,
+    int *out_rag_restarted,
     char *out_text,
     size_t out_cap,
     int *out_tokens,
@@ -447,6 +495,8 @@ static int run_turn_gen_timed(
     int cancelled = 0;
     if (out_stop_id) *out_stop_id = UINT32_MAX;
     if (out_cancelled) *out_cancelled = 0;
+    if (out_rag_restarted) *out_rag_restarted = 0;
+    if (out_rag_snippet && out_rag_snip_cap > 0) out_rag_snippet[0] = '\0';
     out_text[0] = '\0';
     tok_utf8_reset(&e->utf8_st);
     fsm_reset(&e->fsm);
@@ -471,6 +521,19 @@ static int run_turn_gen_timed(
             out_text[tpos] = '\0';
         }
         emit_token_event(d, &te);
+
+        /* Logit-Entropy Active RAG check during first 6..10 non-tool, non-think answer tokens. */
+        if (rag_tr && rag_ctx && auto_rag_observe(rag_tr, &te, gcfg->fsm_enabled && fsm_in_tool_call(&e->fsm))) {
+            pool_end_burst(&e->pool);
+            int found = on_rag_trigger_cb(rag_ctx, rag_tr->last_mean, out_rag_snippet, out_rag_snip_cap);
+            if (found) {
+                if (out_rag_restarted) *out_rag_restarted = 1;
+                if (out_tokens) *out_tokens = emitted;
+                if (out_cancelled) *out_cancelled = 0;
+                return (int)tpos;
+            }
+            pool_begin_burst(&e->pool);
+        }
 
         int phase = (led_step++ * 18) % 320;
         set_mute_led(20 + (phase <= 160 ? phase : 320 - phase));
@@ -523,7 +586,8 @@ static void *gen_thread_entry(void *arg) {
 
     for (;;) {
         char prompt[512];
-        int do_reset = 0, do_prompt = 0, act_mode = 0, fsm_on = 1;
+        int do_reset = 0, do_prompt = 0, act_mode = 0, fsm_on = 1, rag_on = 1;
+        float rag_thresh = AUTO_RAG_ENTROPY_THRESHOLD;
 
         pthread_mutex_lock(&d->lock);
         while (!g_stop && !d->need_kv_reset && !d->pending_prompt) {
@@ -545,6 +609,8 @@ static void *gen_thread_entry(void *arg) {
             strcpy(prompt, d->prompt_buf);
             act_mode = d->act_mode;
             fsm_on = d->fsm_enabled;
+            rag_on = d->prompt_auto_rag;
+            rag_thresh = d->auto_rag_threshold;
             bump_status_locked(d);
         }
         pthread_mutex_unlock(&d->lock);
@@ -593,10 +659,13 @@ static void *gen_thread_entry(void *arg) {
         int ntok = tok_encode(&e->tok, turn_str, strlen(turn_str), tok_buf, 1024);
         if (ntok <= 0) ntok = 0;
 
-        /* Ensure room for prompt + reply + tool turn without overflowing max_seq_len */
-        if (e->cur_pos + (uint32_t)ntok + (uint32_t)d->cfg.max_tokens + 96u >= e->model.header.max_seq_len) {
+        int arm_rag = rag_on && biscuit_should_arm_auto_rag(prompt);
+        uint32_t reserve = (uint32_t)d->cfg.max_tokens + (arm_rag ? 280u : 96u);
+        /* Ensure room for prompt + reply + tool/RAG turn without overflowing max_seq_len */
+        if (e->cur_pos + (uint32_t)ntok + reserve >= e->model.header.max_seq_len) {
             engine_reset_to_prefix(e);
         }
+        uint32_t pre_turn_pos = e->cur_pos;
 
         double pre_ms = 0.0;
         uint64_t pre_cyc = 0, pre_ins = 0;
@@ -616,6 +685,12 @@ static void *gen_thread_entry(void *arg) {
         gcfg.repetition_penalty = d->cfg.repetition_penalty;
         gcfg.max_tokens = d->cfg.max_tokens;
 
+        auto_rag_tracker_t rag_tr;
+        auto_rag_init(&rag_tr, arm_rag, rag_thresh);
+        rag_cb_ctx_t rag_ctx = { .d = d, .prompt = prompt };
+        char rag_snippet[768];
+        rag_snippet[0] = '\0';
+
         char gen_text[2048];
         int total_toks = 0;
         int64_t t_start = now_mono_ms();
@@ -624,10 +699,52 @@ static void *gen_thread_entry(void *arg) {
             int rtoks = 0;
             uint32_t stop_id = UINT32_MAX;
             int cancelled = 0;
-            run_turn_gen_timed(d, &gcfg, pre_ms, pre_cyc, pre_ins, gen_text, sizeof(gen_text), &rtoks, &stop_id, &cancelled);
+            int rag_restarted = 0;
+            run_turn_gen_timed(
+                d, &gcfg, pre_ms, pre_cyc, pre_ins,
+                round == 0 ? &rag_tr : NULL,
+                round == 0 ? &rag_ctx : NULL,
+                rag_snippet, sizeof(rag_snippet), &rag_restarted,
+                gen_text, sizeof(gen_text), &rtoks, &stop_id, &cancelled
+            );
             total_toks += rtoks;
 
             if (g_stop || cancelled) break;
+
+            if (rag_restarted && rag_snippet[0]) {
+                char rag_turn_str[1536];
+                if (is_qwen3) {
+                    snprintf(
+                        rag_turn_str, sizeof(rag_turn_str),
+                        "<|im_start|>user\n%s\n[Search: %s]<|im_end|>\n"
+                        "<|im_start|>assistant\n<think>\n\n</think>\n\n",
+                        prompt, rag_snippet
+                    );
+                } else {
+                    snprintf(
+                        rag_turn_str, sizeof(rag_turn_str),
+                        "<start_of_turn>user\n%s\n[Search: %s]<end_of_turn>\n<start_of_turn>model\n",
+                        prompt, rag_snippet
+                    );
+                }
+                int rnt = tok_encode(&e->tok, rag_turn_str, strlen(rag_turn_str), tok_buf, 1024);
+                if (rnt > 0) {
+                    e->cur_pos = pre_turn_pos;
+                    e->gen_hist_len = 0;
+                    if (e->cur_pos + (uint32_t)rnt + (uint32_t)d->cfg.max_tokens + 16u >= e->model.header.max_seq_len) {
+                        engine_reset_to_prefix(e);
+                    }
+                    pool_begin_burst(&e->pool);
+                    for (int i = 0; i < rnt; i++) {
+                        int wl = (i == rnt - 1);
+                        if (engine_forward_token(e, tok_buf[i], e->cur_pos, wl, &pre_ms, &pre_cyc, &pre_ins) != 0) break;
+                        e->cur_pos++;
+                    }
+                    pool_end_burst(&e->pool);
+                    rag_tr.armed = 0;
+                    continue;
+                }
+            }
 
             int has_tool = is_qwen3
                 ? (strstr(gen_text, "<tool_call>") != NULL)
@@ -660,7 +777,7 @@ static void *gen_thread_entry(void *arg) {
             append_event_locked(d, cev);
             pthread_mutex_unlock(&d->lock);
 
-            char tool_resp[2048], json_resp[768];
+            char tool_resp[2048], json_resp[1280];
             int ok_rc = tool_execute_for_arch(&call, d->cfg.blood_addr, h->arch_type, tool_resp, sizeof(tool_resp), json_resp, sizeof(json_resp));
             char rev[DAEMON_EVENT_JSON - 64];
             snprintf(rev, sizeof(rev), "\"type\":\"tool_response\",\"name\":\"%s\",\"ok\":%s,\"result\":%s",
@@ -792,7 +909,7 @@ static int format_status_json_locked(
     int n = snprintf(
         out, cap,
         "{\"seq\":%llu,\"generating\":%s,\"thermal_cooldown\":%s,"
-        "\"act_mode\":\"%s\",\"fsm_enabled\":%s,\"spectators\":%d,"
+        "\"act_mode\":\"%s\",\"fsm_enabled\":%s,\"auto_rag\":%s,\"spectators\":%d,"
         "\"queue_len\":%d,\"has_active\":%s,"
         "\"model\":{\"name\":\"%s\",\"arch\":\"%s\",\"kv_quant\":\"%s\",\"vocab_size\":%u,\"layers\":%u,"
         "\"body_quant\":\"%s\",\"lm_head_quant\":\"%s\",\"prefix_len\":%u,\"max_seq_len\":%u},"
@@ -802,6 +919,7 @@ static int format_status_json_locked(
         d->thermal_cooldown ? "true" : "false",
         d->act_mode == BSCT_ACT_Q5 ? "q5" : "q8",
         d->fsm_enabled ? "true" : "false",
+        d->auto_rag_enabled ? "true" : "false",
         count_spectators_locked(d, now_ms),
         d->queue_len,
         d->active_hash[0] ? "true" : "false",
@@ -1106,7 +1224,7 @@ static int handle_http_request(daemon_state_t *d, int fd, const char *raw, sse_c
         size_t pos = (size_t)snprintf(
             resp, sizeof(resp),
             "{\"seq\":%llu,\"generating\":%s,\"thermal_cooldown\":%s,"
-            "\"act_mode\":\"%s\",\"fsm_enabled\":%s,\"spectators\":%d,"
+            "\"act_mode\":\"%s\",\"fsm_enabled\":%s,\"auto_rag\":%s,\"spectators\":%d,"
             "\"model\":{\"name\":\"%s\",\"arch\":\"%s\",\"kv_quant\":\"%s\",\"vocab_size\":%u,\"layers\":%u,"
             "\"body_quant\":\"%s\",\"lm_head_quant\":\"%s\",\"prefix_len\":%u,\"max_seq_len\":%u},"
             "\"vitals\":{\"cpu_c\":%.1f,\"soc_c\":%.1f,\"ram_free_mib\":%d,\"ram_total_mib\":%d},"
@@ -1118,6 +1236,7 @@ static int handle_http_request(daemon_state_t *d, int fd, const char *raw, sse_c
             d->thermal_cooldown ? "true" : "false",
             d->act_mode == BSCT_ACT_Q5 ? "q5" : "q8",
             d->fsm_enabled ? "true" : "false",
+            d->auto_rag_enabled ? "true" : "false",
             count_spectators_locked(d, now_ms),
             h->model_name, bsct_arch_name(h->arch_type), bsct_kv_quant_name(h->kv_quant), h->vocab_size, h->num_layers,
             bsct_quant_name(h->body_quant), bsct_quant_name(h->lm_head_quant),
@@ -1268,7 +1387,11 @@ static int handle_http_request(daemon_state_t *d, int fd, const char *raw, sse_c
             return 0;
         }
 
+        int req_rag = -1;
+        biscuit_json_get_bool(body, "auto_rag", &req_rag);
+
         strcpy(d->prompt_buf, prompt);
+        d->prompt_auto_rag = (req_rag >= 0) ? (req_rag ? 1 : 0) : d->auto_rag_enabled;
         d->pending_prompt = 1;
         d->prompts_used++;
         d->active_last_active_ms = now_ms;
@@ -1306,18 +1429,27 @@ static int handle_http_request(daemon_state_t *d, int fd, const char *raw, sse_c
             int nf = fsm_val ? 1 : 0;
             if (nf != d->fsm_enabled) { d->fsm_enabled = nf; changed = 1; }
         }
+        int rag_val = 0;
+        if (biscuit_json_get_bool(body, "auto_rag", &rag_val) == 0) {
+            int nr = rag_val ? 1 : 0;
+            d->auto_rag_enabled = nr;
+        }
         if (changed) {
             if (d->generating) d->cancel_gen = 1;
             d->need_kv_reset = 1;
             pthread_cond_signal(&d->gen_cv);
         }
-        char ev[160];
-        snprintf(ev, sizeof(ev), "\"type\":\"config_change\",\"act_mode\":\"%s\",\"fsm_enabled\":%s",
-                 d->act_mode == BSCT_ACT_Q5 ? "q5" : "q8", d->fsm_enabled ? "true" : "false");
+        char ev[192];
+        snprintf(ev, sizeof(ev), "\"type\":\"config_change\",\"act_mode\":\"%s\",\"fsm_enabled\":%s,\"auto_rag\":%s",
+                 d->act_mode == BSCT_ACT_Q5 ? "q5" : "q8",
+                 d->fsm_enabled ? "true" : "false",
+                 d->auto_rag_enabled ? "true" : "false");
         d->status_ver++;
         append_event_locked(d, ev);
-        int n = snprintf(resp, sizeof(resp), "{\"ok\":true,\"act_mode\":\"%s\",\"fsm_enabled\":%s}",
-                         d->act_mode == BSCT_ACT_Q5 ? "q5" : "q8", d->fsm_enabled ? "true" : "false");
+        int n = snprintf(resp, sizeof(resp), "{\"ok\":true,\"act_mode\":\"%s\",\"fsm_enabled\":%s,\"auto_rag\":%s}",
+                         d->act_mode == BSCT_ACT_Q5 ? "q5" : "q8",
+                         d->fsm_enabled ? "true" : "false",
+                         d->auto_rag_enabled ? "true" : "false");
         pthread_mutex_unlock(&d->lock);
         write_http_resp(fd, 200, "OK", "application/json", resp, (size_t)n);
         return 0;
@@ -1421,6 +1553,14 @@ int biscuit_daemon_run(biscuit_engine_t *engine, const biscuit_daemon_cfg_t *cfg
     d->cfg = *cfg;
     d->act_mode = cfg->act_mode;
     d->fsm_enabled = cfg->fsm_enabled;
+    d->auto_rag_enabled = 1;
+    d->prompt_auto_rag = 1;
+    d->auto_rag_threshold = AUTO_RAG_ENTROPY_THRESHOLD;
+    const char *env_rag_th = getenv("BISCUIT_AUTO_RAG_THRESHOLD");
+    if (env_rag_th && env_rag_th[0]) {
+        double v = strtod(env_rag_th, NULL);
+        if (isfinite(v) && v >= 0.5 && v <= 10.0) d->auto_rag_threshold = (float)v;
+    }
     d->wake_pipe[0] = -1;
     d->wake_pipe[1] = -1;
     pthread_mutex_init(&d->lock, NULL);

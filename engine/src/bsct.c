@@ -213,6 +213,16 @@ int bsct_load(bsct_model_t *m, const char *path, char *err_buf, size_t err_cap) 
         h->tc_end_id = 0;
         h->tr_start_id = 0;
         h->tr_end_id = 0;
+        h->tensor_quant_flags = 0;
+        h->q8_qkv_mask = 0;
+        h->q8_o_mask = 0;
+        h->q8_gate_up_mask = 0;
+        h->q8_down_mask = 0;
+    }
+    if ((h->tensor_quant_flags & ~BSCT_TQF_PER_TENSOR_Q8) != 0u) {
+        bsct_close(m);
+        set_err(err_buf, err_cap, "unsupported tensor_quant_flags");
+        return -1;
     }
     if (h->arch_type != BSCT_ARCH_GEMMA3 && h->arch_type != BSCT_ARCH_QWEN3) {
         bsct_close(m);
@@ -349,19 +359,44 @@ int bsct_load(bsct_model_t *m, const char *path, char *err_buf, size_t err_cap) 
     size_t gu_b   = bsct_matrix_bytes(h->body_quant, gu_dim, h->hidden_size);
     size_t down_b = bsct_matrix_bytes(h->body_quant, h->hidden_size, h->intermediate_size);
 
+    int use_pt_q8 = (h->tensor_quant_flags & BSCT_TQF_PER_TENSOR_Q8) != 0u;
+    if (use_pt_q8) {
+        if ((h->q8_qkv_mask && !valid_matrix_dims(BSCT_QUANT_Q8_0_ROW, qkv_dim, h->hidden_size)) ||
+            (h->q8_o_mask && !valid_matrix_dims(BSCT_QUANT_Q8_0_ROW, h->hidden_size, q_dim)) ||
+            (h->q8_gate_up_mask && !valid_matrix_dims(BSCT_QUANT_Q8_0_ROW, gu_dim, h->hidden_size)) ||
+            (h->q8_down_mask && !valid_matrix_dims(BSCT_QUANT_Q8_0_ROW, h->hidden_size, h->intermediate_size))) {
+            bsct_close(m);
+            set_err(err_buf, err_cap, "per-tensor Q8_0 dimensions incompatible with block alignment");
+            return -1;
+        }
+    }
+
     if (h->arch_type == BSCT_ARCH_QWEN3) {
         for (uint32_t l = 0; l < h->num_layers; l++) {
             bsct_layer_t *ly = &m->layers[l];
+            uint64_t bit = 1ULL << l;
+            uint32_t qq = (use_pt_q8 && (h->q8_qkv_mask & bit)) ? BSCT_QUANT_Q8_0_ROW : h->body_quant;
+            uint32_t oq = (use_pt_q8 && (h->q8_o_mask & bit)) ? BSCT_QUANT_Q8_0_ROW : h->body_quant;
+            uint32_t gq = (use_pt_q8 && (h->q8_gate_up_mask & bit)) ? BSCT_QUANT_Q8_0_ROW : h->body_quant;
+            uint32_t dq = (use_pt_q8 && (h->q8_down_mask & bit)) ? BSCT_QUANT_Q8_0_ROW : h->body_quant;
+            size_t l_qkv_b  = (qq == h->body_quant) ? qkv_b  : bsct_matrix_bytes(qq, qkv_dim, h->hidden_size);
+            size_t l_o_b    = (oq == h->body_quant) ? o_b    : bsct_matrix_bytes(oq, h->hidden_size, q_dim);
+            size_t l_gu_b   = (gq == h->body_quant) ? gu_b   : bsct_matrix_bytes(gq, gu_dim, h->hidden_size);
+            size_t l_down_b = (dq == h->body_quant) ? down_b : bsct_matrix_bytes(dq, h->hidden_size, h->intermediate_size);
+            ly->qkv_quant = (uint8_t)qq;
+            ly->o_quant = (uint8_t)oq;
+            ly->gate_up_quant = (uint8_t)gq;
+            ly->down_quant = (uint8_t)dq;
             ly->input_layernorm            = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->hidden_size * 4ULL);
             ly->q_norm                     = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->head_dim * 4ULL);
             ly->k_norm                     = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->head_dim * 4ULL);
-            ly->qkv_proj                   = take_tensor(m->map_base, h->total_bytes, &cursor, qkv_b);
-            ly->o_proj                     = take_tensor(m->map_base, h->total_bytes, &cursor, o_b);
+            ly->qkv_proj                   = take_tensor(m->map_base, h->total_bytes, &cursor, l_qkv_b);
+            ly->o_proj                     = take_tensor(m->map_base, h->total_bytes, &cursor, l_o_b);
             ly->post_attention_layernorm   = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->hidden_size * 4ULL);
             ly->pre_feedforward_layernorm  = NULL;
             ly->post_feedforward_layernorm = NULL;
-            ly->gate_up_proj               = take_tensor(m->map_base, h->total_bytes, &cursor, gu_b);
-            ly->down_proj                  = take_tensor(m->map_base, h->total_bytes, &cursor, down_b);
+            ly->gate_up_proj               = take_tensor(m->map_base, h->total_bytes, &cursor, l_gu_b);
+            ly->down_proj                  = take_tensor(m->map_base, h->total_bytes, &cursor, l_down_b);
             if (!ly->input_layernorm || !ly->q_norm || !ly->k_norm ||
                 !ly->qkv_proj || !ly->o_proj || !ly->post_attention_layernorm ||
                 !ly->gate_up_proj || !ly->down_proj) {
@@ -369,7 +404,7 @@ int bsct_load(bsct_model_t *m, const char *path, char *err_buf, size_t err_cap) 
                 set_err(err_buf, err_cap, "truncated Qwen3 layer tensors");
                 return -1;
             }
-            m->body_bytes += qkv_b + o_b + gu_b + down_b;
+            m->body_bytes += l_qkv_b + l_o_b + l_gu_b + l_down_b;
         }
         m->final_norm = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->hidden_size * 4ULL);
         if (!m->final_norm) {
@@ -386,16 +421,29 @@ int bsct_load(bsct_model_t *m, const char *path, char *err_buf, size_t err_cap) 
         }
         for (uint32_t l = 0; l < h->num_layers; l++) {
             bsct_layer_t *ly = &m->layers[l];
+            uint64_t bit = 1ULL << l;
+            uint32_t qq = (use_pt_q8 && (h->q8_qkv_mask & bit)) ? BSCT_QUANT_Q8_0_ROW : h->body_quant;
+            uint32_t oq = (use_pt_q8 && (h->q8_o_mask & bit)) ? BSCT_QUANT_Q8_0_ROW : h->body_quant;
+            uint32_t gq = (use_pt_q8 && (h->q8_gate_up_mask & bit)) ? BSCT_QUANT_Q8_0_ROW : h->body_quant;
+            uint32_t dq = (use_pt_q8 && (h->q8_down_mask & bit)) ? BSCT_QUANT_Q8_0_ROW : h->body_quant;
+            size_t l_qkv_b  = (qq == h->body_quant) ? qkv_b  : bsct_matrix_bytes(qq, qkv_dim, h->hidden_size);
+            size_t l_o_b    = (oq == h->body_quant) ? o_b    : bsct_matrix_bytes(oq, h->hidden_size, q_dim);
+            size_t l_gu_b   = (gq == h->body_quant) ? gu_b   : bsct_matrix_bytes(gq, gu_dim, h->hidden_size);
+            size_t l_down_b = (dq == h->body_quant) ? down_b : bsct_matrix_bytes(dq, h->hidden_size, h->intermediate_size);
+            ly->qkv_quant = (uint8_t)qq;
+            ly->o_quant = (uint8_t)oq;
+            ly->gate_up_quant = (uint8_t)gq;
+            ly->down_quant = (uint8_t)dq;
             ly->input_layernorm           = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->hidden_size * 4ULL);
             ly->q_norm                    = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->head_dim * 4ULL);
             ly->k_norm                    = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->head_dim * 4ULL);
             ly->post_attention_layernorm  = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->hidden_size * 4ULL);
             ly->pre_feedforward_layernorm = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->hidden_size * 4ULL);
             ly->post_feedforward_layernorm= (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->hidden_size * 4ULL);
-            ly->qkv_proj                  = take_tensor(m->map_base, h->total_bytes, &cursor, qkv_b);
-            ly->o_proj                    = take_tensor(m->map_base, h->total_bytes, &cursor, o_b);
-            ly->gate_up_proj              = take_tensor(m->map_base, h->total_bytes, &cursor, gu_b);
-            ly->down_proj                 = take_tensor(m->map_base, h->total_bytes, &cursor, down_b);
+            ly->qkv_proj                  = take_tensor(m->map_base, h->total_bytes, &cursor, l_qkv_b);
+            ly->o_proj                    = take_tensor(m->map_base, h->total_bytes, &cursor, l_o_b);
+            ly->gate_up_proj              = take_tensor(m->map_base, h->total_bytes, &cursor, l_gu_b);
+            ly->down_proj                 = take_tensor(m->map_base, h->total_bytes, &cursor, l_down_b);
             if (!ly->input_layernorm || !ly->q_norm || !ly->k_norm ||
                 !ly->post_attention_layernorm || !ly->pre_feedforward_layernorm ||
                 !ly->post_feedforward_layernorm || !ly->qkv_proj || !ly->o_proj ||
@@ -404,7 +452,7 @@ int bsct_load(bsct_model_t *m, const char *path, char *err_buf, size_t err_cap) 
                 set_err(err_buf, err_cap, "truncated layer tensors");
                 return -1;
             }
-            m->body_bytes += qkv_b + o_b + gu_b + down_b;
+            m->body_bytes += l_qkv_b + l_o_b + l_gu_b + l_down_b;
         }
     }
 

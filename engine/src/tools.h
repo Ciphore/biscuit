@@ -82,6 +82,28 @@ int tool_execute_for_arch(
     size_t out_json_cap
 );
 
+/* Safe web_search helpers (exported for unit tests & Active RAG). */
+int tool_sanitize_search_query(const char *in, char *out, size_t out_cap);
+int tool_extract_search_query(const char *prompt, char *out, size_t out_cap);
+void tool_url_encode(const char *src, char *dst, size_t cap);
+void tool_wiki_slug_encode(const char *src, char *dst, size_t cap);
+size_t tool_clean_and_truncate_snippet(const char *src, char *dst, size_t dst_cap, size_t max_bytes);
+int tool_parse_wikipedia_summary(const char *json, char *out_title, size_t title_cap, char *out_snippet, size_t snip_cap);
+int tool_parse_wikipedia_search(const char *json, const char *query, char *out_title, size_t title_cap, char *out_snippet, size_t snip_cap);
+int tool_parse_ddg_instant_answer(const char *json, char *out_title, size_t title_cap, char *out_snippet, size_t snip_cap);
+int tool_web_search(
+    const char *query,
+    int timeout_ms,
+    char *out_source,
+    size_t src_cap,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap,
+    char *err_buf,
+    size_t err_cap
+);
+
 /* Minimal HTTP/1.1 client helper (exported for unit tests with mock servers). */
 int biscuit_http_request(
     const char *host,

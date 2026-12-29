@@ -435,6 +435,19 @@ button,textarea,input{font:inherit}
   border:1px solid rgba(56,189,248,.38);background:rgba(56,189,248,.1);
   font-family:var(--mono);font-size:11px;font-weight:700;color:#e0f2fe;
 }
+.rag-pill{
+  display:inline-flex;align-items:center;gap:3px;padding:1px 7px;border-radius:999px;
+  border:1px solid rgba(245,158,11,.46);background:rgba(245,158,11,.13);
+  font-family:var(--mono);font-size:9.8px;font-weight:700;color:#fcd34d;white-space:nowrap;
+}
+.rag-pill.miss{border-color:rgba(161,161,170,.35);background:rgba(161,161,170,.1);color:var(--muted)}
+.rag-note{
+  align-self:flex-start;flex-shrink:0;display:inline-flex;align-items:center;gap:.38rem;
+  font-family:var(--mono);font-size:10px;color:#fcd34d;
+  padding:2px 8px;border:1px solid rgba(245,158,11,.4);border-radius:999px;
+  background:rgba(245,158,11,.1);max-width:95%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+}
+.rag-note.miss{color:var(--muted);border-color:var(--line-strong);background:rgba(255,255,255,.03)}
 .insp-grid{display:grid;grid-template-columns:minmax(0,1.05fr) minmax(278px,1fr);gap:.65rem;align-items:start}
 .top5-list{display:grid;gap:.24rem}
 .top5-row{display:grid;grid-template-columns:84px 1fr 48px;align-items:center;gap:.38rem;font-family:var(--mono);font-size:10.5px}
@@ -763,6 +776,7 @@ details.drawer[open] .dr-chev{transform:rotate(90deg);color:var(--text)}
           <div class="insp-title-row">
             <span class="section-title">Token X-Ray</span>
             <span class="insp-tok-badge" id="inspTokText">Select token</span>
+            <span class="rag-pill" id="inspRagPill" hidden></span>
           </div>
           <span class="mono-badge" id="inspTokMeta">ID -- · p=-- · lp=--</span>
         </div>
@@ -856,6 +870,13 @@ details.drawer[open] .dr-chev{transform:rotate(90deg);color:var(--text)}
             <div class="seg" role="group" aria-label="Entropy heatmap overlay">
               <button class="seg-btn active" type="button" data-heat="1" id="heatOnBtn">On</button>
               <button class="seg-btn" type="button" data-heat="0" id="heatOffBtn">Off</button>
+            </div>
+          </div>
+          <div class="ctrl-inline">
+            <span class="ctrl-name">Auto-RAG</span>
+            <div class="seg" role="group" aria-label="Logit-entropy Auto-RAG">
+              <button class="seg-btn active" type="button" data-rag="1" id="ragOnBtn">On</button>
+              <button class="seg-btn" type="button" data-rag="0" id="ragOffBtn">Off</button>
             </div>
           </div>
         </div>
@@ -1031,6 +1052,7 @@ details.drawer[open] .dr-chev{transform:rotate(90deg);color:var(--text)}
     has_active: false,
     act_mode: "q5",
     fsm_enabled: true,
+    auto_rag: true,
     spectators: 0,
     model: null,
     vitals: null,
@@ -1470,6 +1492,7 @@ details.drawer[open] .dr-chev{transform:rotate(90deg);color:var(--text)}
     finalizeLiveToolCard(true);
     hideEmpty();
     startTurn();
+    if ($("inspRagPill")) $("inspRagPill").hidden = true;
     const row = document.createElement("div");
     row.className = "msg-row user";
     const meta = document.createElement("div");
@@ -1742,6 +1765,33 @@ details.drawer[open] .dr-chev{transform:rotate(90deg);color:var(--text)}
     scrollChatBottom();
   }
 
+  function addRagTrigger(ev) {
+    flushPendingTags();
+    hideEmpty();
+    const h = Number(ev.entropy || 0).toFixed(1);
+    const found = Boolean(ev.found);
+    const src = ev.source && ev.source !== "none" ? ` · ${ev.source}` : (found ? "" : " · miss");
+    const pillTxt = `H=${h}b → Auto-RAG`;
+    const pill = $("inspRagPill");
+    if (pill) {
+      pill.textContent = pillTxt;
+      pill.className = "rag-pill" + (found ? "" : " miss");
+      pill.title = `${ev.query || ""}${ev.snippet ? "\n" + ev.snippet : ""}`;
+      pill.hidden = false;
+    }
+    if (found && activeAssistantRow) {
+      activeAssistantRow.remove();
+      activeAssistantRow = null;
+      activeTokStream = null;
+    }
+    const chip = document.createElement("div");
+    chip.className = "rag-note" + (found ? "" : " miss");
+    chip.textContent = `${pillTxt}${src}`;
+    chip.title = `${ev.query || ""}${ev.snippet ? "\n" + ev.snippet : ""}`;
+    $("chatStream").appendChild(chip);
+    scrollChatBottom();
+  }
+
   function addToolTrace(kind, ev) {
     flushPendingTags();
     hideEmpty();
@@ -1855,6 +1905,11 @@ details.drawer[open] .dr-chev{transform:rotate(90deg);color:var(--text)}
     $("fsmOnBtn").disabled = !canCfg;
     $("fsmOffBtn").disabled = !canCfg;
     $("fsmDesc").textContent = s.fsm_enabled ? "Valid tool calls" : "Raw logits";
+    $("ragOnBtn").classList.toggle("active", Boolean(s.auto_rag));
+    $("ragOffBtn").classList.toggle("active", !s.auto_rag);
+    const canRag = !s.online || !s.has_active || Boolean(l.you_are_active);
+    $("ragOnBtn").disabled = !canRag;
+    $("ragOffBtn").disabled = !canRag;
 
     const pill = $("seatPill"), pTxt = $("seatPillText");
     const tsTitle = $("tsTitle"), tsSub = $("tsSub");
@@ -1916,6 +1971,7 @@ details.drawer[open] .dr-chev{transform:rotate(90deg);color:var(--text)}
       if (typeof ev.seq === "number") { if (ev.seq <= seq) continue; seq = ev.seq; }
       if (ev.type === "user_prompt") { lastState.generating = true; addUserBubble(ev.text || ""); }
       else if (ev.type === "token") { appendToken(ev); }
+      else if (ev.type === "rag_trigger") { addRagTrigger(ev); }
       else if (ev.type === "tool_call") { addToolTrace("call", ev); }
       else if (ev.type === "tool_response") { addToolTrace("resp", ev); }
       else if (ev.type === "turn_done") {
@@ -1928,7 +1984,8 @@ details.drawer[open] .dr-chev{transform:rotate(90deg);color:var(--text)}
       } else if (ev.type === "config_change") {
         if (ev.act_mode) lastState.act_mode = ev.act_mode;
         if (typeof ev.fsm_enabled === "boolean") lastState.fsm_enabled = ev.fsm_enabled;
-        addSystemNote(`${String(ev.act_mode || "").toUpperCase()} · FSM ${ev.fsm_enabled ? "ON" : "OFF"}`);
+        if (typeof ev.auto_rag === "boolean") lastState.auto_rag = ev.auto_rag;
+        addSystemNote(`${String(ev.act_mode || "").toUpperCase()} · FSM ${ev.fsm_enabled ? "ON" : "OFF"} · RAG ${ev.auto_rag === false ? "OFF" : "ON"}`);
       } else if (ev.type === "status") {
         addSystemNote(ev.msg || ev.status || "status");
       } else if (ev.type === "lease_change") {
@@ -1952,6 +2009,7 @@ details.drawer[open] .dr-chev{transform:rotate(90deg);color:var(--text)}
     if (typeof st.thermal_cooldown === "boolean") lastState.thermal_cooldown = st.thermal_cooldown;
     lastState.act_mode = st.act_mode || lastState.act_mode;
     lastState.fsm_enabled = st.fsm_enabled ?? lastState.fsm_enabled;
+    if (typeof st.auto_rag === "boolean") lastState.auto_rag = st.auto_rag;
     lastState.model = st.model || lastState.model;
     lastState.vitals = st.vitals || lastState.vitals;
     if (st.spectators !== undefined) lastState.spectators = Number(st.spectators || 0);
@@ -2021,6 +2079,7 @@ details.drawer[open] .dr-chev{transform:rotate(90deg);color:var(--text)}
         thermal_cooldown: Boolean(data.thermal_cooldown),
         act_mode: data.act_mode || "q5",
         fsm_enabled: Boolean(data.fsm_enabled),
+        auto_rag: typeof data.auto_rag === "boolean" ? data.auto_rag : lastState.auto_rag,
         spectators: Number(data.spectators || 0),
         model: data.model || lastState.model,
         vitals: data.vitals || lastState.vitals,
@@ -2148,7 +2207,7 @@ details.drawer[open] .dr-chev{transform:rotate(90deg);color:var(--text)}
       promptSentAtMs = performance.now(); gotFirstTok = false;
       await api("/api/ai/prompt", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ prompt: clean, client_id: clientId }),
+        body: JSON.stringify({ prompt: clean, auto_rag: Boolean(lastState.auto_rag), client_id: clientId }),
       });
       $("promptInput").value = ""; $("charCount").textContent = "0 / 400"; $("promptInput").style.height = "auto";
       lastState.generating = true; renderUI();
@@ -2165,8 +2224,9 @@ details.drawer[open] .dr-chev{transform:rotate(90deg);color:var(--text)}
       });
       lastState.act_mode = data.act_mode || lastState.act_mode;
       lastState.fsm_enabled = Boolean(data.fsm_enabled);
+      if (typeof data.auto_rag === "boolean") lastState.auto_rag = data.auto_rag;
       renderUI();
-      toast(`${lastState.act_mode.toUpperCase()} · FSM ${lastState.fsm_enabled ? "ON" : "OFF"}`);
+      toast(`${lastState.act_mode.toUpperCase()} · FSM ${lastState.fsm_enabled ? "ON" : "OFF"} · RAG ${lastState.auto_rag ? "ON" : "OFF"}`);
     } catch (err) { toast(`Rejected: ${err.message}`); }
   }
 
@@ -2221,6 +2281,14 @@ details.drawer[open] .dr-chev{transform:rotate(90deg);color:var(--text)}
     heatOn = false; $("heatOffBtn").classList.add("active"); $("heatOnBtn").classList.remove("active");
     $("chatStream").classList.remove("heatmap-on");
   });
+  function setAutoRag(on) {
+    lastState.auto_rag = Boolean(on);
+    renderUI();
+    if (lastState.online && lastState.lease?.you_are_active) setConfig({ auto_rag: Boolean(on) });
+    else toast(`Auto-RAG ${on ? "ON" : "OFF"}`);
+  }
+  $("ragOnBtn").addEventListener("click", () => setAutoRag(true));
+  $("ragOffBtn").addEventListener("click", () => setAutoRag(false));
 
   $("rawTokBtn").addEventListener("click", () => {
     showRawTokens = !showRawTokens;

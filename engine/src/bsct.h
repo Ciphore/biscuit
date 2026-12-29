@@ -81,8 +81,15 @@ typedef struct {
     uint32_t tc_end_id;
     uint32_t tr_start_id;
     uint32_t tr_end_id;
-    uint8_t  reserved_v2[252];
+    uint32_t tensor_quant_flags; /* bit 0: per-tensor Q8_0_ROW masks valid */
+    uint64_t q8_qkv_mask;        /* bit l: layer l qkv_proj is Q8_0_ROW */
+    uint64_t q8_o_mask;          /* bit l: layer l o_proj is Q8_0_ROW */
+    uint64_t q8_gate_up_mask;    /* bit l: layer l gate_up_proj is Q8_0_ROW */
+    uint64_t q8_down_mask;       /* bit l: layer l down_proj is Q8_0_ROW */
+    uint8_t  reserved_v2[216];
 } bsct_header_t;
+
+#define BSCT_TQF_PER_TENSOR_Q8 1u
 
 _Static_assert(sizeof(bsct_header_t) == 512, "bsct_header_t must be 512 bytes");
 _Static_assert(offsetof(bsct_header_t, model_name) == 0x98, "model_name offset must remain 0x98");
@@ -90,7 +97,9 @@ _Static_assert(offsetof(bsct_header_t, arch_type) == 0xD8, "arch_type offset mus
 _Static_assert(offsetof(bsct_header_t, kv_quant) == 0xDC, "kv_quant offset must be 0xDC");
 _Static_assert(offsetof(bsct_header_t, tok_type) == 0xE0, "tok_type offset must be 0xE0");
 _Static_assert(offsetof(bsct_header_t, tr_end_id) == 0x100, "tr_end_id offset must be 0x100");
-_Static_assert(offsetof(bsct_header_t, reserved_v2) == 0x104, "reserved_v2 offset must be 0x104");
+_Static_assert(offsetof(bsct_header_t, tensor_quant_flags) == 0x104, "tensor_quant_flags offset must be 0x104");
+_Static_assert(offsetof(bsct_header_t, q8_qkv_mask) == 0x108, "q8_qkv_mask offset must be 0x108");
+_Static_assert(offsetof(bsct_header_t, reserved_v2) == 0x128, "reserved_v2 offset must be 0x128");
 
 typedef struct {
     const float   *input_layernorm;
@@ -103,6 +112,10 @@ typedef struct {
     const uint8_t *o_proj;
     const uint8_t *gate_up_proj;
     const uint8_t *down_proj;
+    uint8_t        qkv_quant;
+    uint8_t        o_quant;
+    uint8_t        gate_up_quant;
+    uint8_t        down_quant;
 } bsct_layer_t;
 
 typedef struct {
