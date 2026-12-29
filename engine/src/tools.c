@@ -1318,13 +1318,133 @@ int tool_sanitize_search_query(const char *in, char *out, size_t out_cap) {
     return (w > 0) ? 0 : -1;
 }
 
+void tool_format_today_utc(char out[16]) {
+    if (!out) return;
+    time_t now_t = time(NULL);
+    struct tm now_tm;
+    gmtime_r(&now_t, &now_tm);
+    snprintf(out, 16, "%04d-%02d-%02d",
+             now_tm.tm_year + 1900, now_tm.tm_mon + 1, now_tm.tm_mday);
+}
+
+static int ci_word_match_at(const char *hay, size_t hlen, size_t pos, const char *word, size_t wlen, int allow_suffix) {
+    if (pos > 0 && isalnum((unsigned char)hay[pos - 1])) return 0;
+    if (pos + wlen > hlen) return 0;
+    if (strncasecmp(hay + pos, word, wlen) != 0) return 0;
+    size_t end = pos + wlen;
+    if (end == hlen || !isalnum((unsigned char)hay[end])) return 1;
+    if (allow_suffix && wlen >= 5) {
+        const char *tail = hay + end;
+        size_t rem = hlen - end;
+        static const char *kSuf[] = {"s", "es", "ed", "er", "ers", "ing", "est", NULL};
+        for (int i = 0; kSuf[i]; i++) {
+            size_t sl = strlen(kSuf[i]);
+            if (rem >= sl && strncasecmp(tail, kSuf[i], sl) == 0 &&
+                (end + sl == hlen || !isalnum((unsigned char)tail[sl]))) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static const char *ci_find_word(const char *hay, const char *word, int allow_suffix) {
+    if (!hay || !word || !word[0]) return NULL;
+    size_t hlen = strlen(hay);
+    size_t wlen = strlen(word);
+    if (wlen > hlen) return NULL;
+    for (size_t i = 0; i + wlen <= hlen; i++) {
+        if (ci_word_match_at(hay, hlen, i, word, wlen, allow_suffix)) return hay + i;
+    }
+    return NULL;
+}
+
+static int is_entity_minor_word(const char *w) {
+    static const char *kMinor[] = {"of", "the", "and", "in", "on", "at", "for", "de", "la", "von", "van", NULL};
+    for (int i = 0; kMinor[i]; i++) {
+        if (strcasecmp(w, kMinor[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+static int is_known_acronym(const char *w) {
+    static const char *kAcr[] = {
+        "us", "uk", "eu", "un", "la", "sf", "ny", "ai", "go", "usa", "nyc",
+        "ibm", "amd", "mit", "bbc", "cnn", "fbi", "cia", "fda", "sec", "nfl",
+        "nba", "mlb", "nhl", "ufc", "aws", "gcp", "api", "cpu", "gpu", "ram",
+        "usb", "led", "ios", "php", "sql", "css", "ceo", "cfo", "cto", NULL
+    };
+    for (int i = 0; kAcr[i]; i++) {
+        if (strcasecmp(w, kAcr[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+static void normalize_entity_case(char *s) {
+    if (!s || !s[0]) return;
+    int word_count = 0;
+    int all_alpha_upper = 1;
+    for (char *p = s; *p; ) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+        word_count++;
+        while (*p && *p != ' ') {
+            unsigned char c = (unsigned char)*p;
+            if (isalpha(c) && !isupper(c)) all_alpha_upper = 0;
+            p++;
+        }
+    }
+    int wi = 0;
+    for (char *p = s; *p; ) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+        char *ws = p;
+        while (*p && *p != ' ') p++;
+        size_t wl = (size_t)(p - ws);
+        char wbuf[96];
+        if (wl >= sizeof(wbuf)) wl = sizeof(wbuf) - 1;
+        memcpy(wbuf, ws, wl);
+        wbuf[wl] = '\0';
+
+        int has_alpha = 0, has_upper = 0, has_lower = 0, has_digit = 0;
+        for (size_t i = 0; i < wl; i++) {
+            unsigned char c = (unsigned char)wbuf[i];
+            if (isdigit(c)) has_digit = 1;
+            else if (isalpha(c)) {
+                has_alpha = 1;
+                if (isupper(c)) has_upper = 1;
+                if (islower(c)) has_lower = 1;
+            }
+        }
+        if (has_alpha && !has_digit) {
+            if (!has_upper && has_lower) {
+                if (wi == 0 || !is_entity_minor_word(wbuf)) {
+                    ws[0] = (char)toupper((unsigned char)ws[0]);
+                }
+            } else if (has_upper && !has_lower && all_alpha_upper && word_count >= 2 &&
+                       wl >= 3 && !is_known_acronym(wbuf)) {
+                ws[0] = (char)toupper((unsigned char)ws[0]);
+                for (size_t i = 1; i < wl; i++) {
+                    ws[i] = (char)tolower((unsigned char)ws[i]);
+                }
+            }
+        }
+        wi++;
+    }
+}
+
 int tool_extract_search_query(const char *prompt, char *out, size_t out_cap) {
     char clean[160];
     if (tool_sanitize_search_query(prompt, clean, sizeof(clean)) != 0) return -1;
     const char *p = clean;
     static const char *kPrefixes[] = {
+        "can you please search the web for ", "please search the web for ",
+        "can you search the web for ", "search the web for ",
+        "search the internet for ", "search online for ",
+        "search google for ", "search wikipedia for ",
         "can you please tell me ", "could you please tell me ",
         "can you tell me ", "could you tell me ", "please tell me ",
+        "can you search for ", "please search for ", "please look up ",
         "tell me about ", "what is the ", "what are the ",
         "what is ", "what was ", "what were ", "what are ",
         "who is the ", "who is ", "who was ", "who were ",
@@ -1332,9 +1452,10 @@ int tool_extract_search_query(const char *prompt, char *out, size_t out_cap) {
         "when did ", "when was ", "when is ",
         "why is ", "why do ", "why did ",
         "explain ", "define ", "search for ", "look up ",
+        "find out ",
         NULL
     };
-    for (int pass = 0; pass < 2; pass++) {
+    for (int pass = 0; pass < 3; pass++) {
         int matched = 0;
         for (int i = 0; kPrefixes[i]; i++) {
             size_t pl = strlen(kPrefixes[i]);
@@ -1356,6 +1477,155 @@ int tool_extract_search_query(const char *prompt, char *out, size_t out_cap) {
     if (len >= out_cap) len = out_cap - 1;
     memcpy(out, p, len);
     out[len] = '\0';
+    return 0;
+}
+
+static int is_search_stopword(const char *tok);
+
+int tool_extract_entity_candidate(const char *query, char *out, size_t out_cap) {
+    if (!out || out_cap < 2) return -1;
+    out[0] = '\0';
+    char clean[160];
+    if (tool_sanitize_search_query(query, clean, sizeof(clean)) != 0) return -1;
+    size_t clen = strlen(clean);
+    while (clen > 0 && (clean[clen - 1] == '?' || clean[clen - 1] == '!' || clean[clen - 1] == '.' || clean[clen - 1] == ' ')) {
+        clean[--clen] = '\0';
+    }
+    if (clen < 2) return -1;
+
+    /* Reject list, superlative, distance, and comparison queries (use list=search instead). */
+    static const char *kRejectWords[] = {
+        "tallest", "largest", "biggest", "highest", "smallest", "lowest",
+        "longest", "shortest", "fastest", "slowest", "oldest", "youngest",
+        "richest", "poorest", "deepest", "widest", "heaviest", "lightest",
+        "most", "least", "best", "worst", "top", "list", "buildings",
+        "cities", "countries", "mountains", "rivers", "distance", "far",
+        "from", "between", "versus", "vs", "compare", "difference",
+        "closer", "further", "farther", "miles", "km", "kilometers", NULL
+    };
+    for (int i = 0; kRejectWords[i]; i++) {
+        if (ci_find_word(clean, kRejectWords[i], 0) != NULL) return -1;
+    }
+
+    char buf[160];
+    snprintf(buf, sizeof(buf), "%s", clean);
+    char *p = buf;
+    static const char *kLead[] = {
+        "can you please search the web for ", "please search the web for ",
+        "can you search the web for ", "search the web for ",
+        "search the internet for ", "search online for ",
+        "search google for ", "search wikipedia for ",
+        "can you please tell me ", "could you please tell me ",
+        "can you tell me ", "could you tell me ", "please tell me ",
+        "can you search for ", "please search for ", "please look up ",
+        "search for ", "look up ", "find out ", "tell me about ", "tell me ",
+        "how old is ", "how old was ", "how old are ", "how old ",
+        "what is the current ceo of ", "what is the ceo of ",
+        "what's the current ceo of ", "what's the ceo of ",
+        "who is the current ceo of ", "who is the ceo of ",
+        "who's the current ceo of ", "who's the ceo of ",
+        "current ceo of ", "ceo of ",
+        "who is the current founder of ", "who is the founder of ",
+        "who's the founder of ", "founder of ", "founders of ",
+        "who is the current president of ", "who is the president of ",
+        "president of ",
+        "who is the current prime minister of ", "who is the prime minister of ",
+        "prime minister of ",
+        "what is the age of ", "what's the age of ",
+        "what is the birthday of ", "what's the birthday of ",
+        "what is the net worth of ", "what's the net worth of ",
+        "what is the population of ", "what's the population of ",
+        "what is the capital of ", "what's the capital of ",
+        "what is the height of ", "what's the height of ",
+        "when was ", "when is ", "when did ", "where was ", "where is ",
+        "what is the ", "what are the ", "what is ", "what was ", "what were ", "what are ",
+        "who is the ", "who is ", "who was ", "who were ",
+        "explain ", "define ", NULL
+    };
+    for (int pass = 0; pass < 3; pass++) {
+        int matched = 0;
+        for (int i = 0; kLead[i]; i++) {
+            size_t pl = strlen(kLead[i]);
+            if (strncasecmp(p, kLead[i], pl) == 0 && p[pl] != '\0') {
+                p += pl;
+                while (*p == ' ') p++;
+                matched = 1;
+                break;
+            }
+        }
+        if (!matched) break;
+    }
+
+    static const char *kTrail[] = {
+        " right now", " currently", " now", " today",
+        " latest stable release version", " latest version", " release",
+        " date of birth", " birth date", " birthdate", " birthday",
+        " net worth", " current ceo", " current president", " current founder",
+        " population", " capital", " height", " biography", " wikipedia",
+        " age", " old", " born", " dob", " ceo", " president",
+        " founder", " founders", " bio", " wiki",
+        " is", " was", " are", " were", NULL
+    };
+    size_t len = strlen(p);
+    for (int pass = 0; pass < 4; pass++) {
+        int matched = 0;
+        while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '?' || p[len - 1] == '!' || p[len - 1] == '.')) {
+            p[--len] = '\0';
+        }
+        for (int i = 0; kTrail[i]; i++) {
+            size_t tl = strlen(kTrail[i]);
+            if (len > tl && strcasecmp(p + len - tl, kTrail[i]) == 0) {
+                len -= tl;
+                p[len] = '\0';
+                matched = 1;
+                break;
+            }
+        }
+        /* Strip trailing possessive ('s or curly ’s) left behind by e.g. "Elon Musk's age" */
+        if (len > 2 && p[len - 2] == '\'' && (p[len - 1] == 's' || p[len - 1] == 'S')) {
+            len -= 2;
+            p[len] = '\0';
+            matched = 1;
+        } else if (len > 4 && (unsigned char)p[len - 4] == 0xE2u &&
+                   (unsigned char)p[len - 3] == 0x80u &&
+                   (unsigned char)p[len - 2] == 0x99u &&
+                   (p[len - 1] == 's' || p[len - 1] == 'S')) {
+            len -= 4;
+            p[len] = '\0';
+            matched = 1;
+        }
+        if (!matched) break;
+    }
+    while (*p == ' ') p++;
+    len = strlen(p);
+    while (len > 0 && p[len - 1] == ' ') p[--len] = '\0';
+    if (len < 2 || len > 80) return -1;
+
+    /* Validate 1..5 words and at least one non-stopword content token */
+    int words = 0, content_words = 0;
+    for (const char *q = p; *q; ) {
+        while (*q == ' ') q++;
+        if (!*q) break;
+        words++;
+        const char *ws = q;
+        while (*q && *q != ' ') q++;
+        char tok[64];
+        size_t tl = (size_t)(q - ws);
+        if (tl >= sizeof(tok)) tl = sizeof(tok) - 1;
+        memcpy(tok, ws, tl);
+        tok[tl] = '\0';
+        size_t a = 0, b = tl;
+        while (a < b && !isalnum((unsigned char)tok[a])) a++;
+        while (b > a && !isalnum((unsigned char)tok[b - 1])) b--;
+        tok[b] = '\0';
+        if (b - a >= 2 && !is_search_stopword(tok + a)) content_words++;
+    }
+    if (words == 0 || words > 5 || content_words == 0) return -1;
+
+    if (len >= out_cap) len = out_cap - 1;
+    memcpy(out, p, len);
+    out[len] = '\0';
+    normalize_entity_case(out);
     return 0;
 }
 
@@ -1550,9 +1820,15 @@ int tool_parse_ddg_instant_answer(
 
 static int is_search_stopword(const char *tok) {
     static const char *kStop[] = {
-        "the", "and", "for", "who", "what", "where", "when", "why", "how",
-        "is", "are", "was", "were", "of", "in", "on", "to", "a", "an",
-        "current", "latest", "today", "now", NULL
+        "age", "old", "born", "birthday", "how", "far", "from", "much", "many",
+        "best", "should", "would", "could", "can", "do", "does", "did", "go",
+        "buy", "take", "walk", "there", "where", "when", "what", "who", "why",
+        "which", "is", "are", "was", "were", "the", "a", "an", "in", "on", "of",
+        "to", "for", "with", "about", "your", "my", "me", "i", "you", "it",
+        "this", "that", "or", "and", "not", "no", "yes", "current", "currently",
+        "now", "today", "latest", "tell", "search", "web", "look", "up", "find",
+        "ceo", "distance", "height", "population", "net", "worth", "founder",
+        NULL
     };
     for (int i = 0; kStop[i]; i++) {
         if (strcasecmp(tok, kStop[i]) == 0) return 1;
@@ -1560,13 +1836,31 @@ static int is_search_stopword(const char *tok) {
     return 0;
 }
 
+static int is_bibliography_snippet(const char *snip) {
+    if (!snip || !snip[0]) return 0;
+    if (ci_strstr(snip, "Archived from the original") != NULL) return 1;
+    if (ci_strstr(snip, "Retrieved ") != NULL) return 1;
+    if (ci_find_word(snip, "ISBN", 0) != NULL) return 1;
+    for (const char *p = snip; *p; p++) {
+        if ((p[0] == 'p' || p[0] == 'P') && (p == snip || !isalnum((unsigned char)p[-1]))) {
+            const char *q = p + 1;
+            if (*q == 'p' || *q == 'P') q++;
+            if (q[0] == '.' && q[1] == ' ' && isdigit((unsigned char)q[2])) return 1;
+        }
+    }
+    return 0;
+}
+
 static int score_wiki_search_hit(const char *query, const char *title, const char *snippet) {
-    if (!query || !query[0]) return 0;
+    if (!query || !query[0]) return -1;
     char qbuf[160];
     snprintf(qbuf, sizeof(qbuf), "%s", query);
-    int score = 0;
+
+    /* Deduplicate up to 16 content keywords from query */
+    char kws[16][40];
+    int nkw = 0;
     char *p = qbuf;
-    while (*p) {
+    while (*p && nkw < 16) {
         while (*p && !isalnum((unsigned char)*p)) p++;
         if (!*p) break;
         char *start = p;
@@ -1574,13 +1868,62 @@ static int score_wiki_search_hit(const char *query, const char *title, const cha
         char saved = *p;
         *p = '\0';
         if (strlen(start) >= 2 && !is_search_stopword(start)) {
-            if ((title && ci_strstr(title, start) != NULL) ||
-                (snippet && ci_strstr(snippet, start) != NULL)) {
-                score++;
+            int dup = 0;
+            for (int j = 0; j < nkw; j++) {
+                if (strcasecmp(kws[j], start) == 0) { dup = 1; break; }
+            }
+            if (!dup) {
+                snprintf(kws[nkw], sizeof(kws[nkw]), "%s", start);
+                nkw++;
             }
         }
         *p = saved;
     }
+    if (nkw == 0) return -1;
+
+    int title_hits = 0, snip_hits = 0, any_hits = 0;
+    for (int i = 0; i < nkw; i++) {
+        int in_t = (title && ci_find_word(title, kws[i], 1) != NULL);
+        int in_s = (snippet && ci_find_word(snippet, kws[i], 1) != NULL);
+        if (in_t) title_hits++;
+        if (in_s) snip_hits++;
+        if (in_t || in_s) any_hits++;
+    }
+
+    int score = title_hits * 5 + snip_hits * 1;
+    int exact_entity = 0;
+    char entity[96];
+    if (title && tool_extract_entity_candidate(query, entity, sizeof(entity)) == 0 &&
+        strcasecmp(title, entity) == 0) {
+        score += 8;
+        exact_entity = 1;
+    }
+
+    /* Penalize controversy/feud/scandal titles unless the query explicitly asks for them */
+    static const char *kDrama[] = {
+        "feud", "scandal", "controversy", "criticism", "dispute", "allegations", "allegation", NULL
+    };
+    if (title) {
+        for (int i = 0; kDrama[i]; i++) {
+            if (ci_find_word(title, kDrama[i], 0) != NULL &&
+                ci_find_word(query, kDrama[i], 0) == NULL) {
+                score -= 10;
+            }
+        }
+    }
+
+    /* Reject or penalize bibliography / citation fragments without a strong title match */
+    if (is_bibliography_snippet(snippet)) {
+        int strong_title = exact_entity || title_hits >= 2 || (nkw == 1 && title_hits == 1);
+        if (!strong_title) return -100;
+        score -= 4;
+    }
+
+    /* Enforce strict minimum relevance threshold */
+    if (score <= 0) return -1;
+    if (title_hits == 0 && snip_hits < 2) return -1;
+    if (nkw >= 2 && nkw <= 4 && any_hits * 2 < nkw) return -1;
+    if (nkw > 4 && any_hits < 2) return -1;
     return score;
 }
 
@@ -1602,7 +1945,7 @@ int tool_parse_wikipedia_search(
     if (!arr) return -1;
     const char *p = arr + 1;
 
-    int best_score = -1;
+    int best_score = 0;
     char best_title[160];
     char best_snip[1024];
     best_title[0] = best_snip[0] = '\0';
@@ -1652,7 +1995,7 @@ int tool_parse_wikipedia_search(
         }
     }
 
-    if (best_score < 0 || !best_snip[0]) return -1;
+    if (best_score <= 0 || !best_snip[0]) return -1;
     if (out_title && title_cap > 0) snprintf(out_title, title_cap, "%s", best_title);
     if (out_snippet && snip_cap > 0) snprintf(out_snippet, snip_cap, "%s", best_snip);
     return 0;
@@ -1904,37 +2247,61 @@ int tool_web_search(
         return -1;
     }
 
-    char qshort[160];
-    if (tool_extract_search_query(qclean, qshort, sizeof(qshort)) != 0) {
-        snprintf(qshort, sizeof(qshort), "%s", qclean);
-    }
-
+    char entity[160];
     char resp[16384];
     char slug[384], url[512];
-    tool_wiki_slug_encode(qshort, slug, sizeof(slug));
-    snprintf(url, sizeof(url), "https://en.wikipedia.org/api/rest_v1/page/summary/%s", slug);
-
     int status = 0;
-    int rc = https_get_curl(url, timeout_ms, &status, resp, sizeof(resp));
-    if (rc == -2) {
-        if (err_buf && err_cap) snprintf(err_buf, err_cap, "https client unavailable");
-        return -1;
-    }
-    if (rc == 0 && status == 200 &&
-        tool_parse_wikipedia_summary(resp, out_title, title_cap, out_snippet, snip_cap) == 0) {
-        if (out_source && src_cap) snprintf(out_source, src_cap, "wikipedia");
-        return 0;
+    int rc = 0;
+
+    if (tool_extract_entity_candidate(qclean, entity, sizeof(entity)) == 0) {
+        int step_ms = timeout_ms < 1500 ? timeout_ms : 1500;
+        tool_wiki_slug_encode(entity, slug, sizeof(slug));
+        snprintf(url, sizeof(url), "https://en.wikipedia.org/api/rest_v1/page/summary/%s", slug);
+        rc = https_get_curl(url, step_ms, &status, resp, sizeof(resp));
+        if (rc == -2) {
+            if (err_buf && err_cap) snprintf(err_buf, err_cap, "https client unavailable");
+            return -1;
+        }
+        if (rc == 0 && status == 200 &&
+            tool_parse_wikipedia_summary(resp, out_title, title_cap, out_snippet, snip_cap) == 0) {
+            if (out_source && src_cap) snprintf(out_source, src_cap, "wikipedia");
+            return 0;
+        }
     }
 
     int64_t rem = deadline - tools_now_ms();
     if (rem >= 400) {
+        int step_ms = (int)(rem < 1500 ? rem : 1500);
+        char qsearch[160];
+        if (tool_extract_search_query(qclean, qsearch, sizeof(qsearch)) != 0) {
+            snprintf(qsearch, sizeof(qsearch), "%s", qclean);
+        }
         char qenc[384];
-        tool_url_encode(qclean, qenc, sizeof(qenc));
-        snprintf(url, sizeof(url), "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=%s&srlimit=3&format=json", qenc);
+        tool_url_encode(qsearch, qenc, sizeof(qenc));
+        snprintf(url, sizeof(url), "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=%s&srlimit=5&srprop=snippet&format=json", qenc);
         status = 0;
-        rc = https_get_curl(url, (int)rem, &status, resp, sizeof(resp));
+        rc = https_get_curl(url, step_ms, &status, resp, sizeof(resp));
+        if (rc == -2) {
+            if (err_buf && err_cap) snprintf(err_buf, err_cap, "https client unavailable");
+            return -1;
+        }
         if (rc == 0 && status == 200 &&
-            tool_parse_wikipedia_search(resp, qclean, out_title, title_cap, out_snippet, snip_cap) == 0) {
+            tool_parse_wikipedia_search(resp, qsearch, out_title, title_cap, out_snippet, snip_cap) == 0) {
+            /* Hydrate the winning article title via REST summary for a clean intro paragraph */
+            int64_t hrem = deadline - tools_now_ms();
+            if (hrem >= 350 && out_title && out_title[0]) {
+                int hms = (int)(hrem < 1200 ? hrem : 1200);
+                char htitle[160], hsnip[768];
+                tool_wiki_slug_encode(out_title, slug, sizeof(slug));
+                snprintf(url, sizeof(url), "https://en.wikipedia.org/api/rest_v1/page/summary/%s", slug);
+                int hstatus = 0;
+                if (https_get_curl(url, hms, &hstatus, resp, sizeof(resp)) == 0 &&
+                    hstatus == 200 &&
+                    tool_parse_wikipedia_summary(resp, htitle, sizeof(htitle), hsnip, sizeof(hsnip)) == 0) {
+                    if (title_cap > 0) snprintf(out_title, title_cap, "%s", htitle);
+                    if (out_snippet && snip_cap > 0) snprintf(out_snippet, snip_cap, "%s", hsnip);
+                }
+            }
             if (out_source && src_cap) snprintf(out_source, src_cap, "wikipedia");
             return 0;
         }
@@ -2348,32 +2715,34 @@ static int tool_execute_core(
             if (out_json && out_json_cap) snprintf(out_json, out_json_cap, "{\"ok\":false,\"error\":\"missing query\"}");
             return -1;
         }
-        char source[32], title[160], snippet[768], err[128];
+        char source[32], title[160], snippet[768], err[128], today[16];
+        tool_format_today_utc(today);
         if (tool_web_search(aq->str_val, 3000, source, sizeof(source), title, sizeof(title), snippet, sizeof(snippet), err, sizeof(err)) != 0) {
             char esc_q[256], esc_err[192];
             biscuit_json_escape(aq->str_val, esc_q, sizeof(esc_q));
             biscuit_json_escape(err[0] ? err : "no summary found", esc_err, sizeof(esc_err));
             snprintf(out_fg, out_fg_cap, TOK_SFR "response:web_search{error:" TOK_ESC "%s" TOK_ESC ",ok:false}" TOK_EFR, err[0] ? err : "no summary found");
             if (out_json && out_json_cap) {
-                snprintf(out_json, out_json_cap, "{\"ok\":false,\"query\":\"%s\",\"error\":\"%s\"}", esc_q, esc_err);
+                snprintf(out_json, out_json_cap, "{\"ok\":false,\"today\":\"%s\",\"query\":\"%s\",\"error\":\"%s\"}", today, esc_q, esc_err);
             }
             return -1;
         }
-        char esc_q[256], esc_title[256], esc_snip[960];
+        char esc_q[256], esc_src[48], esc_title[256], esc_snip[960];
         biscuit_json_escape(aq->str_val, esc_q, sizeof(esc_q));
+        biscuit_json_escape(source, esc_src, sizeof(esc_src));
         biscuit_json_escape(title, esc_title, sizeof(esc_title));
         biscuit_json_escape(snippet, esc_snip, sizeof(esc_snip));
         snprintf(
             out_fg, out_fg_cap,
             TOK_SFR "response:web_search{ok:true,snippet:" TOK_ESC "%s" TOK_ESC
-            ",source:" TOK_ESC "%s" TOK_ESC ",title:" TOK_ESC "%s" TOK_ESC "}" TOK_EFR,
-            snippet, source, title
+            ",source:" TOK_ESC "%s" TOK_ESC ",title:" TOK_ESC "%s" TOK_ESC ",today:" TOK_ESC "%s" TOK_ESC "}" TOK_EFR,
+            snippet, source, title, today
         );
         if (out_json && out_json_cap) {
             snprintf(
                 out_json, out_json_cap,
-                "{\"ok\":true,\"query\":\"%s\",\"source\":\"%s\",\"title\":\"%s\",\"snippet\":\"%s\"}",
-                esc_q, source, esc_title, esc_snip
+                "{\"ok\":true,\"today\":\"%s\",\"query\":\"%s\",\"source\":\"%s\",\"title\":\"%s\",\"snippet\":\"%s\"}",
+                today, esc_q, esc_src, esc_title, esc_snip
             );
         }
         return 0;

@@ -712,6 +712,21 @@ static int contains_ci(const char *hay, const char *needle) {
     return 0;
 }
 
+static int contains_wb_ci(const char *hay, const char *phrase) {
+    size_t pl = strlen(phrase);
+    if (pl == 0) return 1;
+    size_t hlen = strlen(hay);
+    if (pl > hlen) return 0;
+    for (size_t i = 0; i + pl <= hlen; i++) {
+        if (i > 0 && isalnum((unsigned char)hay[i - 1])) continue;
+        if (strncasecmp(hay + i, phrase, pl) == 0) {
+            size_t end = i + pl;
+            if (end == hlen || !isalnum((unsigned char)hay[end])) return 1;
+        }
+    }
+    return 0;
+}
+
 int biscuit_should_arm_auto_rag(const char *prompt) {
     if (!prompt) return 0;
     char low[512];
@@ -738,7 +753,7 @@ int biscuit_should_arm_auto_rag(const char *prompt) {
 
     /* 2. Reject hardware / ring / telemetry / weather / time / math commands */
     static const char *kToolTerms[] = {
-        "ring", "led ", "leds", "aurora", "rainbow", "comet", "breathe",
+        "led ", "leds", "aurora", "rainbow", "comet", "breathe",
         "chase", "brightness", "clockwise", "counterclockwise", "light ",
         "telemetry", "how hot", "temperature", "cpu ", "ram ", "memory",
         "uptime", "visitors", "device stats", "weather", "forecast",
@@ -746,6 +761,7 @@ int biscuit_should_arm_auto_rag(const char *prompt) {
         "calculate", "split $", "split ", " tip", "sqrt", "solve ", "math",
         NULL
     };
+    if (contains_wb_ci(low, "ring")) return 0;
     for (int i = 0; kToolTerms[i]; i++) {
         if (contains_ci(low, kToolTerms[i])) return 0;
     }
@@ -772,20 +788,42 @@ int biscuit_should_arm_auto_rag(const char *prompt) {
         if (contains_ci(low, kAbsurdOrInject[i])) return 0;
     }
 
-    /* 4. Require factual/knowledge question signal */
-    if (low[w - 1] == '?') return 1;
+    /* 4. Reject riddles, advice, subjective opinions, personal Qs & character-counting prompts */
+    static const char *kNonFactual[] = {
+        "should i", "should we", "best", "favorite", "favourite", "opinion",
+        "how many r", "how many r's", "how many rs", "how many letters", "how many letter",
+        "how many vowels", "count the", "spell", "minutes away",
+        "walk there or", "walk or drive", "buy weed", "buy drugs",
+        "riddle", "joke", "poem", "story", "haiku",
+        "would you rather", "do you think", "do you like", "what do you think",
+        "write a", "write me", "give me advice", "recommend", NULL
+    };
+    for (int i = 0; kNonFactual[i]; i++) {
+        if (contains_wb_ci(low, kNonFactual[i])) return 0;
+    }
+
+    /* 5. Require explicit factual question phrases OR concise factual indicator words */
     static const char *kFactHints[] = {
         "who ", "what ", "when ", "where ", "which ", "why ",
         "how did ", "how many ", "how tall ", "how far ", "how old ", "how long ",
         "explain ", "define ", "tell me about ", "capital of ", "president of ",
         "population of ", "invented ", "discovered ", "author of ", "history of ",
         "meaning of ", "latest ", "current ", "newest ", "news about ",
+        "search the web", "search for ", "look up ",
         NULL
     };
     for (int i = 0; kFactHints[i]; i++) {
-        if (strncmp(low, kFactHints[i], strlen(kFactHints[i])) == 0 || contains_ci(low, kFactHints[i])) {
-            return 1;
-        }
+        if (contains_ci(low, kFactHints[i])) return 1;
+    }
+
+    static const char *kFactWords[] = {
+        "tallest", "largest", "biggest", "highest", "oldest", "youngest",
+        "longest", "fastest", "population", "capital", "ceo", "president",
+        "founder", "distance", "height", "age", "born", "birthday",
+        "net worth", "inventor", "author", "director", NULL
+    };
+    for (int i = 0; kFactWords[i]; i++) {
+        if (contains_wb_ci(low, kFactWords[i])) return 1;
     }
     return 0;
 }

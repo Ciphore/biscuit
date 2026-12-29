@@ -430,11 +430,18 @@ static int feed_text_kv(biscuit_engine_t *e, const char *txt) {
 }
 
 typedef struct {
+    char query[160];
+    char source[32];
+    char title[160];
+    char snippet[768];
+} rag_result_t;
+
+typedef struct {
     daemon_state_t *d;
     const char     *prompt;
 } rag_cb_ctx_t;
 
-static int on_rag_trigger_cb(void *vctx, float entropy, char *out_snippet, size_t snip_cap) {
+static int on_rag_trigger_cb(void *vctx, float entropy, rag_result_t *out_rag) {
     rag_cb_ctx_t *rctx = (rag_cb_ctx_t *)vctx;
     daemon_state_t *d = rctx->d;
     char query[160], source[32], title[160], snippet[768], err[128];
@@ -462,8 +469,11 @@ static int on_rag_trigger_cb(void *vctx, float entropy, char *out_snippet, size_
     append_event_locked(d, body);
     pthread_mutex_unlock(&d->lock);
 
-    if (ok && out_snippet && snip_cap > 0) {
-        snprintf(out_snippet, snip_cap, "%s", snippet);
+    if (ok && out_rag) {
+        snprintf(out_rag->query, sizeof(out_rag->query), "%s", query);
+        snprintf(out_rag->source, sizeof(out_rag->source), "%s", source[0] ? source : "wikipedia");
+        snprintf(out_rag->title, sizeof(out_rag->title), "%s", title);
+        snprintf(out_rag->snippet, sizeof(out_rag->snippet), "%s", snippet);
         return 1;
     }
     return 0;
@@ -478,8 +488,7 @@ static int run_turn_gen_timed(
     uint64_t last_ins,
     auto_rag_tracker_t *rag_tr,
     rag_cb_ctx_t *rag_ctx,
-    char *out_rag_snippet,
-    size_t out_rag_snip_cap,
+    rag_result_t *out_rag,
     int *out_rag_restarted,
     char *out_text,
     size_t out_cap,
@@ -496,7 +505,7 @@ static int run_turn_gen_timed(
     if (out_stop_id) *out_stop_id = UINT32_MAX;
     if (out_cancelled) *out_cancelled = 0;
     if (out_rag_restarted) *out_rag_restarted = 0;
-    if (out_rag_snippet && out_rag_snip_cap > 0) out_rag_snippet[0] = '\0';
+    if (out_rag) memset(out_rag, 0, sizeof(*out_rag));
     out_text[0] = '\0';
     tok_utf8_reset(&e->utf8_st);
     fsm_reset(&e->fsm);
@@ -525,7 +534,7 @@ static int run_turn_gen_timed(
         /* Logit-Entropy Active RAG check during first 6..10 non-tool, non-think answer tokens. */
         if (rag_tr && rag_ctx && auto_rag_observe(rag_tr, &te, gcfg->fsm_enabled && fsm_in_tool_call(&e->fsm))) {
             pool_end_burst(&e->pool);
-            int found = on_rag_trigger_cb(rag_ctx, rag_tr->last_mean, out_rag_snippet, out_rag_snip_cap);
+            int found = on_rag_trigger_cb(rag_ctx, rag_tr->last_mean, out_rag);
             if (found) {
                 if (out_rag_restarted) *out_rag_restarted = 1;
                 if (out_tokens) *out_tokens = emitted;
@@ -660,8 +669,8 @@ static void *gen_thread_entry(void *arg) {
         if (ntok <= 0) ntok = 0;
 
         int arm_rag = rag_on && biscuit_should_arm_auto_rag(prompt);
-        uint32_t reserve = (uint32_t)d->cfg.max_tokens + (arm_rag ? 280u : 96u);
-        /* Ensure room for prompt + reply + tool/RAG turn without overflowing max_seq_len */
+        uint32_t reserve = (uint32_t)d->cfg.max_tokens + 64u;
+        /* Ensure room for prompt + reply without prematurely wiping multi-turn KV cache */
         if (e->cur_pos + (uint32_t)ntok + reserve >= e->model.header.max_seq_len) {
             engine_reset_to_prefix(e);
         }
@@ -688,8 +697,8 @@ static void *gen_thread_entry(void *arg) {
         auto_rag_tracker_t rag_tr;
         auto_rag_init(&rag_tr, arm_rag, rag_thresh);
         rag_cb_ctx_t rag_ctx = { .d = d, .prompt = prompt };
-        char rag_snippet[768];
-        rag_snippet[0] = '\0';
+        rag_result_t rag_res;
+        memset(&rag_res, 0, sizeof(rag_res));
 
         char gen_text[2048];
         int total_toks = 0;
@@ -704,34 +713,46 @@ static void *gen_thread_entry(void *arg) {
                 d, &gcfg, pre_ms, pre_cyc, pre_ins,
                 round == 0 ? &rag_tr : NULL,
                 round == 0 ? &rag_ctx : NULL,
-                rag_snippet, sizeof(rag_snippet), &rag_restarted,
+                &rag_res, &rag_restarted,
                 gen_text, sizeof(gen_text), &rtoks, &stop_id, &cancelled
             );
             total_toks += rtoks;
 
             if (g_stop || cancelled) break;
 
-            if (rag_restarted && rag_snippet[0]) {
-                char rag_turn_str[1536];
+            if (rag_restarted && rag_res.snippet[0]) {
+                char rag_turn_str[2560];
                 if (is_qwen3) {
+                    char today_str[16];
+                    tool_format_today_utc(today_str);
+                    char esc_q[256], esc_src[48], esc_title[256], esc_snip[960];
+                    biscuit_json_escape(rag_res.query[0] ? rag_res.query : prompt, esc_q, sizeof(esc_q));
+                    biscuit_json_escape(rag_res.source[0] ? rag_res.source : "wikipedia", esc_src, sizeof(esc_src));
+                    biscuit_json_escape(rag_res.title, esc_title, sizeof(esc_title));
+                    biscuit_json_escape(rag_res.snippet, esc_snip, sizeof(esc_snip));
                     snprintf(
                         rag_turn_str, sizeof(rag_turn_str),
-                        "<|im_start|>user\n%s\n[Search: %s]<|im_end|>\n"
+                        "<|im_start|>user\n%s<|im_end|>\n"
+                        "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                        "<tool_call>\n{\"name\": \"web_search\", \"arguments\": {\"query\": \"%s\"}}\n</tool_call><|im_end|>\n"
+                        "<|im_start|>user\n<tool_response>\n"
+                        "{\"ok\": true, \"today\": \"%s\", \"query\": \"%s\", \"source\": \"%s\", \"title\": \"%s\", \"snippet\": \"%s\"}\n"
+                        "</tool_response><|im_end|>\n"
                         "<|im_start|>assistant\n<think>\n\n</think>\n\n",
-                        prompt, rag_snippet
+                        prompt, esc_q, today_str, esc_q, esc_src, esc_title, esc_snip
                     );
                 } else {
                     snprintf(
                         rag_turn_str, sizeof(rag_turn_str),
                         "<start_of_turn>user\n%s\n[Search: %s]<end_of_turn>\n<start_of_turn>model\n",
-                        prompt, rag_snippet
+                        prompt, rag_res.snippet
                     );
                 }
                 int rnt = tok_encode(&e->tok, rag_turn_str, strlen(rag_turn_str), tok_buf, 1024);
                 if (rnt > 0) {
                     e->cur_pos = pre_turn_pos;
                     e->gen_hist_len = 0;
-                    if (e->cur_pos + (uint32_t)rnt + (uint32_t)d->cfg.max_tokens + 16u >= e->model.header.max_seq_len) {
+                    if (pre_turn_pos + (uint32_t)rnt + (uint32_t)d->cfg.max_tokens >= e->model.header.max_seq_len) {
                         engine_reset_to_prefix(e);
                     }
                     pool_begin_burst(&e->pool);

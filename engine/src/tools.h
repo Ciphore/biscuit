@@ -83,8 +83,10 @@ int tool_execute_for_arch(
 );
 
 /* Safe web_search helpers (exported for unit tests & Active RAG). */
+void tool_format_today_utc(char out[16]);
 int tool_sanitize_search_query(const char *in, char *out, size_t out_cap);
 int tool_extract_search_query(const char *prompt, char *out, size_t out_cap);
+int tool_extract_entity_candidate(const char *query, char *out, size_t out_cap);
 void tool_url_encode(const char *src, char *dst, size_t cap);
 void tool_wiki_slug_encode(const char *src, char *dst, size_t cap);
 size_t tool_clean_and_truncate_snippet(const char *src, char *dst, size_t dst_cap, size_t max_bytes);
