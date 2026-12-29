@@ -7,8 +7,9 @@ LOG=/data/local/mainline-bootstrap.log
 exec >>$LOG 2>&1
 echo bootstrap-start $(date 2>/dev/null)
 
-# Auto-reboot on kernel oops/panic instead of hanging silently until physical power-cycle.
-sysctl -w kernel.panic=10 kernel.panic_on_oops=1 2>/dev/null || true
+# Auto-reboot on kernel oops/panic and keep TCP cwnd warm across idle gaps over 5 GHz Wi-Fi
+# (cubic + slow_start_after_idle=0 beat bbr on pfifo_fast in A-B-B-A testing).
+sysctl -w kernel.panic=10 kernel.panic_on_oops=1 net.ipv4.tcp_slow_start_after_idle=0 2>/dev/null || true
 
 ifconfig lo 127.0.0.1 up 2>/dev/null || ip link set lo up 2>/dev/null
 

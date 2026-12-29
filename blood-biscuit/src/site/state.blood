@@ -29,6 +29,7 @@ pub struct SiteConfig {
     pub so_busy_poll_us: i32,
     pub so_sndbuf: i32,
     pub so_rcvbuf: i32,
+    pub tcp_notsent_lowat: i32,
     pub token_file: str,
     pub ha_connections: u8,
     pub ai_addr: str,
@@ -41,6 +42,16 @@ priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
     }
 }
 
+pub fn parse_coalesce_bytes(raw: str) -> u64 {
+    let coalesce_u64 = try { std.num.parse_u64(raw.trim())? } catch { _ => 12_288u64 }
+    if coalesce_u64 < 1024u64 { 1024u64 } else { coalesce_u64 }
+}
+
+pub fn parse_tcp_notsent_lowat(raw: str) -> i32 {
+    let v = try { std.num.parse_i64(raw.trim())? } catch { _ => 0i64 }
+    if v <= 0i64 { 0i32 } else if v > 2_147_483_647i64 { 2_147_483_647i32 } else { v.to_i32() }
+}
+
 pub fn load_site_config() -> SiteConfig needs { std.sys.Env } {
     let ha_str = env_or("ECHO_HA_CONNECTIONS", "4")
     let ha_u64 = try { std.num.parse_u64(ha_str.trim())? } catch { _ => 4u64 }
@@ -49,15 +60,14 @@ pub fn load_site_config() -> SiteConfig needs { std.sys.Env } {
     let wd_enabled = env_or("ECHO_WATCHDOG", "0") == "1"
     let use_uring = env_or("ECHO_IO_URING", "0") == "1"
     let tcp_quickack = env_or("ECHO_TCP_QUICKACK", "0") == "1"
-    let coalesce_str = env_or("ECHO_COALESCE_BYTES", "12288")
-    let coalesce_u64 = try { std.num.parse_u64(coalesce_str.trim())? } catch { _ => 12_288u64 }
-    let coalesce_bytes = if coalesce_u64 < 1024u64 { 1024u64 } else { coalesce_u64 }
+    let coalesce_bytes = parse_coalesce_bytes(env_or("ECHO_COALESCE_BYTES", "12288"))
     let busy_str = env_or("ECHO_SO_BUSY_POLL", "0")
     let busy_poll = (try { std.num.parse_i64(busy_str.trim())? } catch { _ => 0i64 }).to_i32()
     let sndbuf_str = env_or("ECHO_SNDBUF", "0")
     let so_sndbuf = (try { std.num.parse_i64(sndbuf_str.trim())? } catch { _ => 0i64 }).to_i32()
     let rcvbuf_str = env_or("ECHO_RCVBUF", "0")
     let so_rcvbuf = (try { std.num.parse_i64(rcvbuf_str.trim())? } catch { _ => 0i64 }).to_i32()
+    let tcp_notsent_lowat = parse_tcp_notsent_lowat(env_or("ECHO_TCP_NOTSENT_LOWAT", "0"))
     SiteConfig {
         listen_addr: env_or("ECHO_SITE_ADDR", ":8081"),
         unix_socket: env_or("ECHO_SITE_UNIX_SOCKET", "/data/local/echo-site.sock"),
@@ -82,6 +92,7 @@ pub fn load_site_config() -> SiteConfig needs { std.sys.Env } {
         so_busy_poll_us: busy_poll,
         so_sndbuf,
         so_rcvbuf,
+        tcp_notsent_lowat,
         token_file: "",
         ha_connections: ha_clamped,
         ai_addr: env_or("ECHO_AI_ADDR", "127.0.0.1:8082"),
@@ -691,10 +702,15 @@ pub fn load_or_create_operator_token(path: str) -> str needs { std.sys.Fs, std.s
     token
 }
 
-pub fn record_presence_inner(mut inner: SiteInner, ip: str, ua: str, now_ns: i64) {
-    if synthetic_visitor_ua(ua) { return }
+/// Records presence for a caller that already verified `!synthetic_visitor_ua(ua)`.
+pub fn record_presence_human_inner(mut inner: SiteInner, ip: str, ua: str, now_ns: i64) {
     let id = visitor_id_hex(ip, ua)
     inner.active_visitors.insert(id, now_ns)
+}
+
+pub fn record_presence_inner(mut inner: SiteInner, ip: str, ua: str, now_ns: i64) {
+    if synthetic_visitor_ua(ua) { return }
+    record_presence_human_inner(mut inner, ip, ua, now_ns)
 }
 
 pub fn remove_presence_inner(mut inner: SiteInner, ip: str, ua: str) {
@@ -703,8 +719,8 @@ pub fn remove_presence_inner(mut inner: SiteInner, ip: str, ua: str) {
     let _ = inner.active_visitors.remove(id)
 }
 
-pub fn record_visit_inner(mut inner: SiteInner, ip: str, ua: str, now_ns: i64) {
-    if synthetic_visitor_ua(ua) { return }
+/// Records a visit for a caller that already verified `!synthetic_visitor_ua(ua)`.
+pub fn record_visit_human_inner(mut inner: SiteInner, ip: str, ua: str, now_ns: i64) {
     let id = visitor_id_hex(ip, ua)
     inner.active_visitors.insert(id.clone(), now_ns)
     inner.visits.total_visits += 1u64
@@ -747,6 +763,11 @@ pub fn record_visit_inner(mut inner: SiteInner, ip: str, ua: str, now_ns: i64) {
     }
     inner.visits.recent = next_recent
     inner.visits.dirty = true
+}
+
+pub fn record_visit_inner(mut inner: SiteInner, ip: str, ua: str, now_ns: i64) {
+    if synthetic_visitor_ua(ua) { return }
+    record_visit_human_inner(mut inner, ip, ua, now_ns)
 }
 
 /// Deferred 90s expiry sweep + peak active visitors update (`SITE_CONTRACT.md` §3.4).

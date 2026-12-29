@@ -564,9 +564,12 @@ pub fn run_http_listener(move args: HttpListenerArgs) needs { std.sys.Net, std.s
 
     let label = if args.is_metrics { "metrics" } else { "http" }
     std.sys.Stdio.eprintln("blood-biscuit: ${label} listening on ${args.addr}")
+    let (tcp_qa, busy_us, sndbuf, rcvbuf, notsent_lowat) = std.sync.Shared.with(args.site.cfg, { c =>
+        (c.tcp_quickack, c.so_busy_poll_us, c.so_sndbuf, c.so_rcvbuf, c.tcp_notsent_lowat)
+    })
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(64u64)
 
     while !args.site.is_shutdown() {
-        let evs: Vec<std.sys.PollEvent> = []
         let n_ev = try { std.sys.Poll.wait(mut poller, mut evs, .Some(50_000_000u64))? } catch { _ => break }
         let wake_fired = false
         let now_mono = std.sys.Clock.now()
@@ -585,10 +588,7 @@ pub fn run_http_listener(move args: HttpListenerArgs) needs { std.sys.Net, std.s
                             break
                         }
                         let _ = try std.sys.Net.set_nonblocking(client_fd, true)
-                        let (tcp_qa, busy_us, sndbuf, rcvbuf) = std.sync.Shared.with(args.site.cfg, { c =>
-                            (c.tcp_quickack, c.so_busy_poll_us, c.so_sndbuf, c.so_rcvbuf)
-                        })
-                        sys_apply_tcp_tuning(client_fd, tcp_qa, busy_us, sndbuf, rcvbuf)
+                        sys_apply_tcp_tuning(client_fd, tcp_qa, busy_us, sndbuf, rcvbuf, notsent_lowat)
                         let peer_ip = match try std.os.peer_addr(client_fd) {
                             .Ok(v) => {
                                 let b0 = (v >> 24) & 0xffu32

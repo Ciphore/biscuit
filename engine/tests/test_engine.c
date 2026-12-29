@@ -162,11 +162,151 @@ static void test_fp16_and_dequant(void) {
     printf("PASS: test_fp16_and_dequant\n");
 }
 
+static void test_quant_lut_gelu_attn_parity(void) {
+    /* 1. Bit-exact parity for quant_act_q8 / quant_act_q5 (including .5 ties, zeros, extreme signs) */
+    const int nb = 16;
+    const int K = nb * 32;
+    float x[512];
+    for (int i = 0; i < K; i++) x[i] = rng_f32() * 4.0f;
+    /* Block 0: all zeros */
+    for (int j = 0; j < 32; j++) x[j] = (j & 1) ? -0.0f : 0.0f;
+    /* Block 1: exact half-way ties for Q8 (amax=127, d=1 -> values .5, 1.5, 2.5, -1.5, -2.5, -127, 127) */
+    for (int j = 0; j < 32; j++) x[32 + j] = 0.0f;
+    x[32 + 0] = 127.0f; x[32 + 1] = -127.0f;
+    x[32 + 2] = 0.5f;   x[32 + 3] = 1.5f;   x[32 + 4] = 2.5f;   x[32 + 5] = 3.5f;
+    x[32 + 6] = -0.5f;  x[32 + 7] = -1.5f;  x[32 + 8] = -2.5f;  x[32 + 9] = -3.5f;
+    /* Block 2: exact half-way ties for Q5 (amax=31, d=1) */
+    for (int j = 0; j < 32; j++) x[64 + j] = 0.0f;
+    x[64 + 0] = 31.0f;  x[64 + 1] = -31.0f;
+    x[64 + 2] = 0.5f;   x[64 + 3] = 1.5f;   x[64 + 4] = -0.5f;  x[64 + 5] = -1.5f;
+    /* Block 3: extreme small subnormal / huge values */
+    for (int j = 0; j < 32; j++) x[96 + j] = (j % 2 == 0 ? 1.0f : -1.0f) * (j < 16 ? 1e-6f : 1e3f);
+
+    act_q8_0_t q8[16], q5[16];
+    quant_act_q8(x, q8, K);
+    quant_act_q5(x, q5, K);
+    for (int b = 0; b < nb; b++) {
+        const float *xb = x + b * 32;
+        float amax = 0.0f;
+        for (int j = 0; j < 32; j++) { float a = fabsf(xb[j]); if (a > amax) amax = a; }
+        float d8 = amax > 0.0f ? amax / 127.0f : 0.0f;
+        float id8 = d8 > 0.0f ? 1.0f / d8 : 0.0f;
+        float d5 = amax > 0.0f ? amax / 31.0f : 0.0f;
+        float id5 = d5 > 0.0f ? 1.0f / d5 : 0.0f;
+        assert(q8[b].d == d8);
+        assert(q5[b].d == d5);
+        for (int j = 0; j < 32; j++) {
+            int r8 = (int)lrintf(xb[j] * id8); if (r8 > 127) r8 = 127; if (r8 < -127) r8 = -127;
+            int r5 = (int)lrintf(xb[j] * id5); if (r5 > 31) r5 = 31; if (r5 < -31) r5 = -31;
+            if (q8[b].qs[j] != (int8_t)r8) {
+                fprintf(stderr, "FAIL quant_act_q8 b=%d j=%d: got %d expected %d\n", b, j, q8[b].qs[j], r8);
+                exit(1);
+            }
+            if (q5[b].qs[j] != (int8_t)r5) {
+                fprintf(stderr, "FAIL quant_act_q5 b=%d j=%d: got %d expected %d\n", b, j, q5[b].qs[j], r5);
+                exit(1);
+            }
+        }
+    }
+
+    /* 2. Bit-exact parity for build_lut16 / build_lut8 including worst-case +/-127 and +/-31 */
+    for (int j = 0; j < 32; j++) {
+        q8[15].qs[j] = (int8_t)((j & 1) ? -127 : 127);
+        q5[15].qs[j] = (int8_t)((j & 1) ? -31 : 31);
+        q8[14].qs[j] = -127;
+        q5[14].qs[j] = -31;
+    }
+    lut16_t l16[16 * 8];
+    lut8_t  l8[16 * 8];
+    int32_t bsum16[16], bsum8[16];
+    build_lut16(q8, l16, bsum16, nb);
+    build_lut8(q5, l8, bsum8, nb);
+    for (int b = 0; b < nb; b++) {
+        int32_t ref_s16 = 0, ref_s8 = 0;
+        for (int g = 0; g < 8; g++) {
+            int16_t a0 = q8[b].qs[g * 4 + 0], a1 = q8[b].qs[g * 4 + 1], a2 = q8[b].qs[g * 4 + 2], a3 = q8[b].qs[g * 4 + 3];
+            ref_s16 += a0 + a1 + a2 + a3;
+            int8_t c0 = q5[b].qs[g * 4 + 0], c1 = q5[b].qs[g * 4 + 1], c2 = q5[b].qs[g * 4 + 2], c3 = q5[b].qs[g * 4 + 3];
+            ref_s8 += c0 + c1 + c2 + c3;
+            for (int m = 0; m < 16; m++) {
+                uint16_t u = (uint16_t)((m & 1 ? a0 : 0) + (m & 2 ? a1 : 0) + (m & 4 ? a2 : 0) + (m & 8 ? a3 : 0));
+                assert(l16[b * 8 + g].lo[m] == (uint8_t)(u & 0xFFu));
+                assert(l16[b * 8 + g].hi[m] == (uint8_t)(u >> 8));
+                int8_t v = (int8_t)((m & 1 ? c0 : 0) + (m & 2 ? c1 : 0) + (m & 4 ? c2 : 0) + (m & 8 ? c3 : 0));
+                assert(l8[b * 8 + g].v[m] == v);
+            }
+        }
+        assert(bsum16[b] == ref_s16);
+        assert(bsum8[b] == ref_s8);
+    }
+
+    /* 3. Fast NEON vec_gelu_tanh_mul accuracy across [-10, 10] + saturation extremes */
+    const int GN = 2051; /* intentionally odd to cover 8, 4, and scalar tail */
+    float gate[2051], up[2051], gout[2051];
+    for (int i = 0; i < GN; i++) {
+        gate[i] = -10.0f + 20.0f * ((float)i / (float)(GN - 1));
+        up[i] = 1.0f;
+    }
+    gate[0] = -1000.0f; gate[1] = -50.0f; gate[2] = -0.0f; gate[3] = 50.0f; gate[4] = 1000.0f;
+    gate[2049] = -8.0f; gate[2050] = 8.0f;
+    vec_gelu_tanh_mul(gout, gate, up, GN);
+    float max_gelu_err = 0.0f;
+    for (int i = 0; i < GN; i++) {
+        float z = gate[i];
+        float inner = 0.7978845608028654f * (z + 0.044715f * z * z * z);
+        float ref = 0.5f * z * (1.0f + tanhf(inner));
+        float err = fabsf(gout[i] - ref);
+        if (err > max_gelu_err) max_gelu_err = err;
+        assert_close(gout[i], ref, 1e-5f, "vec_gelu_tanh_mul");
+    }
+    assert(gout[0] == 0.0f);
+    assert(gout[4] == 1000.0f);
+
+    /* 4. 4-head tiled online-softmax vec_attn_mqa_layer parity (wrapped ring buffer + odd head count) */
+    {
+        const int NH = 5, HD = 64, CAP = 32, WIN = 28, POS = 177;
+        float q[5 * 64], ao[5 * 64], ao_ref[5 * 64], sc[64];
+        uint16_t kc[32 * 64], vc[32 * 64];
+        for (int i = 0; i < NH * HD; i++) q[i] = rng_f32() * 1.5f;
+        for (int i = 0; i < CAP * HD; i++) {
+            kc[i] = bsct_f32_to_f16(rng_f32() * 0.8f);
+            vc[i] = bsct_f32_to_f16(rng_f32() * 0.8f);
+        }
+        float scale = 1.0f / sqrtf((float)HD);
+        vec_attn_mqa_layer(ao, q, kc, vc, NH, HD, POS, WIN, CAP, scale, sc);
+        int start = POS - WIN + 1;
+        for (int h = 0; h < NH; h++) {
+            float mx = -INFINITY, sarr[64];
+            for (int t = start; t <= POS; t++) {
+                int sl = t % CAP;
+                float d = 0.0f;
+                for (int j = 0; j < HD; j++) d += q[h * HD + j] * bsct_f16_to_f32(kc[sl * HD + j]);
+                d *= scale;
+                sarr[t - start] = d;
+                if (d > mx) mx = d;
+            }
+            float se = 0.0f;
+            for (int idx = 0; idx < WIN; idx++) { sarr[idx] = expf(sarr[idx] - mx); se += sarr[idx]; }
+            for (int j = 0; j < HD; j++) {
+                float acc = 0.0f;
+                for (int idx = 0; idx < WIN; idx++) {
+                    int sl = (start + idx) % CAP;
+                    acc += (sarr[idx] / se) * bsct_f16_to_f32(vc[sl * HD + j]);
+                }
+                ao_ref[h * HD + j] = acc;
+                assert_close(ao[h * HD + j], ao_ref[h * HD + j], 1e-5f, "vec_attn_mqa_layer");
+            }
+        }
+    }
+
+    printf("PASS: test_quant_lut_gelu_attn_parity (bit-exact quant+LUT, gelu max_err=%.3e, MQA4 wrapped OK)\n", max_gelu_err);
+}
+
 static void test_gemv_parity(void) {
-    int dims[][2] = {{16, 128}, {48, 640}, {64, 1024}, {32, 2048}};
+    int dims[][2] = {{16, 128}, {48, 640}, {64, 1024}, {32, 2048}, {6, 128}, {2, 256}};
     float max_err_all = 0.0f;
 
-    for (int di = 0; di < 4; di++) {
+    for (int di = 0; di < 6; di++) {
         int N = dims[di][0], K = dims[di][1];
         int nb = K / 32;
         float *W = (float *)malloc((size_t)N * K * 4);
@@ -180,11 +320,11 @@ static void test_gemv_parity(void) {
         for (int i = 0; i < N * K; i++) W[i] = rng_f32();
         for (int i = 0; i < K; i++) x[i] = rng_f32() * 3.0f;
 
-        uint8_t *wq4 = (uint8_t *)malloc(bsct_matrix_bytes(BSCT_QUANT_Q4_0_TILE, (uint32_t)N, (uint32_t)K));
-        uint8_t *wi2 = (uint8_t *)malloc(bsct_matrix_bytes(BSCT_QUANT_I2_TILE, (uint32_t)N, (uint32_t)K));
+        uint8_t *wq4 = (N % 16 == 0) ? (uint8_t *)malloc(bsct_matrix_bytes(BSCT_QUANT_Q4_0_TILE, (uint32_t)N, (uint32_t)K)) : NULL;
+        uint8_t *wi2 = (N % 16 == 0) ? (uint8_t *)malloc(bsct_matrix_bytes(BSCT_QUANT_I2_TILE, (uint32_t)N, (uint32_t)K)) : NULL;
         block_q8_0_t *wq8 = (block_q8_0_t *)malloc(bsct_matrix_bytes(BSCT_QUANT_Q8_0_ROW, (uint32_t)N, (uint32_t)K));
-        pack_q4_tile(W, wq4, N, K);
-        pack_i2_tile(W, wi2, N, K);
+        if (wq4) pack_q4_tile(W, wq4, N, K);
+        if (wi2) pack_i2_tile(W, wi2, N, K);
         pack_q8_row(W, wq8, N, K);
 
         act_q8_0_t *xq8 = (act_q8_0_t *)malloc((size_t)nb * sizeof(act_q8_0_t));
@@ -202,48 +342,66 @@ static void test_gemv_parity(void) {
         biscuit_pool_t pool;
         assert(pool_init(&pool, 3) == 0);
         pool_begin_burst(&pool);
-        pool_dispatch(&pool, KERNEL_Q4_TBL_NVZ, wq4, xq8, l16, NULL, bs8, y_q4_nvz, N, K);
-        pool_dispatch(&pool, KERNEL_Q4_TBL_S8,  wq4, xq5, NULL, l8, bs5, y_q4_s8,  N, K);
-        pool_dispatch(&pool, KERNEL_I2_TBL_NVZ, wi2, xq8, l16, NULL, NULL, y_i2_nvz, N, K);
-        pool_dispatch(&pool, KERNEL_I2_TBL_S8,  wi2, xq5, NULL, l8, NULL, y_i2_s8,  N, K);
+        if (wq4) {
+            pool_dispatch(&pool, KERNEL_Q4_TBL_NVZ, wq4, xq8, l16, NULL, bs8, y_q4_nvz, N, K);
+            pool_dispatch(&pool, KERNEL_Q4_TBL_S8,  wq4, xq5, NULL, l8, bs5, y_q4_s8,  N, K);
+        }
+        if (wi2) {
+            pool_dispatch(&pool, KERNEL_I2_TBL_NVZ, wi2, xq8, l16, NULL, NULL, y_i2_nvz, N, K);
+            pool_dispatch(&pool, KERNEL_I2_TBL_S8,  wi2, xq5, NULL, l8, NULL, y_i2_s8,  N, K);
+        }
         pool_dispatch(&pool, KERNEL_Q8_SMULL,   wq8, xq8, NULL, NULL, NULL, y_q8, N, K);
         pool_end_burst(&pool);
         /* Verify clean sleep/wake cycle across bursts */
-        usleep(5000);
-        pool_begin_burst(&pool);
-        pool_dispatch(&pool, KERNEL_I2_TBL_S8,  wi2, xq5, NULL, l8, NULL, y_i2_s8, N, K);
-        pool_end_burst(&pool);
+        if (wi2) {
+            usleep(5000);
+            pool_begin_burst(&pool);
+            pool_dispatch(&pool, KERNEL_I2_TBL_S8,  wi2, xq5, NULL, l8, NULL, y_i2_s8, N, K);
+            pool_end_burst(&pool);
+        }
         pool_destroy(&pool);
 
         /* Verify exact match against dequantized weight * quantized activation FP32 reference (< 1e-4) */
         for (int r = 0; r < N; r++) {
-            float ref_q4_8 = 0, ref_q4_5 = 0, ref_i2_8 = 0, ref_i2_5 = 0, ref_q8 = 0;
-            bsct_dequant_q4_tile_row(wq4, (uint32_t)r, (uint32_t)K, row_dq);
-            for (int k = 0; k < K; k++) {
-                ref_q4_8 += row_dq[k] * (xq8[k/32].d * (float)xq8[k/32].qs[k%32]);
-                ref_q4_5 += row_dq[k] * (xq5[k/32].d * (float)xq5[k/32].qs[k%32]);
+            float tol = 5e-5f * sqrtf((float)K);
+            if (wq4) {
+                float ref_q4_8 = 0, ref_q4_5 = 0;
+                bsct_dequant_q4_tile_row(wq4, (uint32_t)r, (uint32_t)K, row_dq);
+                for (int k = 0; k < K; k++) {
+                    ref_q4_8 += row_dq[k] * (xq8[k/32].d * (float)xq8[k/32].qs[k%32]);
+                    ref_q4_5 += row_dq[k] * (xq5[k/32].d * (float)xq5[k/32].qs[k%32]);
+                }
+                assert_close(y_q4_nvz[r], ref_q4_8, tol, "gemv_q4_tbl_nvz");
+                assert_close(y_q4_s8[r],  ref_q4_5, tol, "gemv_q4_tbl_s8");
+                float e0 = fabsf(y_q4_nvz[r] - ref_q4_8); if (e0 > max_err_all) max_err_all = e0;
+                float e1 = fabsf(y_q4_s8[r]  - ref_q4_5); if (e1 > max_err_all) max_err_all = e1;
             }
-            bsct_dequant_i2_tile_row(wi2, (uint32_t)r, (uint32_t)K, row_dq);
-            for (int k = 0; k < K; k++) {
-                ref_i2_8 += row_dq[k] * (xq8[k/32].d * (float)xq8[k/32].qs[k%32]);
-                ref_i2_5 += row_dq[k] * (xq5[k/32].d * (float)xq5[k/32].qs[k%32]);
+            if (wi2) {
+                float ref_i2_8 = 0, ref_i2_5 = 0;
+                bsct_dequant_i2_tile_row(wi2, (uint32_t)r, (uint32_t)K, row_dq);
+                for (int k = 0; k < K; k++) {
+                    ref_i2_8 += row_dq[k] * (xq8[k/32].d * (float)xq8[k/32].qs[k%32]);
+                    ref_i2_5 += row_dq[k] * (xq5[k/32].d * (float)xq5[k/32].qs[k%32]);
+                }
+                assert_close(y_i2_nvz[r], ref_i2_8, tol, "gemv_i2_tbl_nvz");
+                assert_close(y_i2_s8[r],  ref_i2_5, tol, "gemv_i2_tbl_s8");
+                float e2 = fabsf(y_i2_nvz[r] - ref_i2_8); if (e2 > max_err_all) max_err_all = e2;
+                float e3 = fabsf(y_i2_s8[r]  - ref_i2_5); if (e3 > max_err_all) max_err_all = e3;
             }
+            float ref_q8 = 0;
             bsct_dequant_q8_row((const uint8_t *)wq8, (uint32_t)r, (uint32_t)K, row_dq);
             for (int k = 0; k < K; k++) {
                 ref_q8 += row_dq[k] * (xq8[k/32].d * (float)xq8[k/32].qs[k%32]);
             }
-            float tol = 5e-5f * sqrtf((float)K);
-            assert_close(y_q4_nvz[r], ref_q4_8, tol, "gemv_q4_tbl_nvz");
-            assert_close(y_q4_s8[r],  ref_q4_5, tol, "gemv_q4_tbl_s8");
-            assert_close(y_i2_nvz[r], ref_i2_8, tol, "gemv_i2_tbl_nvz");
-            assert_close(y_i2_s8[r],  ref_i2_5, tol, "gemv_i2_tbl_s8");
-            assert_close(y_q8[r],     ref_q8,   tol, "gemv_q8_smull");
-            float e0 = fabsf(y_q4_nvz[r] - ref_q4_8); if (e0 > max_err_all) max_err_all = e0;
-            float e1 = fabsf(y_q4_s8[r]  - ref_q4_5); if (e1 > max_err_all) max_err_all = e1;
-            float e2 = fabsf(y_i2_nvz[r] - ref_i2_8); if (e2 > max_err_all) max_err_all = e2;
-            float e3 = fabsf(y_i2_s8[r]  - ref_i2_5); if (e3 > max_err_all) max_err_all = e3;
-            float e4 = fabsf(y_q8[r]     - ref_q8);   if (e4 > max_err_all) max_err_all = e4;
+            assert_close(y_q8[r], ref_q8, tol, "gemv_q8_smull");
+            float e4 = fabsf(y_q8[r] - ref_q8); if (e4 > max_err_all) max_err_all = e4;
         }
+        /* Also test odd 1-row tail of gemv_q8_smull directly */
+        gemv_q8_smull(wq8, xq8, y_q8, 0, 1, K);
+        float ref_r0 = 0.0f;
+        bsct_dequant_q8_row((const uint8_t *)wq8, 0u, (uint32_t)K, row_dq);
+        for (int k = 0; k < K; k++) ref_r0 += row_dq[k] * (xq8[k/32].d * (float)xq8[k/32].qs[k%32]);
+        assert_close(y_q8[0], ref_r0, 5e-5f * sqrtf((float)K), "gemv_q8_smull_tail1");
         free(W); free(x); free(row_dq);
         free(y_q4_nvz); free(y_q4_s8); free(y_i2_nvz); free(y_i2_s8); free(y_q8);
         free(wq4); free(wi2); free(wq8);
@@ -917,6 +1075,7 @@ int main(void) {
     const char *tmp = "/tmp/biscuit-unit-test.bsct";
     build_test_bsct(tmp, 1);
     test_fp16_and_dequant();
+    test_quant_lut_gelu_attn_parity();
     test_gemv_parity();
     test_tokenizer_and_fsm(tmp);
     test_tools_and_mock_http();

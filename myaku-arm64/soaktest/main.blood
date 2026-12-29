@@ -1,0 +1,189 @@
+/// Deterministic fast-forward soak test for Myaku's fiber stack pool ring-march leak.
+///
+/// Uses 100% public APIs: spawns concurrent bursts of fibers across the 64 KiB and 256 KiB
+/// stack classes, calls `std.sys.Poll.open()` + cancellable `wait()` inside a `scope` to
+/// trigger the real `task_queue_aim()` -> `fiber_stack_pin()` (`NAMED_FOR_GOOD`) path with
+/// zero OS file descriptors, mixes in `myaku.broadcast` + `myaku.Select` and unpinned churn,
+/// and prints RSS + stack pool telemetry every second.
+///
+/// For rapid Echo Dot A/B verification, `scratch/myaku-arm64/soak-ws` overrides only the two
+/// timer constants (`FIBER_KEEP_NS = 2 ms`, `FIBER_UNUSED_NS = 5 ms`: 6,000x faster than the
+/// 30 s default) identically for both pre-fix and post-fix builds.
+///
+/// Run with:
+///   BLOOD_TASKS=fibers BLOOD_FIBER_WORKERS=4 ./myaku-soaktest-arm64 [SECONDS]
+namespace soaktest
+
+fn say(msg: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out_or_broken_pipe(msg)
+}
+
+fn atomic_add(cell: std.sync.Shared<std.sync.Atomic<u64>>, by: u64) {
+    let _ = std.sync.Shared.with(cell) { a => a.fetch_add(by, std.sync.Ordering.Relaxed) }
+}
+
+fn atomic_get(cell: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with(cell) { a => a.load(std.sync.Ordering.SeqCst) }
+}
+
+fn stack_stats() -> (u64, u64, u64, u64) {
+    let st = std.tasks.runtime_stats()
+    let mapped: u64 = 0
+    let unused: u64 = 0
+    for s in st.stacks {
+        mapped += s.mapped
+        unused += s.unused
+    }
+    let sw: u64 = 0
+    let sl: u64 = 0
+    for sc in st.schedulers {
+        sw += sc.switches
+        sl += sc.steals
+    }
+    (mapped, unused, sw, sl)
+}
+
+/// Calls `std.sys.Poll.open()` + a cancellable 1 ms wait with 0 fds inside a `scope`,
+/// which runs `system_wait_cancellable` -> `task_queue_aim` -> `fiber_stack_pin()`
+/// (`NAMED_FOR_GOOD`) without consuming any OS file descriptors.
+fn pin_via_task_queue() needs { std.sys.Poll } {
+    match (try std.sys.Poll.open()) {
+        .Ok(p) => {
+            let evs: Vec<std.sys.PollEvent> = []
+            let _ = try std.sys.Poll.wait(mut p, mut evs, .Some(1_000_000u64))
+            let _ = try std.sys.Poll.close(mut p)
+        },
+        .Err(_) => (),
+    }
+}
+
+fn run_burst_worker(
+    kib: u64,
+    pin: bool,
+    gate: std.sync.Shared<std.sync.Atomic<u32>>,
+    ready: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.tasks.Tasks, std.sys.Poll } {
+    if pin { pin_via_task_queue() }
+    let mine: [u64; 16] = [kib; 16]
+    let _ = std.u64.black_box(mine[0])
+    atomic_add(ready, 1u64)
+    while (std.sync.Shared.with(gate) { a => a.load(std.sync.Ordering.Acquire) }) == 0u32 {
+        let _ = try std.tasks.sleep(std.time.millis(1))
+    }
+}
+
+/// Spawns `count` simultaneous fibers in stack class `kib`, waits until all are alive
+/// (forcing distinct stacks past `FS_HOT`), optionally pins each stack via the real
+/// `task_queue_aim()` path, then releases them together into `FG_POOLS[class]`.
+fn burst_class(kib: u64, count: u64, pin: bool) needs { std.tasks.Tasks, std.sys.Poll } {
+    let gate = std.sync.Shared.new_atomic<u32>(0u32)
+    let ready = std.sync.Shared.new_atomic<u64>(0u64)
+    std.tasks.with_fork_stack(kib) {
+        scope {
+            let handles = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0u64..count {
+                handles.push_linear(fork { run_burst_worker(kib, pin, gate, ready) })
+            }
+            while atomic_get(ready) < count {
+                let _ = try std.tasks.sleep(std.time.millis(1))
+            }
+            std.sync.Shared.with(gate) { a => a.store(1u32, std.sync.Ordering.Release) }
+            handles.drain_with { move h => h.join_ok() }
+        }
+    }
+    std.sync.Shared.release_atomic<u32>(move gate)
+    std.sync.Shared.release_atomic<u64>(move ready)
+}
+
+fn run_sub_one(tx: myaku.broadcast.Sender<u64>, rounds: u64) needs { std.sys.Poll } {
+    let rx = tx.subscribe()
+    let sel = myaku.Select.new()
+    let arm = rx.arm(mut sel)
+    let tick = sel.timer()
+    for _ in 0u64..rounds {
+        sel.set_timer(tick, std.sync.wait_clock_ns() + 200_000_000u64)
+        let hit = sel.wait() catch { std.tasks.Cancelled { .. } => tick }
+        if hit == arm {
+            loop {
+                let item = rx.try_recv() catch {
+                    myaku.Lagged { .. } => .None,
+                    myaku.Closed { .. } => break,
+                }
+                if item is .None { break }
+            }
+        }
+    }
+    myaku.Select.close(move sel)
+    rx.close()
+}
+
+/// Exercises `myaku.broadcast` + `myaku.Select` with concurrent subscribers.
+fn exercise_broadcast_select(rounds: u64) needs { std.tasks.Tasks, std.sys.Poll } {
+    let tx = myaku.broadcast.new<u64>(16)
+    scope {
+        let handles = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0u64..16u64 {
+            handles.push_linear(fork { run_sub_one(tx, rounds) })
+        }
+        let _ = try std.tasks.sleep(std.time.millis(2))
+        for i in 1u64..(rounds + 1u64) {
+            let _ = try tx.send(i)
+            std.tasks.fiber_yield()
+        }
+        handles.drain_with { move h => h.join_ok() }
+    }
+    tx.close()
+}
+
+fn rss_kib_now() -> u64 {
+    (std.perf.rss_bytes() ?? 0u64) / 1024u64
+}
+
+fn report(tag: str, t0_ns: u64) needs { std.sys.Stdio } {
+    let t_ms = (std.sync.wait_clock_ns() - t0_ns) / 1_000_000u64
+    let rss = rss_kib_now()
+    let (mapped, unused, sw, sl) = stack_stats()
+    say("$tag t_ms=$t_ms rss_kib=$rss mapped=$mapped unused=$unused switches=$sw steals=$sl\n")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let secs: u64 = if args.len() > 0 { std.num.parse_u64(args[0]) ?? 15u64 } else { 15u64 }
+        let is_fibers = std.tasks.layer() is std.tasks.TaskLayer.Fibers
+        if !is_fibers {
+            say("soaktest: run with BLOOD_TASKS=fibers BLOOD_FIBER_WORKERS=4\n")
+            return 2
+        }
+        let t0 = std.sync.wait_clock_ns()
+        let workers = scope { std.tasks.schedulers() }
+        say("myaku-soaktest: secs=$secs workers=$workers\n")
+        scope {
+            // Populate both 64 KiB and 256 KiB shared pools well past 4 * 256 hot stacks
+            // using the real task_queue_aim() -> fiber_stack_pin() path.
+            exercise_broadcast_select(4u64)
+            burst_class(64u64, 2_200u64, true)
+            burst_class(256u64, 2_200u64, true)
+            // Let initial trim/shrink settle before capturing warmup baseline.
+            let _ = try std.tasks.sleep(std.time.millis(250))
+            let rss_base = rss_kib_now()
+            report("baseline", t0)
+            let rss_end = rss_base
+            for s in 1u64..(secs + 1u64) {
+                for _ in 0u64..10u64 {
+                    let _ = try std.tasks.sleep(std.time.millis(95))
+                    burst_class(64u64, 32u64, false)
+                    burst_class(256u64, 32u64, false)
+                }
+                if s % 3u64 == 0u64 {
+                    exercise_broadcast_select(2u64)
+                }
+                rss_end = rss_kib_now()
+                report("sample", t0)
+            }
+            let delta: i64 = rss_end.to_i64() - rss_base.to_i64()
+            say("SOAK_BASELINE_KIB=$rss_base SOAK_END_KIB=$rss_end SOAK_DELTA_KIB=$delta\n")
+        }
+        0
+    }
+}

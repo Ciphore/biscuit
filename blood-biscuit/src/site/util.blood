@@ -113,33 +113,63 @@ pub fn accepts_encoding(header_val: str, target: str) -> bool {
     false
 }
 
-/// Exact 21-marker synthetic / bot user-agent filter (`SITE_CONTRACT.md` §3.1).
+@inline(always)
+priv fn ascii_match_at_ci(hay: str, pos: u64, needle_low: str) -> bool {
+    if pos + needle_low.len > hay.len { return false }
+    let j: u64 = 1u64
+    while j < needle_low.len {
+        if std.text.ascii_lower(hay.byte(pos + j)) != needle_low.byte(j) { return false }
+        j += 1u64
+    }
+    true
+}
+
+/// Exact 22-marker synthetic / bot user-agent filter (`SITE_CONTRACT.md` §3.1), single-pass
+/// zero-allocation byte-dispatch scanner (1 scan over `ua` instead of 22 substring passes).
 pub fn synthetic_visitor_ua(ua: str) -> bool {
-    if ua.len == 0u64 { return true }
-    let low = ascii_lower_str(ua.trim())
-    if low.len == 0u64 { return true }
-    low.contains("apachebench")
-        || low.contains("curl")
-        || low.contains("wget")
-        || low.contains("httpie")
-        || low.contains("python-requests")
-        || low.contains("go-http-client")
-        || low.contains("postman")
-        || low.contains("insomnia")
-        || low.contains("headless")
-        || low.contains("bot")
-        || low.contains("spider")
-        || low.contains("crawler")
-        || low.contains("crawling")
-        || low.contains("wrk")
-        || low.contains("vegeta")
-        || low.contains("k6")
-        || low.contains("hey")
-        || low.contains("ab/")
-        || low.contains("artillery")
-        || low.contains("siege")
-        || low.contains("httperf")
-        || low.contains("biscuit-bench")
+    let trimmed = ua.trim()
+    let len = trimmed.len
+    if len == 0u64 { return true }
+    let i: u64 = 0u64
+    while i < len {
+        let c = std.text.ascii_lower(trimmed.byte(i))
+        if c == 97u8 { // 'a'
+            if ascii_match_at_ci(trimmed, i, "ab/")
+                || ascii_match_at_ci(trimmed, i, "apachebench")
+                || ascii_match_at_ci(trimmed, i, "artillery") { return true }
+        } else if c == 98u8 { // 'b'
+            if ascii_match_at_ci(trimmed, i, "bot")
+                || ascii_match_at_ci(trimmed, i, "biscuit-bench") { return true }
+        } else if c == 99u8 { // 'c'
+            if ascii_match_at_ci(trimmed, i, "curl")
+                || ascii_match_at_ci(trimmed, i, "crawler")
+                || ascii_match_at_ci(trimmed, i, "crawling") { return true }
+        } else if c == 103u8 { // 'g'
+            if ascii_match_at_ci(trimmed, i, "go-http-client") { return true }
+        } else if c == 104u8 { // 'h'
+            if ascii_match_at_ci(trimmed, i, "hey")
+                || ascii_match_at_ci(trimmed, i, "httpie")
+                || ascii_match_at_ci(trimmed, i, "httperf")
+                || ascii_match_at_ci(trimmed, i, "headless") { return true }
+        } else if c == 105u8 { // 'i'
+            if ascii_match_at_ci(trimmed, i, "insomnia") { return true }
+        } else if c == 107u8 { // 'k'
+            if ascii_match_at_ci(trimmed, i, "k6") { return true }
+        } else if c == 112u8 { // 'p'
+            if ascii_match_at_ci(trimmed, i, "postman")
+                || ascii_match_at_ci(trimmed, i, "python-requests") { return true }
+        } else if c == 115u8 { // 's'
+            if ascii_match_at_ci(trimmed, i, "siege")
+                || ascii_match_at_ci(trimmed, i, "spider") { return true }
+        } else if c == 118u8 { // 'v'
+            if ascii_match_at_ci(trimmed, i, "vegeta") { return true }
+        } else if c == 119u8 { // 'w'
+            if ascii_match_at_ci(trimmed, i, "wrk")
+                || ascii_match_at_ci(trimmed, i, "wget") { return true }
+        }
+        i += 1u64
+    }
+    false
 }
 
 /// Splits `host:port` or `[ipv6]:port` returning just the host (without brackets).

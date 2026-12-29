@@ -2067,7 +2067,8 @@ details.rejected-drawer[data-expanded="true"] > .details-collapse .details-body{
 
     <div class="shootout-footnote">
       <span>Shorter bars win on CPU/req &amp; RSS; longer wins on paired avg req/s (all multipliers vs. patched Go 1.27.4).</span>
-      <span>3-min 1,000 req/s live soak: 180,000/180,000 OK · 0.082 ms/req · 3.2 MiB flat RSS · 7.5% total CPU.</span>
+      <span>3-min 1,000 req/s soak (v4.1): 180,000/180,000 OK · 0.082 ms/req · 3.2 MiB RSS · 7.5% CPU.</span>
+      <span><b>Blood v4.3 PGO</b> (post-shootout /healthz 1,536c): <b>0.0391 ms/req</b> (<b>8.2×</b> vs Go / <b>2.1×</b> vs Rust) · <b>27.9k cyc/req</b> @ 2,048c · <b>3.58 MiB</b> RSS · <b>7,176 req/s</b> peak (cubic A-B-B-A) · mixed 1k/s 90.4% idle.</span>
     </div>
 
     <details class="rejected-drawer" id="rejectedDrawer" data-expanded="false">
@@ -2082,7 +2083,7 @@ details.rejected-drawer[data-expanded="true"] > .details-collapse .details-body{
               <div class="rejected-item"><strong>1. QUIC / PQC tunnel:</strong> higher packet and crypto overhead on weak Cortex-A53 cores; HTTP/2 won decisively.</div>
               <div class="rejected-item"><strong>2. ChaCha20-only TLS 1.3:</strong> Cloudflare’s tunnel edge rejected the handshake; rolled back immediately.</div>
               <div class="rejected-item"><strong>3. h2c Unix-socket origin:</strong> collapsed traffic to one connection and ran slower and noisier than HTTP/1.1 keep-alive.</div>
-              <div class="rejected-item"><strong>4. TCP BBR without fq:</strong> lost to cubic on this MT6625L Wi-Fi stack in controlled runs.</div>
+              <div class="rejected-item"><strong>4. TCP BBR without fq:</strong> A-B-B-A on pfifo_fast lost to cubic (5,075 vs 5,977 avg req/s, 1,677 vs 660 ms p99) — hrtimer pacing fragments 5 GHz Wi-Fi A-MPDU bursts.</div>
               <div class="rejected-item"><strong>5. fq root qdisc:</strong> extra scheduling overhead without measurable throughput gain; reverted.</div>
               <div class="rejected-item"><strong>6. Wi-Fi IRQ / CPU pinning:</strong> moving IRQ 83 and pinning workers produced no durable CPU reduction.</div>
               <div class="rejected-item"><strong>7. GOGC=800:</strong> exhausted 512 MiB RAM and triggered OOM-kills under burst load; reverted to GOGC=300.</div>
@@ -2265,7 +2266,7 @@ details.rejected-drawer[data-expanded="true"] > .details-collapse .details-body{
 
     <div class="conc-footnote">
       <span>At 500c <b>/api/wait?ms=50</b>: Myaku-ARM64 hit <b>2,207.1 req/s</b> with <b>327.4 ms p99</b> (best p99 vs Go 374.3 ms &amp; Rust 370.1 ms).</span>
-      <span>Native selftest: <b>10,000</b> stackful fibers in <b>20 ms</b> (500k/s) · <b>0</b> LSE insns.</span>
+      <span>Soak leak fixed (25 h eq.): <b>+12,004 KiB → −4,364 KiB</b> flat RSS (55.0 MiB) · selftest <b>6/6</b> (10k fibers, 0 LSE).</span>
     </div>
   </div>
 </section>
@@ -2311,7 +2312,7 @@ details.rejected-drawer[data-expanded="true"] > .details-collapse .details-body{
         <p class="card-note">Progress report updated with major deployments.</p>
       </div>
       <span class="summary-side">
-        <span class="badge">39 milestones</span>
+        <span class="badge">41 milestones</span>
         <svg class="chevron-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
       </span>
     </div>
@@ -2367,15 +2368,17 @@ details.rejected-drawer[data-expanded="true"] > .details-collapse .details-body{
                 <div class="event done"><time>pgo+hpack</time><div><strong>Primed Cloudflare HPACK dynamic table + zero-alloc RX/TX + Hardware PGO</strong><p>Catching Cloudflare origintunneld’s end_stream=false header quirk unlocked primed HPACK dynamic-table responses, slashing TX wire bytes 2.96× (252→85 B/req). Combined with Full-LTO and Cortex-A53 Hardware PGO, Blood v4.1 swept the 18-run A-B-C-C-B-A shootout at 5,842 req/s peak (5,669 avg), 0.042 ms CPU/req, 30.0k cycles/req, and 3.3 MiB RSS, then passed a 3-min 1,000 req/s public soak (180,000/180,000 OK, 7.5% total CPU, 49.1 °C).</p></div></div>
                 <div class="event done"><time>ceiling</time><div><strong>Wi-Fi airtime wall proven, 5 more tweaks rejected, open-sourced</strong><p>Stepped mixed load reached 3,449 ok/s (0 err) at 18.8% CPU and 51.0 °C, proving MT6625L 5 GHz Wi-Fi/SDIO airtime (~1.7–2.0 MiB/s) is the physical wall while 80% of the CPU sits idle. Tested and rejected RPS, 8 HA conns, 15 KiB coalescing, TCP_QUICKACK, and SO_BUSY_POLL. Open-sourced at github.com/Ciphore/biscuit.</p></div></div>
                 <div class="event done"><time>sse+v4.2</time><div><strong>Blood v4.2 zero-stack HTTP/2 + LAN SSE broadcast reactor</strong><p>Added eventfd-backed (&lt;50 µs wakeup) live SSE broadcasting (/api/live) and a single loopback bridge to biscuit-llm-arm64 (/api/ai/stream) with zero stack allocation per spectator. On 500 live 1.4 KB Pulse streams, RSS grew only 4.41→5.45 MiB (+2.14 KB/spectator, 0 extra OS threads, 2,500/2,500 events). Public /healthz parity held 5,789.8 req/s (71,501/71,501 OK, 0.0421 CPU-ms/req, 79.1 B/req TX, 45.9 °C max SoC) with Full-LTO and zero PGO regression.</p></div></div>
-                <div class="event current"><time>myaku</time><div><strong>World-first Myaku-ARM64 port + 5-way concurrency shootout</strong><p>Ported NathanFlurry/myaku (stackful M:N work-stealing fibers) from Linux x86-64 to Cortex-A53 static musl (164 B AAPCS64 switch, tpidr_el0 TLS reload, 16 B epoll_event, SYS_PREADV2/PWRITEV2, and widening fiber_id from 35-bit to 36-bit pages for ARM64 48-bit VAs). Native Echo Dot selftest passed 6/6 (10,000 fibers in 20 ms, 0 TLS/FP faults). At 1,000 clients, Myaku-ARM64 delivered 1,000/1,000 SSE in 13.5 MiB (vs Go 32.7 MiB and Stock Blood stalling at 251/1,000) and 1,910.4 req/s on 200 ms waits in 19.1 MiB (2.5× less RAM than Go’s 48.3 MiB, 2.12× faster than Stock Blood’s 901.6 req/s with 749 errors).</p></div></div>
+                <div class="event done"><time>myaku</time><div><strong>World-first Myaku-ARM64 port + 5-way concurrency shootout</strong><p>Ported NathanFlurry/myaku (stackful M:N work-stealing fibers) from Linux x86-64 to Cortex-A53 static musl (164 B AAPCS64 switch, tpidr_el0 TLS reload, 16 B epoll_event, SYS_PREADV2/PWRITEV2, and widening fiber_id from 35-bit to 36-bit pages for ARM64 48-bit VAs). Native Echo Dot selftest passed 6/6 (10,000 fibers in 20 ms, 0 TLS/FP faults). At 1,000 clients, Myaku-ARM64 delivered 1,000/1,000 SSE in 13.5 MiB (vs Go 32.7 MiB and Stock Blood stalling at 251/1,000) and 1,910.4 req/s on 200 ms waits in 19.1 MiB (2.5× less RAM than Go’s 48.3 MiB, 2.12× faster than Stock Blood’s 901.6 req/s with 749 errors).</p></div></div>
+                <div class="event done"><time>v4.3+pgo</time><div><strong>Blood v4.3 Full-LTO + Hardware PGO &amp; MT6625L HIF wall</strong><p>Added cross-TLS-record response coalescing, batched atomic counters, zero-alloc Poll.wait event reuse, single-pass byte-dispatch synthetic_visitor_ua (4.78M live hits), and ECHO_TCP_NOTSENT_LOWAT. Re-trained live Hardware PGO (0 stale fns) unrolled ARMv8 crypto 943→2,511 insns (0 LSE, 2.4 MiB static). Live /healthz (1,536c) hit 0.0391 CPU-ms/req (8.2× vs Go, 2.1× vs Rust), 28.9k cyc/req (27.9k @ 2,048c), 3.58 MiB peak RSS, 46.4 °C; mixed 3,500/s hit 0.0627 ms/req and 0.96 TX pkt/req; mixed 1,000/s used 9.63% CPU (90.4% idle). A-B-B-A testing kept cubic (5,977 avg / 7,176 peak req/s, 660 ms p99) over bbr (5,075 avg, 1,677 ms p99 on pfifo_fast), persisted tcp_slow_start_after_idle=0, and pinned irq206 (AHB_SLAVE_HIF) at ~5.3–6.0k IRQs/s.</p></div></div>
+                <div class="event current"><time>soak+neon</time><div><strong>Myaku-ARM64 soak-leak fix + Cortex-A53 NEON AI kernels</strong><p>Fixed upstream Myaku’s +11% two-hour soak leak (+640 B in fiber_stack.blood) via O(1) amortized ring compaction (FIBER_RING_COMPACT=256), FIBER_CAME_COLD bit 63, and in-lock pinned-stack compaction. At 6,000× fast-forward (≈25 h eq.) on the Echo Dot, pre-fix grew 60,656→72,660 KiB (+12,004 KiB / +19.8%) while post-fix settled flat at 55,044±40 KiB (−4,364 KiB, 17,616 KiB lower; selftest 6/6, 0 LSE). In biscuit-llm-arm64 (334 KiB, -flto -fno-math-errno, 0 LSE/DOT/FP16-ALU), ARMv8.0-A NEON kernels delivered 8.92× GELU-tanh-mul, 7.97× Q8 / 7.71× Q5 quant, 2.21× LUT16, 1.44× 4-head tiled MQA, 1.26× Q8 SMULL GEMV, and 44.45 GOPS I2 TBL GEMV (4 thr).</p></div></div>
               </div>
             </div>
           </div>
 
           <div class="timeline-footer">
-            <span class="timeline-count" id="timelineCount">Showing 5 of 39 milestones</span>
+            <span class="timeline-count" id="timelineCount">Showing 5 of 41 milestones</span>
             <button class="button small has-icon-end" type="button" id="timelineToggle" aria-expanded="false" aria-controls="timelineDrawer">
-              <span id="timelineToggleLabel">Show 34 more</span>
+              <span id="timelineToggleLabel">Show 36 more</span>
               <svg class="icon icon-xs timeline-toggle-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
             </button>
           </div>
@@ -2938,8 +2941,8 @@ if(timelineToggle&&timelineWrap&&timelineDrawer){
     timelineWrap.dataset.expanded=String(expanding);
     timelineDrawer.setAttribute("aria-hidden",String(!expanding));
     timelineToggle.setAttribute("aria-expanded",String(expanding));
-    setText("timelineToggleLabel",expanding?"Show less":"Show 34 more");
-    setText("timelineCount",expanding?"Showing all 39 milestones":"Showing 5 of 39 milestones");
+    setText("timelineToggleLabel",expanding?"Show less":"Show 36 more");
+    setText("timelineCount",expanding?"Showing all 41 milestones":"Showing 5 of 41 milestones");
     if(!expanding){
       const progressCard=$("progress");
       if(progressCard&&progressCard.getBoundingClientRect().top<70){

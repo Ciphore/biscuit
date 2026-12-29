@@ -1,6 +1,6 @@
 # Project Biscuit
 
-**A 2016 Amazon Echo Dot (4× Cortex-A53, 512 MiB RAM, power brick only over 5 GHz Wi-Fi) serving live public traffic at [https://biscuit.ciphore.com/](https://biscuit.ciphore.com/) — featuring clean-room Cloudflare HTTP/2 + Cap'n Proto tunnel + web engines in Rust and [Blood](https://github.com/anomalyco/blood) `v0.0.26` (hitting 5,842 req/s peak / 5,790 req/s v4.2 live parity at 42 µs CPU/req and +2.14 KB/SSE spectator), plus a world-first [`Myaku-ARM64`](myaku-arm64/) port of Blood's stackful M:N fiber runtime.**
+**A 2016 Amazon Echo Dot (4× Cortex-A53, 512 MiB RAM, power brick only over 5 GHz Wi-Fi) serving live public traffic at [https://biscuit.ciphore.com/](https://biscuit.ciphore.com/) — featuring clean-room Cloudflare HTTP/2 + Cap'n Proto tunnel + web engines in Rust and [Blood](https://github.com/anomalyco/blood) `v0.0.26` (hitting `39.1 µs` CPU/req, `27.9k` cyc/req, `3.58 MiB` RSS, and `7,176 req/s` peak on v4.3 PGO, plus `+2.14 KB`/SSE spectator), a leak-fixed [`Myaku-ARM64`](myaku-arm64/) port of Blood's stackful M:N fiber runtime, and NEON-tuned Cortex-A53 AI kernels.**
 
 Not a static demo proxied through a real server. The puck itself terminates the Cloudflare Tunnel TLS 1.3 + HTTP/2 connection, runs the HTTP application, tracks active visitors, streams hardware PMUv3 performance counters and calibrated room lux, and lets strangers change its physical 12-LED light ring.
 
@@ -111,6 +111,48 @@ At `3,449 ok/s` mixed traffic (`0` errors), MT6625L 5 GHz Wi-Fi carries `1.056 M
 
 ---
 
+## Blood v4.3 Full-LTO + Hardware PGO, `irq206` Ceiling & Cortex-A53 NEON Kernels (`research/shootout-20261229-v43/`)
+
+Follow-up engineering on top of the 18-run shootout and v4.2 SSE reactor pushed Blood under `40 µs` CPU/req, fixed upstream Myaku's +11% soak leak, isolated the physical MT6625L Wi-Fi HIF packet-rate ceiling, and sped up ARMv8.0-A local AI kernels:
+
+### Blood v4.3 Full-LTO + Hardware PGO (`blood-biscuit/`)
+
+- **Optimizations:** Cross-TLS-record response coalescing (`conn.blood` drains all decrypted TLS records per `64 KiB` `recv_upto` before sealing/flushing), batched atomic counters (`TunnelBatchCounters`), zero-alloc `Poll.wait` event reuse (`conn.blood` + `http_server.blood`), single-pass byte-dispatch zero-alloc `synthetic_visitor_ua` (`util.blood`, eliminating the `#5` hottest function at `4.78M` live PGO hits), and `ECHO_TCP_NOTSENT_LOWAT`.
+- **Hardware PGO (`blood-v43.profdata`, `0 stale fn(s)`):** LLVM unrolled ARMv8 crypto instructions `943 → 2,511`, **`0`** ARMv8.2 LSE instructions, **`2.4 MiB`** stripped static binary.
+
+| Workload | OK req/s | CPU-ms/req | Cycles/req | Peak RSS | TX / Notes | Max SoC |
+|---|---:|---:|---:|---:|---|---:|
+| **`/healthz` 1,536c (v4.3 PGO)** | — | **`0.0391`** (`8.2×` < Go, `2.1×` < Rust) | **`28.9k`** (`27.9k` @ 2,048c — `2.7×` < Rust) | **`3.58 MiB`** (`30×` < Go) | `3.18%` user / `18.5%` total CPU | `46.4 °C` |
+| **`/healthz` (`--pgo=off`, 1,536c / 2,048c)** | `5,945.9` @ 2,048c | — | — | — | **`66.5–67.4 B/req` TX**, `0` err | — |
+| **`mixed` (1,000/s)** | `1,000/s` (`0` err) | — | `53.1k` | `3.77 MiB` | **`9.63%` total CPU (`90.4%` idle)** | — |
+| **`mixed` (3,500/s)** | `3,500/s` | **`0.0627`** | **`45.4k`** | `3.87 MiB` | **`0.96` TX pkt/req** (first sub-1.0) | `46.9 °C` |
+| **`/healthz` 1,536c `cubic` peak** | **`7,175.85`** (`88,266/88,266`, `0` err) | `0.040` | — | — | `19.49%` total CPU | `46.0 °C` |
+
+- **Network stack & Wi-Fi HIF discovery (`A-B-B-A` `cubic` vs `bbr` on v4.2):** `cubic` paired avg **`5,977 req/s`** (`7,175.85` peak, `660 ms` avg p99) beat `bbr` paired avg **`5,075 req/s`** (`1,677 ms` avg p99 — **`2.5×` worse tail latency**). On `pfifo_fast` (no `tc` qdisc swap on live `wlan0`), BBR falls back to software hrtimer pacing that fragments 5 GHz Wi-Fi A-MPDU bursts. Across every run (`3,678 → 7,176 req/s`), **`irq206` (`AHB_SLAVE_HIF`) pinned at `~5,300–6,000 IRQs/s`** while `80%+` CPU sat idle — proving packet-rate across the MT6625L HIF is the true physical ceiling. Persisted `net.ipv4.tcp_slow_start_after_idle=0` in `server/dist/mainline-bootstrap.sh` (keeping `cubic`).
+
+### Upstream `Myaku-ARM64` +11% Two-Hour Soak Leak Fixed (`myaku-arm64/`)
+
+- **Root cause & fix (`+640 B` in `std/rt/fiber_stack.blood`, `944`-line patch):** Eliminated monotonic `FIBER_RING` (`16 MiB`/class) marching in `fiber_pool_set()` and unlock/re-push churn on `NAMED_FOR_GOOD` pinned stacks in `fiber_pool_shrink()` using O(1) amortized disjoint window compaction (`FIBER_RING_COMPACT = 256` = 1 page), `FIBER_CAME_COLD` bit 63, and in-lock single-pinned-stack compaction.
+- **Live Echo Dot soak (`myaku-soaktest`, `15 s` @ `6,000×` fast-forward `2 ms / 5 ms` ≈ `25 h` eq., `2,200` `64 KiB` + `2,200` `256 KiB` pinned `Poll` fibers):** Pre-fix climbed `60,656 → 72,660 KiB` (**`+12,004 KiB` / `+11.7 MiB` / `+19.8%` leak**); post-fix dropped `59,408 → 55,044 KiB` (**`−4,364 KiB`**, **flat at `55,044 ± 40 KiB`**, **`17,616 KiB` / `17.2 MiB` lower RSS than pre-fix**). Post-fix selftest: **6/6 PASS** (`WORKERS=4`: `10k` fibers in `27 ms`, `32,193` switches, `13,003` steals; `MIGRATE=1 CHECK=1`: **6/6 PASS**, `32,794` switches, `21,221` steals, `0` TLS/FP faults).
+
+### Cortex-A53 ARMv8.0-A NEON AI Kernel Speedups (`engine/`)
+
+`biscuit-llm-arm64` (`334 KiB`, MD5 `fcbd02a590683e872e393dbe0d3982f3`, `-flto -fno-math-errno`, **`0` LSE / `0` DOT / `0` FP16-ALU**). Live Echo Dot `--bench-kernels` A/B with exact matching checksums and zero regressions across all 11 kernels (Cortex-A53 `vzip`/`vqtbl` permute-unit contention caught & reverted):
+
+| Kernel | Before → After (ms) | Speedup / Throughput |
+|---|---|---|
+| `vec_gelu_tanh_mul (n=2048)` | `0.2615 → 0.0293` | **`8.92×`** (NEON Cody-Waite + Estrin, `max_err = 4.77e-7`) |
+| `quant_act_q8 (K=2048)` | `0.0271 → 0.0034` | **`7.97×`** (`vcvtnq_s32_f32`, bit-exact) |
+| `quant_act_q5 (K=2048)` | `0.0270 → 0.0035` | **`7.71×`** (`vcvtnq_s32_f32`, bit-exact) |
+| `build_lut16 (nb=64)` | `0.0135 → 0.0061` | **`2.21×`** (branchless `vld4_s8` + `vtrn1q` butterfly, bit-exact) |
+| `build_lut8 (nb=64)` | `0.0077 → 0.0071` | **`1.08×`** (bit-exact) |
+| `vec_attn_mqa (4×256, L=256)` | `1.1355 → 0.7868` | **`1.44×`** (4-head tiled online-softmax, KV read once/4 heads) |
+| `gemv_q8_smull (1024×1024 / 3072×1024, 3 thr)` | `0.4200 → 0.3336` / `1.2948 → 1.0415` | **`1.26×` / `1.24×`** (`0.8871 ms` / `3.77 GB/s` @ 4 thr) |
+| `gemv_q4_tbl_s8 (3072×1024, 3 thr)` | `0.4570 → 0.4383` | **`+4.3%`** (`4.04 GB/s`; `1024×1024` hits `6.68 GB/s` / `23.74 GOPS` @ 4 thr) |
+| `gemv_i2_tbl_s8 (1024×1024 / 3072×1024)` | `0.0623` / `0.2000` (3 thr) | **`33.68 GOPS`** @ 3 thr / **`0.0472 ms` (`44.45 GOPS` / `5.90 GB/s`)** @ 4 thr; `3072×1024` `31.46` / **`39.17 GOPS`** @ 4 thr |
+
+---
+
 ## Blood v4.2 Zero-Stack SSE Reactor & World-First `Myaku-ARM64` 5-Way Shootout
 
 Path 3 added two major capabilities on the same 2016 Echo Dot:
@@ -205,7 +247,7 @@ A large share of the project's engineering value came from testing plausible ide
 | **Second `cloudflared` replica** | No consistent throughput gain; cost ~23–28 MiB RSS and extra switching. |
 | **`HA=8` or `HA=2` connections** | `HA=8` no better than `HA=4`; `HA=2` only noise-level cheaper while halving redundancy. |
 | **`h2c` Unix origin** | Collapsed to one socket, noisier/worse throughput, misleading active-connection telemetry. |
-| **BBR without `fq`** | Worse than `cubic` in controlled LAN tests. |
+| **BBR vs `cubic` on `pfifo_fast` (A-B-B-A)** | `bbr` averaged `5,075 req/s` (`1,677 ms` p99) vs `cubic` **`5,977 req/s`** (`7,175.85` peak, `660 ms` p99 — **`2.5×` worse tail latency**); hrtimer pacing fragments 5 GHz Wi-Fi A-MPDU bursts. Kept `cubic` + `tcp_slow_start_after_idle=0`. |
 | **`fq` root qdisc on Wi-Fi** | Replaced multiqueue wlan root and caused severe TX failure requiring reboot. |
 | **`tcp_low_latency`, `tcp_notsent_lowat`, `tcp_autocorking=0`** | No meaningful or durable benefit; reverted to kernel defaults. |
 | **Wi-Fi IRQ affinity & CPU pinning** | No consistent benefit over the normal Linux scheduler. |
@@ -265,7 +307,9 @@ blood-biscuit/              Clean-room Blood v0.0.26 engine (static aarch64 musl
   src/tunnel/               DNS, TLS/H2 adapter, Cap'n Proto RPC, conn worker, supervisor
   src/hw/                   Ring, ALS, buttons, PMUv3, watchdog
   src/site/                 HTTP/1.1 server, router, telemetry, assets
-myaku-arm64/                World-first Linux ARM64 port of NathanFlurry/myaku stackful fibers
+myaku-arm64/                World-first Linux ARM64 port of NathanFlurry/myaku (soak leak fixed)
+engine/                     ARMv8.0-A NEON local AI kernels (biscuit-llm-arm64, 0 LSE/DOT/FP16-ALU)
+research/shootout-20261229-v43/ Blood v4.3 PGO, irq206/bbr-vs-cubic, Myaku soak fix, NEON kernel summary
 research/shootout-20261229-v3/ Final 18-run A-B-C-C-B-A shootout, 3-min 1,000 req/s soak, and ceiling runs
 research/shootout-20261229-myaku-arm64/ 5-way concurrency shootout (500c & 1,000c SSE + async waits)
 research/shootout-20261229/    Earlier 15-run v1 shootout baseline archive
@@ -273,13 +317,13 @@ research/shootout-20261229/    Earlier 15-run v1 shootout baseline archive
 
 ### Testing & Building Locally
 
-**Clean-room Blood v4.1 (`blood-biscuit/`):**
+**Clean-room Blood v4.3 (`blood-biscuit/`):**
 ```bash
 cd blood-biscuit
-blood test          # 149 unit tests
+blood test          # 157 unit tests
 ./build.sh          # regenerates assets, tests, Full-LTO + optional PGO static aarch64 musl, asserts 0 LSE
 ```
-*(In `build.sh`, `BLOOD_CPU=cortex-a53+crypto` builds `dist/biscuit-blood-arm64`, stripped with `llvm-strip`. Pass `PGO_MODE=use PGO_USE_PATH=.../blood-v41.profdata` for Hardware PGO.)*
+*(In `build.sh`, `BLOOD_CPU=cortex-a53+crypto` builds `dist/biscuit-blood-arm64`, stripped with `llvm-strip`. Pass `PGO_MODE=use PGO_USE_PATH=.../blood-v43.profdata` for Hardware PGO.)*
 
 **Clean-room Rust v3 (`rust-biscuit/`):**
 ```bash

@@ -470,7 +470,7 @@ index 4b2f7b8..963f1cc 100644
      if storage == 0u64 { return false }
      let attr = thread_ptr(storage)
 diff --git a/std/rt/fiber_stack.blood b/std/rt/fiber_stack.blood
-index 3786fa5..77f074a 100644
+index 3786fa5..252c4b1 100644
 --- a/std/rt/fiber_stack.blood
 +++ b/std/rt/fiber_stack.blood
 @@ -38,6 +38,7 @@ priv shareable extern service FiberStackSys {
@@ -481,7 +481,17 @@ index 3786fa5..77f074a 100644
      @c_symbol("blood_rt_fiber_fault") fn fault() -> std.ffi.CFn<u64>;
  }
  
-@@ -178,27 +179,56 @@ priv const FIBER_RING: u64 = 1_048_576u64;
+@@ -175,30 +176,66 @@ priv const SP_NEW: u64 = 24u64;
+ priv const SP_WARM: u64 = 32u64;
+ /// Twice what two maps a stack allow under the highest `vm.max_map_count` in use here.
+ priv const FIBER_RING: u64 = 1_048_576u64;
++/// Minimum consumed slots before a non-empty pool ring compacts live entries back to
++/// index 0 (256 entries = 4 KiB = 1 page). Compaction also requires `src >= count` so
++/// the copy is disjoint, O(1) amortized, and bounds ring RSS to `<= 2 * peak_depth * 16 B`.
++priv const FIBER_RING_COMPACT: u64 = 256u64;
++/// Bit 63 of a ring slot's timestamp: pages below the top page are already trimmed
++/// (`MADV_DONTNEED`), so `fiber_pool_cool` skips redundant syscalls on re-queued pinned stacks.
++priv const FIBER_CAME_COLD: u64 = 0x8000_0000_0000_0000u64;
  
  @overflow(wrap)
  priv fn fiber_map(bytes: u64) -> u64 {
@@ -549,7 +559,7 @@ index 3786fa5..77f074a 100644
      if provide { FiberStackSys } { FiberStackSys.mprotect(at, FIBER_PAGE, 5i32) } == 0i32 { return at }
      fiber_end_unmap(at, FIBER_PAGE)
      0u64
-@@ -221,6 +251,7 @@ priv fn fiber_code_make() -> bool {
+@@ -221,6 +258,7 @@ priv fn fiber_code_make() -> bool {
  /// own stack is in use.
  @overflow(wrap)
  priv fn fiber_stack_init(s: u64) {
@@ -557,7 +567,7 @@ index 3786fa5..77f074a 100644
      // Made already by whoever asked [[fiber_supported]], and all but tests did.
      fiber_check(fiber_code_make())
      fb_set(s, FS_CODE, rt_atomic_load_u64(fiber_shared(), FG_CODE))
-@@ -254,6 +285,16 @@ priv fn fiber_switch_code(s: u64) -> u64 {
+@@ -254,6 +292,16 @@ priv fn fiber_switch_code(s: u64) -> u64 {
  /// return to. Answers the stack pointer to switch to.
  @overflow(wrap)
  priv fn fiber_stack_frame(s: u64, top: u64, main: u64, f: u64) -> u64 {
@@ -574,7 +584,7 @@ index 3786fa5..77f074a 100644
      // Control words, r15 r14 r13 r12 rbx rbp, return address. After it, rsp is `sp + 64`, which the
      // stub's `call` needs 16-byte aligned.
      let sp = top - 80u64
-@@ -528,6 +569,7 @@ priv fn fiber_stack_base(f: u64) -> u64 { f + FIBER_BLOCK - fiber_class_bytes(fi
+@@ -528,6 +576,7 @@ priv fn fiber_stack_base(f: u64) -> u64 { f + FIBER_BLOCK - fiber_class_bytes(fi
  /// Gives the pages of the stack of `f` below the one that holds `from` back to the kernel.
  @overflow(wrap)
  priv fn fiber_stack_trim(f: u64, from: u64) {
@@ -582,7 +592,7 @@ index 3786fa5..77f074a 100644
      let low = fiber_stack_base(f) + FIBER_PAGE
      let high = from & ~(FIBER_PAGE - 1u64)
      // MADV_DONTNEED. Refused for locked memory, which then stays.
-@@ -548,6 +590,7 @@ priv fn fiber_stack_new(s: u64, class: u64) -> u64 {
+@@ -548,6 +597,7 @@ priv fn fiber_stack_new(s: u64, class: u64) -> u64 {
  @cold
  @overflow(wrap)
  priv fn fiber_stack_map(s: u64, class: u64) -> u64 {
@@ -590,7 +600,7 @@ index 3786fa5..77f074a 100644
      let g = fiber_shared()
      if std.rt.atomic_load_at<u32>(g + FG_FAULT, std.sync.Ordering.Relaxed) == 0u32 { fiber_fault_install() }
      let _ = fiber_stacks_room_most()
-@@ -587,6 +630,7 @@ priv fn fiber_stack_map(s: u64, class: u64) -> u64 {
+@@ -587,6 +637,7 @@ priv fn fiber_stack_map(s: u64, class: u64) -> u64 {
  /// `vm.max_map_count` no longer limits how many tasks there are.
  @overflow(wrap)
  priv fn fiber_guard_set(at: u64) -> bool {
@@ -598,7 +608,7 @@ index 3786fa5..77f074a 100644
      let how = fiber_shared() + FG_GUARD
      let known = std.rt.atomic_load_at<u32>(how, std.sync.Ordering.Relaxed)
      provide { FiberStackSys } {
-@@ -608,6 +652,7 @@ priv fn no_room_for_another_task(ok: bool) requires ok {}
+@@ -608,6 +659,7 @@ priv fn no_room_for_another_task(ok: bool) requires ok {}
  @cold
  @overflow(wrap)
  priv fn fiber_stack_none_left() {
@@ -606,7 +616,7 @@ index 3786fa5..77f074a 100644
      let maps = fiber_map_limit()
      provide { FiberStackSys } {
          let _ = FiberStackSys.say(2i32, "blood: no stack for another task: %llu are mapped. ", fiber_stacks_mapped())
-@@ -630,6 +675,7 @@ priv fn fiber_stacks_room_most() -> u64 {
+@@ -630,6 +682,7 @@ priv fn fiber_stacks_room_most() -> u64 {
  @cold
  @overflow(wrap)
  priv fn fiber_stacks_room_read() -> u64 {
@@ -614,7 +624,7 @@ index 3786fa5..77f074a 100644
      let g = fiber_shared()
      if rt_atomic_load_u64(g, FG_MAPS_TEST) == 0u64 {
          std.rt.atomic_store_at<u64>(g + FG_MAPS_TEST, fiber_env_number("BLOOD_FIBER_TEST_MAPS="), std.sync.Ordering.SeqCst)
-@@ -724,6 +770,7 @@ priv fn fiber_stacks_room_here(s: u64) -> u64 {
+@@ -724,6 +777,7 @@ priv fn fiber_stacks_room_here(s: u64) -> u64 {
  @cold
  @overflow(wrap)
  pub fn fiber_map_limit() -> u64 {
@@ -622,7 +632,7 @@ index 3786fa5..77f074a 100644
      let forced = rt_atomic_load_u64(fiber_shared(), FG_MAPS_TEST)
      if forced != 0u64 { return forced }
      let word: u64 = 0u64
-@@ -754,6 +801,7 @@ pub fn fiber_stacks_mapped() -> u64 { rt_atomic_load_u64(fiber_shared(), FG_MAPP
+@@ -754,6 +808,7 @@ pub fn fiber_stacks_mapped() -> u64 { rt_atomic_load_u64(fiber_shared(), FG_MAPP
  @cold
  @overflow(wrap)
  priv fn fiber_fault_install() {
@@ -630,7 +640,7 @@ index 3786fa5..77f074a 100644
      let g = fiber_shared()
      if std.rt.atomic_swap_at<u32>(g + FG_FAULT, 1u32, std.sync.Ordering.SeqCst) != 0u32 { return }
      if false { let _ = provide { FiberFaultSys } { fiber_fault_entry(0i32, 0u64) } }
-@@ -770,6 +818,7 @@ priv fn fiber_fault_install() {
+@@ -770,6 +825,7 @@ priv fn fiber_fault_install() {
  @c_fn("blood_rt_fiber_fault", signal_safe: true)
  @overflow(wrap)
  pub fn fiber_fault_entry(_signal: i32, info: u64) needs { FiberFaultSys } {
@@ -638,7 +648,131 @@ index 3786fa5..77f074a 100644
      if info == 0u64 { return }
      let at = rt_load_u64(info, 16u64)
      let s = rt_load_u64(rt_tls_addr<RtTls>(), TLS_DET_SCHED)
-@@ -902,6 +951,7 @@ priv fn fiber_pool_cool(class: u64, before: u64) -> (bool, u64) {
+@@ -826,16 +882,34 @@ priv fn fiber_pool_ready(class: u64) -> bool {
+     rt_atomic_load_u64(p, SP_RING) != 0u64
+ }
+ 
+-/// Sets the ends of a pool whose lock the caller holds. An empty one starts over, so that the ring does not
+-/// touch all of its pages in time.
++/// Sets the ends of a pool whose lock the caller holds. An empty one starts over, and a
++/// non-empty one compacts back to index 0 once enough slots have been consumed at the old
++/// end, so that the ring does not march across its 16 MiB mapping under steady load.
+ @inline
+ @overflow(wrap)
+ priv fn fiber_pool_set(p: u64, old: u64, new: u64) {
+-    let empty = old == new
+-    let warm = if empty { 0u64 } else { std.num.min<u64>(std.num.max<u64>(fb_get(p, SP_WARM), old), new) }
++    if old == new {
++        fb_set(p, SP_WARM, 0u64)
++        std.rt.atomic_store_at<u64>(p + SP_OLD, 0u64, std.sync.Ordering.Relaxed)
++        std.rt.atomic_store_at<u64>(p + SP_NEW, 0u64, std.sync.Ordering.Relaxed)
++        return
++    }
++    let warm = std.num.min<u64>(std.num.max<u64>(fb_get(p, SP_WARM), old), new)
++    let count = new - old
++    let src = old % FIBER_RING
++    if old >= FIBER_RING_COMPACT && src >= count && src + count <= FIBER_RING {
++        let ring = fb_get(p, SP_RING)
++        rt_memcpy(ring, 0u64, ring, src * 16u64, count * 16u64)
++        fb_set(p, SP_WARM, warm - old)
++        // Store SP_OLD = 0 before SP_NEW = count so lock-free `SP_NEW == SP_OLD` checks
++        // never falsely observe an empty pool during compaction.
++        std.rt.atomic_store_at<u64>(p + SP_OLD, 0u64, std.sync.Ordering.Relaxed)
++        std.rt.atomic_store_at<u64>(p + SP_NEW, count, std.sync.Ordering.Relaxed)
++        return
++    }
+     fb_set(p, SP_WARM, warm)
+-    std.rt.atomic_store_at<u64>(p + SP_OLD, if empty { 0u64 } else { old }, std.sync.Ordering.Relaxed)
+-    std.rt.atomic_store_at<u64>(p + SP_NEW, if empty { 0u64 } else { new }, std.sync.Ordering.Relaxed)
++    std.rt.atomic_store_at<u64>(p + SP_OLD, old, std.sync.Ordering.Relaxed)
++    std.rt.atomic_store_at<u64>(p + SP_NEW, new, std.sync.Ordering.Relaxed)
+ }
+ 
+ /// The stack that came last, `0` for none.
+@@ -855,26 +929,55 @@ priv fn fiber_pool_take(s: u64, class: u64) -> u64 {
+     f
+ }
+ 
+-/// The stack that came first if it has lain there since `before`: the stack or `0`, and when the next one came
+-/// (`0`: there is none).
++/// The stack that came first if it has lain there since `before`: `(f, came, kept)`.
++/// When `f` is non-zero it was removed for unmapping. When `f` is zero and `kept` is true,
++/// the oldest stack is still named/pinned so it was trimmed (if warm) and rotated to the new
++/// end under the same lock without releasing the mutex or waking `fiber_pool_cool` again.
++/// When `f` is zero and `kept` is false, `came` is the next stack's arrival time (`0`: none).
+ @overflow(wrap)
+-priv fn fiber_pool_take_old(class: u64, before: u64) -> (u64, u64) {
++priv fn fiber_pool_take_old(class: u64, before: u64, now: u64) -> (u64, u64, bool) {
+     let p = fiber_pool(class)
+-    if rt_atomic_load_u64(p, SP_NEW) == rt_atomic_load_u64(p, SP_OLD) { return (0u64, 0u64) }
++    if rt_atomic_load_u64(p, SP_NEW) == rt_atomic_load_u64(p, SP_OLD) { return (0u64, 0u64, false) }
+     std.rt.mutex_lock_raw(p)
+     let old = fb_get(p, SP_OLD)
++    let new = fb_get(p, SP_NEW)
+     let f: u64 = 0u64
+     let came: u64 = 0u64
+-    if old != fb_get(p, SP_NEW) {
+-        let at = fb_get(p, SP_RING) + (old % FIBER_RING) * 16u64
+-        came = fb_get(at, 8u64)
++    let kept = false
++    if old != new {
++        let ring = fb_get(p, SP_RING)
++        let at = ring + (old % FIBER_RING) * 16u64
++        let raw_came = fb_get(at, 8u64)
++        came = raw_came & ~FIBER_CAME_COLD
+         if came <= before {
+-            f = fb_get(at, 0u64)
+-            fiber_pool_set(p, old + 1u64, fb_get(p, SP_NEW))
++            let cand = fb_get(at, 0u64)
++            // Nothing can start to name it while it is here, so 0 stays 0.
++            if std.rt.atomic_load_at<u32>(cand + FB_NAMES, std.sync.Ordering.Acquire) != 0u32 {
++                let cold = old < fb_get(p, SP_WARM) || (raw_came & FIBER_CAME_COLD) != 0u64
++                if !cold { fiber_stack_trim(cand, cand) }
++                if old + 1u64 == new {
++                    fb_set(ring, 0u64, cand)
++                    fb_set(ring, 8u64, now | FIBER_CAME_COLD)
++                    fb_set(p, SP_WARM, 1u64)
++                    std.rt.atomic_store_at<u64>(p + SP_OLD, 0u64, std.sync.Ordering.Relaxed)
++                    std.rt.atomic_store_at<u64>(p + SP_NEW, 1u64, std.sync.Ordering.Relaxed)
++                    came = now
++                } else {
++                    let dst = ring + (new % FIBER_RING) * 16u64
++                    fb_set(dst, 0u64, cand)
++                    fb_set(dst, 8u64, now | FIBER_CAME_COLD)
++                    fiber_pool_set(p, old + 1u64, new + 1u64)
++                    came = 0u64
++                    kept = true
++                }
++            } else {
++                f = cand
++                fiber_pool_set(p, old + 1u64, new)
++            }
+         }
+     }
+     std.rt.mutex_unlock_raw(p)
+-    (f, came)
++    (f, came, kept)
+ }
+ 
+ /// Trims the oldest stack that still has its pages if it came before `before`. Answers whether it did, and when
+@@ -887,11 +990,14 @@ priv fn fiber_pool_cool(class: u64, before: u64) -> (bool, u64) {
+     let warm = fb_get(p, SP_WARM)
+     let some = warm != fb_get(p, SP_NEW)
+     let at = fb_get(p, SP_RING) + (warm % FIBER_RING) * 16u64
+-    let came = if some { fb_get(at, 8u64) } else { 0u64 }
++    let raw_came = if some { fb_get(at, 8u64) } else { 0u64 }
++    let came = raw_came & ~FIBER_CAME_COLD
+     let old = some && came <= before
+     if old {
+         // Under the lock, so that nobody takes it meanwhile.
+-        fiber_stack_trim(fb_get(at, 0u64), fb_get(at, 0u64))
++        if (raw_came & FIBER_CAME_COLD) == 0u64 {
++            fiber_stack_trim(fb_get(at, 0u64), fb_get(at, 0u64))
++        }
+         fb_set(p, SP_WARM, warm + 1u64)
+     }
+     std.rt.mutex_unlock_raw(p)
+@@ -902,6 +1008,7 @@ priv fn fiber_pool_cool(class: u64, before: u64) -> (bool, u64) {
  /// Answers how long until there is more to do, `0` for never.
  @overflow(wrap)
  priv fn fiber_pool_shrink(s: u64) -> u64 {
@@ -646,6 +780,27 @@ index 3786fa5..77f074a 100644
      let unused = fiber_unused_ns()
      let now = std.rt.monotonic_ns()
      let before = now.saturating_sub(unused)
+@@ -911,15 +1018,17 @@ priv fn fiber_pool_shrink(s: u64) -> u64 {
+     for class in 0u64..FIBER_CLASSES {
+         loop {
+             if left == 0u64 { return FIBER_KEEP_PAUSE_NS }
+-            let (f, came) = fiber_pool_take_old(class, before)
++            let (f, came, kept) = fiber_pool_take_old(class, before, now)
++            if kept {
++                left -= 1u64
++                continue
++            }
+             if f == 0u64 {
+                 let wait = if came == 0u64 { 0u64 } else { came - before }
+                 if wait != 0u64 && (next == 0u64 || wait < next) { next = wait }
+                 break
+             }
+             left -= 1u64
+-            // Nothing can start to name it while it is here, so 0 stays 0.
+-            if std.rt.atomic_load_at<u32>(f + FB_NAMES, std.sync.Ordering.Acquire) != 0u32 { fiber_pool_put(f); continue }
+             // Its own guard goes with it. The next stack's lies above and stays.
+             let bytes = fiber_class_bytes(fiber_class_of(f)) + FIBER_GUARD
+             if provide { FiberStackSys } { FiberStackSys.munmap(f + FIBER_BLOCK - bytes, bytes) } != 0i32 { fiber_pool_put(f); continue }
 diff --git a/std/rt/fiber_stamp.blood b/std/rt/fiber_stamp.blood
 index 8473cf6..5ae7034 100644
 --- a/std/rt/fiber_stamp.blood

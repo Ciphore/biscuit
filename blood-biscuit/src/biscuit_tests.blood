@@ -1523,3 +1523,71 @@ test "H2 SSE stream stays open after peer empty DATA(END_STREAM) and drops on RS
     }
     assert srv.active() == 0u64
 }
+
+test "v4.3 config parsing, TCP_NOTSENT_LOWAT constant, batched atomics, and zero-alloc UA filter" {
+    provide { std.sys.Host, BiscuitSys } {
+        assert LINUX_IPPROTO_TCP == 6i32
+        assert LINUX_TCP_NOTSENT_LOWAT == 25i32
+
+        assert parse_coalesce_bytes("") == 12_288u64
+        assert parse_coalesce_bytes("bad") == 12_288u64
+        assert parse_coalesce_bytes("512") == 1024u64
+        assert parse_coalesce_bytes(" 16384 ") == 16_384u64
+
+        assert parse_tcp_notsent_lowat("") == 0i32
+        assert parse_tcp_notsent_lowat("bad") == 0i32
+        assert parse_tcp_notsent_lowat("-100") == 0i32
+        assert parse_tcp_notsent_lowat("0") == 0i32
+        assert parse_tcp_notsent_lowat(" 16384 ") == 16_384i32
+        assert parse_tcp_notsent_lowat("9999999999") == 2_147_483_647i32
+
+        let cfg = load_site_config()
+        assert cfg.tcp_notsent_lowat == 0i32
+        assert cfg.coalesce_bytes == 12_288u64
+
+        assert tunnel_client_ip("") == "@"
+        assert tunnel_client_ip("203.0.113.9") == "203.0.113.9"
+
+        // Verify zero-alloc case-insensitive UA matching parity including mixed case & whitespace.
+        assert synthetic_visitor_ua("   ")
+        assert synthetic_visitor_ua("cUrL/8.0")
+        assert synthetic_visitor_ua("Python-Requests/2.31")
+        assert synthetic_visitor_ua("MyCustomBOT/1.0")
+        assert synthetic_visitor_ua("BENCH AB/2.3")
+        assert synthetic_visitor_ua("biscuit-bench/2")
+        assert !synthetic_visitor_ua("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1")
+
+        let site = make_test_site("127.0.0.1:19899")
+        let b0 = TunnelBatchCounters.zero()
+        flush_tunnel_batch(site, mut b0)
+
+        let b = TunnelBatchCounters { reqs: 12u64, tunnel_reqs: 15u64, fast: 11u64, fallback: 4u64, tunnel_errs: 2u64 }
+        flush_tunnel_batch(site, mut b)
+        assert b.reqs == 0u64 && b.tunnel_reqs == 0u64 && b.fast == 0u64 && b.fallback == 0u64 && b.tunnel_errs == 0u64
+
+        let (reqs, treqs, fast, fb, errs) = std.sync.Shared.with(site.atomics, { a =>
+            (
+                std.sync.Atomic.load(a.requests_total, std.sync.Ordering.Relaxed),
+                std.sync.Atomic.load(a.tunnel_requests_total, std.sync.Ordering.Relaxed),
+                std.sync.Atomic.load(a.cf_hpack_fast_responses, std.sync.Ordering.Relaxed),
+                std.sync.Atomic.load(a.cf_hpack_fallback_responses, std.sync.Ordering.Relaxed),
+                std.sync.Atomic.load(a.tunnel_request_errors, std.sync.Ordering.Relaxed),
+            )
+        })
+        assert reqs == 12u64 && treqs == 15u64 && fast == 11u64 && fb == 4u64 && errs == 2u64
+
+        // Verify human-fast-path presence and visit helpers mutate SiteInner properly.
+        std.sync.Shared.with(site.inner, { m =>
+            std.sync.Mutex.with(m, { mut inner =>
+                record_presence_human_inner(mut inner, "203.0.113.42", "Mozilla/5.0 Firefox/130.0", 1_000_000_000i64)
+                assert inner.active_visitors.len() == 1u64
+                record_visit_human_inner(mut inner, "203.0.113.42", "Mozilla/5.0 Firefox/130.0", 2_000_000_000i64)
+                assert inner.visits.total_visits == 1u64
+                assert inner.visits.unique.len() == 1u64
+                assert inner.visits.recent.len() == 1u64
+            })
+        })
+
+        site.drop()
+    }
+}

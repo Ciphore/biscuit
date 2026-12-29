@@ -14,10 +14,10 @@ NATIVE_CFLAGS := -O3 -std=c11 -Wall -Wextra -Werror -pthread -Isrc
 NATIVE_LDFLAGS := -pthread -lm
 
 AARCH64_CFLAGS := --target=aarch64-unknown-linux-musl --sysroot=$(CROSS_SYSROOT) \
-	-O3 -mcpu=cortex-a53 -march=armv8-a+crc+crypto -static \
+	-O3 -flto -fno-math-errno -mcpu=cortex-a53 -march=armv8-a+crc+crypto -static \
 	-std=c11 -Wall -Wextra -Werror -D_GNU_SOURCE -ffunction-sections -fdata-sections -Isrc
 AARCH64_LDFLAGS := --target=aarch64-unknown-linux-musl --sysroot=$(CROSS_SYSROOT) \
-	-static -pthread -lm -Wl,--gc-sections
+	-flto -static -pthread -lm -Wl,--gc-sections
 
 BUILD_DIR := build
 NATIVE_BIN := $(BUILD_DIR)/biscuit-llm

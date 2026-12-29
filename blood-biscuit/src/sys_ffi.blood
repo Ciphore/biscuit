@@ -42,6 +42,7 @@ pub const LINUX_SO_BUSY_POLL: i32 = 46i32
 pub const LINUX_IPPROTO_TCP: i32 = 6i32
 pub const LINUX_TCP_NODELAY: i32 = 1i32
 pub const LINUX_TCP_QUICKACK: i32 = 12i32
+pub const LINUX_TCP_NOTSENT_LOWAT: i32 = 25i32
 
 /// Sets an integer socket option via `setsockopt(2)` on a raw socket descriptor.
 pub fn sys_set_sockopt_i32(fd: i32, level: i32, optname: i32, value: i32) -> bool needs { BiscuitSys } {
@@ -52,13 +53,14 @@ pub fn sys_set_sockopt_i32(fd: i32, level: i32, optname: i32, value: i32) -> boo
 
 /// Applies TCP tuning options to a connected/accepted `std.os.Fd`.
 /// Always enables `TCP_NODELAY=1`; on Linux also applies optional `SO_BUSY_POLL`, `SO_SNDBUF`,
-/// `SO_RCVBUF`, and `TCP_QUICKACK` when configured via environment variables.
+/// `SO_RCVBUF`, `TCP_NOTSENT_LOWAT`, and `TCP_QUICKACK` when configured via environment variables.
 pub fn sys_apply_tcp_tuning(
     fd: std.os.Fd,
     tcp_quickack: bool,
     so_busy_poll_us: i32,
     so_sndbuf: i32,
     so_rcvbuf: i32,
+    tcp_notsent_lowat: i32,
 ) needs { std.os.Libc } {
     if !(std.os.target() is .Linux | .MacOs) { return }
     let _ = try std.os.set_option(fd, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, 1i32)
@@ -71,6 +73,9 @@ pub fn sys_apply_tcp_tuning(
         }
         if so_rcvbuf > 0i32 {
             let _ = try std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_RCVBUF, so_rcvbuf)
+        }
+        if tcp_notsent_lowat > 0i32 {
+            let _ = try std.os.set_option(fd, LINUX_IPPROTO_TCP, LINUX_TCP_NOTSENT_LOWAT, tcp_notsent_lowat)
         }
         if tcp_quickack {
             let _ = try std.os.set_option(fd, std.os.IPPROTO_TCP, std.os.TCP_QUICKACK, 1i32)

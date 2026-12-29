@@ -4,14 +4,16 @@ namespace biscuit
 /// - Default backend: `std.sys.Poll` (proven 4,961 req/s, 0.068 CPU-ms/req, 3.48 MiB RSS, 0 errors).
 /// - Opt-in `ECHO_IO_URING=1`: Linux `io_uring` multishot `POLL_ADD` (`SINGLE_ISSUER | DEFER_TASKRUN`)
 ///   + 64 KiB `Net.recv_upto` (zero pbuf RSS commit, zero `-ENOBUFS` under 768-client bursts).
-/// - Coalesces `seal_and_flush_h2` once per `plain` batch (or mid-batch at >= 12 KiB).
+/// - Coalesces `seal_and_flush_h2` across TLS records in the same `recv_upto` batch
+///   (flushing mid-batch at >= `ECHO_COALESCE_BYTES`, on `ControlStream` frames, and before blocking).
+/// - Batches per-record atomic counter updates into one `Shared.with(site.atomics, ...)` flush.
+/// - Reuses a pre-allocated `Vec<PollEvent>` across `Poll.wait` wakeups (zero alloc per wakeup).
 /// - Captures `bootstrap_cap` export ID from `Return(Q_BOOTSTRAP)` and sends `unregisterConnection`
 ///   targeting `ImportedCap { export_id }` on graceful shutdown.
 priv const Q_BOOTSTRAP: u32 = 0u32
 priv const Q_REGISTER: u32 = 1u32
 priv const Q_UNREGISTER: u32 = 2u32
 priv const CONN_BUF_CAP: u64 = 65_536u64
-priv const COALESCE_FLUSH_BYTES: u64 = 12_288u64
 priv const URING_UD_POLL: u64 = 1u64
 priv const URING_UD_TIMER: u64 = 2u64
 priv const URING_TICK_NS: u64 = 50_000_000u64
@@ -95,6 +97,45 @@ priv fn build_sse_cf_h2_head() -> Vec<http.H2Field> {
     )
 }
 
+/// Per-record local counter accumulator flushed with a single `Shared.with(site.atomics, ...)`
+/// block to eliminate per-request LL/SC atomic contention across HA threads on Cortex-A53.
+@derive(Copy)
+pub struct TunnelBatchCounters {
+    pub reqs: u64,
+    pub tunnel_reqs: u64,
+    pub fast: u64,
+    pub fallback: u64,
+    pub tunnel_errs: u64,
+}
+
+pub fn TunnelBatchCounters.zero() -> TunnelBatchCounters {
+    TunnelBatchCounters { reqs: 0u64, tunnel_reqs: 0u64, fast: 0u64, fallback: 0u64, tunnel_errs: 0u64 }
+}
+
+pub fn flush_tunnel_batch(site: SharedSite, mut b: TunnelBatchCounters) {
+    if b.reqs == 0u64 && b.tunnel_reqs == 0u64 && b.fast == 0u64 && b.fallback == 0u64 && b.tunnel_errs == 0u64 {
+        return
+    }
+    std.sync.Shared.with(site.atomics, { a =>
+        if b.reqs > 0u64 {
+            let _ = std.sync.Atomic.fetch_add(a.requests_total, b.reqs, std.sync.Ordering.Relaxed)
+        }
+        if b.tunnel_reqs > 0u64 {
+            let _ = std.sync.Atomic.fetch_add(a.tunnel_requests_total, b.tunnel_reqs, std.sync.Ordering.Relaxed)
+        }
+        if b.fast > 0u64 {
+            let _ = std.sync.Atomic.fetch_add(a.cf_hpack_fast_responses, b.fast, std.sync.Ordering.Relaxed)
+        }
+        if b.fallback > 0u64 {
+            let _ = std.sync.Atomic.fetch_add(a.cf_hpack_fallback_responses, b.fallback, std.sync.Ordering.Relaxed)
+        }
+        if b.tunnel_errs > 0u64 {
+            let _ = std.sync.Atomic.fetch_add(a.tunnel_request_errors, b.tunnel_errs, std.sync.Ordering.Relaxed)
+        }
+    })
+    b = TunnelBatchCounters.zero()
+}
+
 priv fn subscribe_cf_sse(
     site: SharedSite,
     mut h2: http.H2Conn,
@@ -103,12 +144,11 @@ priv fn subscribe_cf_sse(
     is_ai: bool,
     mut h2_tx: std.bytes.Bytes,
     mut cs: ConnState,
+    mut batch: TunnelBatchCounters,
 ) needs { std.sys.Clock } {
-    std.sync.Shared.with(site.atomics, { a =>
-        let _ = std.sync.Atomic.fetch_add(a.requests_total, 1u64, std.sync.Ordering.Relaxed)
-        let _ = std.sync.Atomic.fetch_add(a.tunnel_requests_total, 1u64, std.sync.Ordering.Relaxed)
-        let _ = std.sync.Atomic.fetch_add(a.cf_hpack_fallback_responses, 1u64, std.sync.Ordering.Relaxed)
-    })
+    batch.reqs += 1u64
+    batch.tunnel_reqs += 1u64
+    batch.fallback += 1u64
     if cs.sse_subs.len() >= MAX_SSE_PER_CONN {
         let resp = resp_json_str(503u16, "{\"error\":\"sse_cap_exceeded\"}", [])
         send_h2_http_response(mut h2, stream, "GET", resp, mut h2_tx)
@@ -376,10 +416,10 @@ priv fn recv_poll_timeout(
     mut poller: std.sys.Poller,
     wake_fd: i32,
     mut rx: std.bytes.Bytes,
+    mut evs: Vec<std.sys.PollEvent>,
     timeout_ms: u64,
     tcp_quickack: bool,
 ) -> (i64, bool, str) needs { std.sys.Net, std.sys.Poll, std.os.Libc, BiscuitSys } {
-    let evs: Vec<std.sys.PollEvent> = []
     let n_ev = try { std.sys.Poll.wait(mut poller, mut evs, .Some(timeout_ms * 1_000_000u64))? } catch {
         e => return (-1i64, false, "poll_wait:${e}"),
     }
@@ -472,6 +512,7 @@ priv fn drive_tls_client_conn(
     mut rx: std.bytes.Bytes,
     mut tx: std.bytes.Bytes,
 ) -> (tls.Session, tls.PeerInfo) needs { std.sys.Net, std.sys.Poll, std.os.Libc, BiscuitSys } fails { tls.Error, std.sys.IoError } {
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
     loop (hs: tls.TlsHandshake = tls.TlsHandshake.client(move cfg, seed, now)) {
         match hs.step(mut rx, mut tx)? {
             tls.Progress.Established { session, peer } => {
@@ -490,7 +531,7 @@ priv fn drive_tls_client_conn(
                         fail tls.Error.Io { fault: io_err }
                     }
                 }
-                let (r, _, _) = recv_poll_timeout(fd, mut poller, -1i32, mut rx, 5000u64, false)
+                let (r, _, _) = recv_poll_timeout(fd, mut poller, -1i32, mut rx, mut evs, 5000u64, false)
                 if r <= 0i64 {
                     fail tls.Error.Truncated { at: waiting.abort() }
                 }
@@ -531,6 +572,7 @@ priv fn dispatch_cf_http_stream(
     mut h2: http.H2Conn,
     move st: PendingStream,
     mut h2_tx: std.bytes.Bytes,
+    mut batch: TunnelBatchCounters,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, BiscuitSys } {
     if st.kind is CfStreamKind.Configuration {
         let ver = parse_update_config_version(st.body.view_of())
@@ -547,15 +589,11 @@ priv fn dispatch_cf_http_stream(
     if st.kind is CfStreamKind.WebSocket || st.kind is CfStreamKind.Tcp {
         let err_head = build_cf_h2_response_head(502u16, [], true, false)
         let _ = try h2.send_headers(st.id, move err_head, true, mut h2_tx)
-        std.sync.Shared.with(site.atomics, { a =>
-            let _ = std.sync.Atomic.fetch_add(a.tunnel_request_errors, 1u64, std.sync.Ordering.Relaxed)
-        })
+        batch.tunnel_errs += 1u64
         return
     }
-    std.sync.Shared.with(site.atomics, { a =>
-        let _ = std.sync.Atomic.fetch_add(a.tunnel_requests_total, 1u64, std.sync.Ordering.Relaxed)
-        let _ = std.sync.Atomic.fetch_add(a.cf_hpack_fallback_responses, 1u64, std.sync.Ordering.Relaxed)
-    })
+    batch.tunnel_reqs += 1u64
+    batch.fallback += 1u64
     if st.too_large {
         let resp = resp_plain(413u16, "payload too large\n", [])
         send_h2_http_response(mut h2, st.id, st.method, resp, mut h2_tx)
@@ -625,12 +663,16 @@ priv fn flush_if_coalesced(
     if h2_tx.len() >= coalesce_bytes {
         let ferr = seal_and_flush_h2(fd, mut session, mut h2_tx, mut tls_tx)
         if ferr.len > 0u64 {
-            cs.disconnect_reason = ferr
+            if cs.disconnect_reason.len == 0u64 { cs.disconnect_reason = ferr }
             cs.running = false
             return false
         }
     }
     true
+}
+
+priv fn tunnel_client_ip(cf_connecting_ip: str) -> str {
+    if cf_connecting_ip.len == 0u64 { "@" } else { request_client_ip("@", cf_connecting_ip) }
 }
 
 priv fn process_plain_h2(
@@ -650,7 +692,9 @@ priv fn process_plain_h2(
     mut cs: ConnState,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, BiscuitSys } {
     let at: u64 = 0u64
-    while at < plain.len() {
+    let batch = TunnelBatchCounters.zero()
+    let ctrl_touched = false
+    while at < plain.len() && cs.running {
         let ev = try { h2.receive_cf_stream(plain.view_of(), mut at, mut h2_tx)? } catch {
             e => {
                 cs.disconnect_reason = "h2_receive_cf_stream:${e}"
@@ -662,9 +706,14 @@ priv fn process_plain_h2(
             http.H2CfEvent.Headers { head } => {
                 let stream = head.stream
                 let end_stream = head.end_stream
-                let kind = classify_cf_stream_parts(head.cf_upgrade, head.cf_proxy_src)
+                let kind = if head.cf_upgrade.len == 0u64 && head.cf_proxy_src.len == 0u64 {
+                    CfStreamKind.Http
+                } else {
+                    classify_cf_stream_parts(head.cf_upgrade, head.cf_proxy_src)
+                }
                 if kind is CfStreamKind.ControlStream {
                     cs.ctrl_stream = stream
+                    ctrl_touched = true
                     let ctrl_head: Vec<http.H2Field> = [http.H2Field.new(":status", "200")]
                     let _ = try h2.send_headers(stream, move ctrl_head, false, mut h2_tx)
                     let rpc = std.bytes.Bytes.with_capacity(512u64)
@@ -695,18 +744,12 @@ priv fn process_plain_h2(
                         if head.raw_path == "/healthz" {
                             let is_head = head.method == "HEAD"
                             let sent = try { h2.respond_cf_healthz(stream, is_head, mut h2_tx)? } catch { _ => false }
+                            batch.reqs += 1u64
+                            batch.tunnel_reqs += 1u64
                             if sent {
-                                std.sync.Shared.with(site.atomics, { a =>
-                                    let _ = std.sync.Atomic.fetch_add(a.requests_total, 1u64, std.sync.Ordering.Relaxed)
-                                    let _ = std.sync.Atomic.fetch_add(a.tunnel_requests_total, 1u64, std.sync.Ordering.Relaxed)
-                                    let _ = std.sync.Atomic.fetch_add(a.cf_hpack_fast_responses, 1u64, std.sync.Ordering.Relaxed)
-                                })
+                                batch.fast += 1u64
                             } else {
-                                std.sync.Shared.with(site.atomics, { a =>
-                                    let _ = std.sync.Atomic.fetch_add(a.requests_total, 1u64, std.sync.Ordering.Relaxed)
-                                    let _ = std.sync.Atomic.fetch_add(a.tunnel_requests_total, 1u64, std.sync.Ordering.Relaxed)
-                                    let _ = std.sync.Atomic.fetch_add(a.cf_hpack_fallback_responses, 1u64, std.sync.Ordering.Relaxed)
-                                })
+                                batch.fallback += 1u64
                                 let _ = try h2.send_headers(stream, build_fast_healthz_h2_head(), is_head, mut h2_tx)
                                 if !is_head {
                                     let _ = try h2.send_data(stream, b"ok\n", true, mut h2_tx)
@@ -715,117 +758,105 @@ priv fn process_plain_h2(
                             if !flush_if_coalesced(fd, mut session, mut h2_tx, mut tls_tx, coalesce_bytes, mut cs) { break }
                             continue
                         }
-                        // 2. Primed zero-alloc fast path for `/api/ping` (12B total HTTP/2!).
-                        if head.raw_path == "/api/ping" && (head.method == "POST" || head.method == "GET") {
-                            if !synthetic_visitor_ua(head.user_agent) {
-                                let ip = request_client_ip("@", head.cf_connecting_ip)
-                                let now_ns = std.sys.Clock.wall().ns
-                                std.sync.Shared.with(site.inner, { m =>
-                                    std.sync.Mutex.with(m, { mut inner => record_presence_inner(mut inner, ip, head.user_agent, now_ns) })
-                                })
-                            }
-                            let sent = try { h2.respond_cf_ping(stream, mut h2_tx)? } catch { _ => false }
-                            if sent {
-                                std.sync.Shared.with(site.atomics, { a =>
-                                    let _ = std.sync.Atomic.fetch_add(a.requests_total, 1u64, std.sync.Ordering.Relaxed)
-                                    let _ = std.sync.Atomic.fetch_add(a.tunnel_requests_total, 1u64, std.sync.Ordering.Relaxed)
-                                    let _ = std.sync.Atomic.fetch_add(a.cf_hpack_fast_responses, 1u64, std.sync.Ordering.Relaxed)
-                                })
-                            } else {
-                                std.sync.Shared.with(site.atomics, { a =>
-                                    let _ = std.sync.Atomic.fetch_add(a.requests_total, 1u64, std.sync.Ordering.Relaxed)
-                                    let _ = std.sync.Atomic.fetch_add(a.tunnel_requests_total, 1u64, std.sync.Ordering.Relaxed)
-                                    let _ = std.sync.Atomic.fetch_add(a.cf_hpack_fallback_responses, 1u64, std.sync.Ordering.Relaxed)
-                                })
-                                let _ = try h2.send_headers(stream, build_fast_ping_h2_head(), true, mut h2_tx)
-                            }
-                            if !flush_if_coalesced(fd, mut session, mut h2_tx, mut tls_tx, coalesce_bytes, mut cs) { break }
-                            continue
-                        }
-                        // 3. Zero-alloc primed fast path for `/api/pulse-public` (pre-encoded CF headers).
-                        if head.raw_path == "/api/pulse-public" && (head.method == "GET" || head.method == "HEAD") {
-                            let sent = respond_cf_snapshot_fast(site, mut h2, stream, head.method == "HEAD", true, head.accept_encoding, mut h2_tx)
-                            if sent {
-                                std.sync.Shared.with(site.atomics, { a =>
-                                    let _ = std.sync.Atomic.fetch_add(a.requests_total, 1u64, std.sync.Ordering.Relaxed)
-                                    let _ = std.sync.Atomic.fetch_add(a.tunnel_requests_total, 1u64, std.sync.Ordering.Relaxed)
-                                    let _ = std.sync.Atomic.fetch_add(a.cf_hpack_fast_responses, 1u64, std.sync.Ordering.Relaxed)
-                                })
-                                if !flush_if_coalesced(fd, mut session, mut h2_tx, mut tls_tx, coalesce_bytes, mut cs) { break }
-                                continue
-                            }
-                        }
-                        // 4. Zero-alloc primed fast path for `/api/pulse` (records presence + pre-encoded CF headers).
-                        if head.raw_path == "/api/pulse" && (head.method == "GET" || head.method == "HEAD") {
-                            let sent = respond_cf_snapshot_fast(site, mut h2, stream, head.method == "HEAD", false, head.accept_encoding, mut h2_tx)
-                            if sent {
-                                std.sync.Shared.with(site.atomics, { a =>
-                                    let _ = std.sync.Atomic.fetch_add(a.requests_total, 1u64, std.sync.Ordering.Relaxed)
-                                    let _ = std.sync.Atomic.fetch_add(a.tunnel_requests_total, 1u64, std.sync.Ordering.Relaxed)
-                                    let _ = std.sync.Atomic.fetch_add(a.cf_hpack_fast_responses, 1u64, std.sync.Ordering.Relaxed)
-                                })
+                        if head.raw_path.starts_with("/api/") {
+                            // 2. Primed zero-alloc fast path for `/api/ping` (12B total HTTP/2!).
+                            if head.raw_path == "/api/ping" && (head.method == "POST" || head.method == "GET") {
                                 if !synthetic_visitor_ua(head.user_agent) {
-                                    let ip = request_client_ip("@", head.cf_connecting_ip)
+                                    let ip = tunnel_client_ip(head.cf_connecting_ip)
                                     let now_ns = std.sys.Clock.wall().ns
                                     std.sync.Shared.with(site.inner, { m =>
-                                        std.sync.Mutex.with(m, { mut inner => record_presence_inner(mut inner, ip, head.user_agent, now_ns) })
+                                        std.sync.Mutex.with(m, { mut inner => record_presence_human_inner(mut inner, ip, head.user_agent, now_ns) })
                                     })
+                                }
+                                let sent = try { h2.respond_cf_ping(stream, mut h2_tx)? } catch { _ => false }
+                                batch.reqs += 1u64
+                                batch.tunnel_reqs += 1u64
+                                if sent {
+                                    batch.fast += 1u64
+                                } else {
+                                    batch.fallback += 1u64
+                                    let _ = try h2.send_headers(stream, build_fast_ping_h2_head(), true, mut h2_tx)
                                 }
                                 if !flush_if_coalesced(fd, mut session, mut h2_tx, mut tls_tx, coalesce_bytes, mut cs) { break }
                                 continue
                             }
-                        }
-                        // 5. Zero-alloc primed fast path for `/api/visit` (records visit + returns Pulse JSON).
-                        if head.raw_path == "/api/visit" && (head.method == "POST" || head.method == "GET") {
-                            let sent = respond_cf_snapshot_fast(site, mut h2, stream, false, false, head.accept_encoding, mut h2_tx)
-                            if sent {
-                                std.sync.Shared.with(site.atomics, { a =>
-                                    let _ = std.sync.Atomic.fetch_add(a.requests_total, 1u64, std.sync.Ordering.Relaxed)
-                                    let _ = std.sync.Atomic.fetch_add(a.tunnel_requests_total, 1u64, std.sync.Ordering.Relaxed)
-                                    let _ = std.sync.Atomic.fetch_add(a.cf_hpack_fast_responses, 1u64, std.sync.Ordering.Relaxed)
-                                })
-                                if !synthetic_visitor_ua(head.user_agent) {
-                                    let ip = request_client_ip("@", head.cf_connecting_ip)
-                                    let now_ns = std.sys.Clock.wall().ns
-                                    std.sync.Shared.with(site.inner, { m =>
-                                        std.sync.Mutex.with(m, { mut inner => record_visit_inner(mut inner, ip, head.user_agent, now_ns) })
-                                    })
+                            // 3. Zero-alloc primed fast path for `/api/pulse-public` (pre-encoded CF headers).
+                            if head.raw_path == "/api/pulse-public" && (head.method == "GET" || head.method == "HEAD") {
+                                let sent = respond_cf_snapshot_fast(site, mut h2, stream, head.method == "HEAD", true, head.accept_encoding, mut h2_tx)
+                                if sent {
+                                    batch.reqs += 1u64
+                                    batch.tunnel_reqs += 1u64
+                                    batch.fast += 1u64
+                                    if !flush_if_coalesced(fd, mut session, mut h2_tx, mut tls_tx, coalesce_bytes, mut cs) { break }
+                                    continue
                                 }
-                                if !flush_if_coalesced(fd, mut session, mut h2_tx, mut tls_tx, coalesce_bytes, mut cs) { break }
-                                continue
                             }
-                        }
-                        // 6. Zero-alloc primed fast path for `GET /api/ring` (pre-encoded JSON + CF headers).
-                        if head.raw_path == "/api/ring" && head.method == "GET" {
-                            let sent = std.sync.Shared.with(site.inner, { m =>
-                                std.sync.Mutex.with(m, { inner =>
-                                    try {
-                                        h2.respond_cf_blob(stream, 200u16, inner.ring_cached_cf_hdrs, inner.ring_cached_cl, inner.ring_cached_json.view_of(), false, mut h2_tx)?
-                                    } catch {
-                                        _ => false,
+                            // 4. Zero-alloc primed fast path for `/api/pulse` (records presence + pre-encoded CF headers).
+                            if head.raw_path == "/api/pulse" && (head.method == "GET" || head.method == "HEAD") {
+                                let sent = respond_cf_snapshot_fast(site, mut h2, stream, head.method == "HEAD", false, head.accept_encoding, mut h2_tx)
+                                if sent {
+                                    batch.reqs += 1u64
+                                    batch.tunnel_reqs += 1u64
+                                    batch.fast += 1u64
+                                    if !synthetic_visitor_ua(head.user_agent) {
+                                        let ip = tunnel_client_ip(head.cf_connecting_ip)
+                                        let now_ns = std.sys.Clock.wall().ns
+                                        std.sync.Shared.with(site.inner, { m =>
+                                            std.sync.Mutex.with(m, { mut inner => record_presence_human_inner(mut inner, ip, head.user_agent, now_ns) })
+                                        })
                                     }
+                                    if !flush_if_coalesced(fd, mut session, mut h2_tx, mut tls_tx, coalesce_bytes, mut cs) { break }
+                                    continue
+                                }
+                            }
+                            // 5. Zero-alloc primed fast path for `/api/visit` (records visit + returns Pulse JSON).
+                            if head.raw_path == "/api/visit" && (head.method == "POST" || head.method == "GET") {
+                                let sent = respond_cf_snapshot_fast(site, mut h2, stream, false, false, head.accept_encoding, mut h2_tx)
+                                if sent {
+                                    batch.reqs += 1u64
+                                    batch.tunnel_reqs += 1u64
+                                    batch.fast += 1u64
+                                    if !synthetic_visitor_ua(head.user_agent) {
+                                        let ip = tunnel_client_ip(head.cf_connecting_ip)
+                                        let now_ns = std.sys.Clock.wall().ns
+                                        std.sync.Shared.with(site.inner, { m =>
+                                            std.sync.Mutex.with(m, { mut inner => record_visit_human_inner(mut inner, ip, head.user_agent, now_ns) })
+                                        })
+                                    }
+                                    if !flush_if_coalesced(fd, mut session, mut h2_tx, mut tls_tx, coalesce_bytes, mut cs) { break }
+                                    continue
+                                }
+                            }
+                            // 6. Zero-alloc primed fast path for `GET /api/ring` (pre-encoded JSON + CF headers).
+                            if head.raw_path == "/api/ring" && head.method == "GET" {
+                                let sent = std.sync.Shared.with(site.inner, { m =>
+                                    std.sync.Mutex.with(m, { inner =>
+                                        try {
+                                            h2.respond_cf_blob(stream, 200u16, inner.ring_cached_cf_hdrs, inner.ring_cached_cl, inner.ring_cached_json.view_of(), false, mut h2_tx)?
+                                        } catch {
+                                            _ => false,
+                                        }
+                                    })
                                 })
-                            })
-                            if sent {
-                                std.sync.Shared.with(site.atomics, { a =>
-                                    let _ = std.sync.Atomic.fetch_add(a.requests_total, 1u64, std.sync.Ordering.Relaxed)
-                                    let _ = std.sync.Atomic.fetch_add(a.tunnel_requests_total, 1u64, std.sync.Ordering.Relaxed)
-                                    let _ = std.sync.Atomic.fetch_add(a.cf_hpack_fast_responses, 1u64, std.sync.Ordering.Relaxed)
-                                })
+                                if sent {
+                                    batch.reqs += 1u64
+                                    batch.tunnel_reqs += 1u64
+                                    batch.fast += 1u64
+                                    if !flush_if_coalesced(fd, mut session, mut h2_tx, mut tls_tx, coalesce_bytes, mut cs) { break }
+                                    continue
+                                }
+                            }
+                            // 7. Zero-stack H2 SSE live-streaming endpoints (`GET /api/live`, `GET /api/ai/stream`).
+                            if head.method == "GET" && (head.raw_path == "/api/live" || head.raw_path.starts_with("/api/live?")) {
+                                subscribe_cf_sse(site, mut h2, stream, head.raw_path, false, mut h2_tx, mut cs, mut batch)
                                 if !flush_if_coalesced(fd, mut session, mut h2_tx, mut tls_tx, coalesce_bytes, mut cs) { break }
                                 continue
                             }
-                        }
-                        // 7. Zero-stack H2 SSE live-streaming endpoints (`GET /api/live`, `GET /api/ai/stream`).
-                        if head.method == "GET" && (head.raw_path == "/api/live" || head.raw_path.starts_with("/api/live?")) {
-                            subscribe_cf_sse(site, mut h2, stream, head.raw_path, false, mut h2_tx, mut cs)
-                            if !flush_if_coalesced(fd, mut session, mut h2_tx, mut tls_tx, coalesce_bytes, mut cs) { break }
-                            continue
-                        }
-                        if head.method == "GET" && (head.raw_path == "/api/ai/stream" || head.raw_path.starts_with("/api/ai/stream?")) {
-                            subscribe_cf_sse(site, mut h2, stream, head.raw_path, true, mut h2_tx, mut cs)
-                            if !flush_if_coalesced(fd, mut session, mut h2_tx, mut tls_tx, coalesce_bytes, mut cs) { break }
-                            continue
+                            if head.method == "GET" && (head.raw_path == "/api/ai/stream" || head.raw_path.starts_with("/api/ai/stream?")) {
+                                subscribe_cf_sse(site, mut h2, stream, head.raw_path, true, mut h2_tx, mut cs, mut batch)
+                                if !flush_if_coalesced(fd, mut session, mut h2_tx, mut tls_tx, coalesce_bytes, mut cs) { break }
+                                continue
+                            }
                         }
                     }
 
@@ -834,7 +865,7 @@ priv fn process_plain_h2(
                     let (path, query) = split_path_query(head.raw_path)
                     let ps = PendingStream { id: stream, kind, method, path, query, headers: req_hdrs, body: [], too_large: false }
                     if end_stream {
-                        dispatch_cf_http_stream(site, mut h2, move ps, mut h2_tx)
+                        dispatch_cf_http_stream(site, mut h2, move ps, mut h2_tx, mut batch)
                     } else {
                         cs.pending.push(move ps)
                     }
@@ -862,11 +893,13 @@ priv fn process_plain_h2(
                         match ret {
                             RpcReturn.BootstrapOk { answer_id, export_id } => {
                                 cs.bootstrap_cap = Option.Some(export_id)
+                                ctrl_touched = true
                                 let fin = std.bytes.Bytes.with_capacity(48u64)
                                 encode_finish(answer_id, false, mut fin)
                                 let _ = try h2.send_data(cs.ctrl_stream, fin.view_of(), false, mut h2_tx)
                             }
                             RpcReturn.Empty { answer_id } => {
+                                ctrl_touched = true
                                 let fin = std.bytes.Bytes.with_capacity(48u64)
                                 encode_finish(answer_id, false, mut fin)
                                 let _ = try h2.send_data(cs.ctrl_stream, fin.view_of(), false, mut h2_tx)
@@ -877,6 +910,7 @@ priv fn process_plain_h2(
                                 }
                             }
                             RpcReturn.RegisterOk { answer_id, uuid: _, location_name, remotely_managed } => {
+                                ctrl_touched = true
                                 let fin = std.bytes.Bytes.with_capacity(48u64)
                                 encode_finish(answer_id, false, mut fin)
                                 let _ = try h2.send_data(cs.ctrl_stream, fin.view_of(), false, mut h2_tx)
@@ -892,6 +926,7 @@ priv fn process_plain_h2(
                                 }
                             }
                             RpcReturn.RegisterErr { answer_id, cause, should_retry: _, retry_after_ns: _ } => {
+                                ctrl_touched = true
                                 let fin = std.bytes.Bytes.with_capacity(48u64)
                                 encode_finish(answer_id, false, mut fin)
                                 let _ = try h2.send_data(cs.ctrl_stream, fin.view_of(), false, mut h2_tx)
@@ -902,6 +937,7 @@ priv fn process_plain_h2(
                                 break
                             }
                             RpcReturn.Exception { answer_id, reason, kind } => {
+                                ctrl_touched = true
                                 let fin = std.bytes.Bytes.with_capacity(48u64)
                                 encode_finish(answer_id, false, mut fin)
                                 let _ = try h2.send_data(cs.ctrl_stream, fin.view_of(), false, mut h2_tx)
@@ -929,7 +965,7 @@ priv fn process_plain_h2(
                     if end_stream {
                         match take_pending_stream(mut cs.pending, stream) {
                             .Some(ps) => {
-                                dispatch_cf_http_stream(site, mut h2, move ps, mut h2_tx)
+                                dispatch_cf_http_stream(site, mut h2, move ps, mut h2_tx, mut batch)
                             }
                             .None => ()
                         }
@@ -939,7 +975,7 @@ priv fn process_plain_h2(
             http.H2CfEvent.Trailers { stream, trailers: _ } => {
                 match take_pending_stream(mut cs.pending, stream) {
                     .Some(ps) => {
-                        dispatch_cf_http_stream(site, mut h2, move ps, mut h2_tx)
+                        dispatch_cf_http_stream(site, mut h2, move ps, mut h2_tx, mut batch)
                     }
                     .None => ()
                 }
@@ -961,11 +997,16 @@ priv fn process_plain_h2(
             http.H2CfEvent.Informational { stream: _, headers: _ } => ()
             http.H2CfEvent.None => ()
         }
-        // Coalesce TLS writes: flush mid-batch only once >= coalesce_bytes queued; final flush runs right below.
+        // Coalesce TLS writes: flush mid-batch only once >= coalesce_bytes queued.
         if !flush_if_coalesced(fd, mut session, mut h2_tx, mut tls_tx, coalesce_bytes, mut cs) { break }
     }
+    flush_tunnel_batch(site, mut batch)
     plain.clear()
-    if h2_tx.len() > 0u64 {
+    // Cross-TLS-record coalescing: leave normal HTTP responses in `h2_tx` so the outer loop
+    // drains all remaining complete TLS records already in `rx` before sealing & flushing once
+    // on `tls.Opened.NeedMore`. Flush immediately only when ControlStream state was touched
+    // (on disconnect, the outer loop's `h2.drain` + `seal_and_flush_h2` coalesces Finish+GOAWAY).
+    if ctrl_touched && cs.running && h2_tx.len() > 0u64 {
         let ferr = seal_and_flush_h2(fd, mut session, mut h2_tx, mut tls_tx)
         if ferr.len > 0u64 {
             if cs.disconnect_reason.len == 0u64 { cs.disconnect_reason = ferr }
@@ -1047,10 +1088,10 @@ priv fn run_single_tunnel_session(
         }
     }
     defer std.sys.Net.close_quiet(move fd)
-    let (tcp_quickack, coalesce_bytes, so_busy_poll_us, so_sndbuf, so_rcvbuf) = std.sync.Shared.with(site.cfg, { c =>
-        (c.tcp_quickack, c.coalesce_bytes, c.so_busy_poll_us, c.so_sndbuf, c.so_rcvbuf)
+    let (tcp_quickack, coalesce_bytes, so_busy_poll_us, so_sndbuf, so_rcvbuf, tcp_notsent_lowat) = std.sync.Shared.with(site.cfg, { c =>
+        (c.tcp_quickack, c.coalesce_bytes, c.so_busy_poll_us, c.so_sndbuf, c.so_rcvbuf, c.tcp_notsent_lowat)
     })
-    sys_apply_tcp_tuning(fd, tcp_quickack, so_busy_poll_us, so_sndbuf, so_rcvbuf)
+    sys_apply_tcp_tuning(fd, tcp_quickack, so_busy_poll_us, so_sndbuf, so_rcvbuf, tcp_notsent_lowat)
 
     let poller = try { std.sys.Poll.open()? } catch { _ => return (false, false) }
     defer try { std.sys.Poll.close(mut poller)? } catch { _ => () }
@@ -1234,6 +1275,7 @@ priv fn run_single_tunnel_session(
         }
     }
 
+    let poll_evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4u64)
     while cs.running {
         if !check_shutdown_unregister(site, fd, mut session, mut h2, mut h2_tx, mut tls_tx, mut cs) { break }
         let opened = try { session.open(mut rx, mut plain, mut tls_tx)? } catch {
@@ -1256,7 +1298,7 @@ priv fn run_single_tunnel_session(
                     let ferr = seal_and_flush_h2(fd, mut session, mut h2_tx, mut tls_tx)
                     if ferr.len > 0u64 { cs.disconnect_reason = ferr; break }
                 }
-                let (r, wake_fired, rerr) = recv_poll_timeout(fd, mut poller, cs.wake_fd, mut rx, 50u64, tcp_quickack)
+                let (r, wake_fired, rerr) = recv_poll_timeout(fd, mut poller, cs.wake_fd, mut rx, mut poll_evs, 50u64, tcp_quickack)
                 if r == -1i64 || r == -2i64 { cs.disconnect_reason = rerr; break }
                 if cs.sse_subs.len() > 0u64 {
                     let now_p = std.sys.Clock.now()

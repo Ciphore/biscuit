@@ -178,6 +178,200 @@ static int run_bench(biscuit_engine_t *e, int n_tokens) {
     return 0;
 }
 
+static double bk_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+}
+
+static uint64_t bk_rng = 0x9e3779b97f4a7c15ULL;
+static uint64_t bk_next(void) {
+    uint64_t x = bk_rng;
+    x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
+    bk_rng = x;
+    return x * 0x2545f4914f6cdd1dULL;
+}
+static float bk_f32(void) {
+    return (float)((double)(bk_next() >> 11) * (1.0 / 9007199254740992.0) * 2.0 - 1.0);
+}
+
+static int run_bench_kernels(int num_threads) {
+    if (num_threads < 1) num_threads = 1;
+    if (num_threads > BISCUIT_MAX_THREADS) num_threads = BISCUIT_MAX_THREADS;
+    int main_cpu = (num_threads == 4) ? 0 : 1;
+    biscuit_pin_cpu(main_cpu);
+
+    bk_rng = 0x9e3779b97f4a7c15ULL;
+    const int VK = 2048;
+    const int VNB = VK / 32;
+    const int VITERS = 2000;
+    float *vx = (float *)malloc((size_t)VK * sizeof(float));
+    float *vg = (float *)malloc((size_t)VK * sizeof(float));
+    float *vu = (float *)malloc((size_t)VK * sizeof(float));
+    float *vo = (float *)malloc((size_t)VK * sizeof(float));
+    act_q8_0_t *xq8 = (act_q8_0_t *)malloc((size_t)VNB * sizeof(act_q8_0_t));
+    act_q8_0_t *xq5 = (act_q8_0_t *)malloc((size_t)VNB * sizeof(act_q8_0_t));
+    lut16_t *l16 = (lut16_t *)malloc((size_t)(VK / 4) * sizeof(lut16_t));
+    lut8_t  *l8  = (lut8_t *)malloc((size_t)(VK / 4) * sizeof(lut8_t));
+    int32_t *bs8 = (int32_t *)malloc((size_t)VNB * sizeof(int32_t));
+    int32_t *bs5 = (int32_t *)malloc((size_t)VNB * sizeof(int32_t));
+    if (!vx || !vg || !vu || !vo || !xq8 || !xq5 || !l16 || !l8 || !bs8 || !bs5) {
+        fprintf(stderr, "oom in bench-kernels\n");
+        return 1;
+    }
+    for (int i = 0; i < VK; i++) {
+        vx[i] = bk_f32() * 3.0f;
+        vg[i] = bk_f32() * 5.0f;
+        vu[i] = bk_f32();
+    }
+
+    printf("biscuit-llm kernel microbench (threads=%d)\n", num_threads);
+    printf("%-28s %10s %10s %10s %14s\n", "kernel", "ms/iter", "GB/s", "GOPS", "checksum");
+
+    volatile float vsink = 0.0f;
+    volatile int32_t isink = 0;
+
+    /* Vector / LUT kernels (single-threaded on main_cpu) */
+    for (int w = 0; w < 50; w++) quant_act_q8(vx, xq8, VK);
+    double t0 = bk_now_ms();
+    for (int it = 0; it < VITERS; it++) quant_act_q8(vx, xq8, VK);
+    double dt = (bk_now_ms() - t0) / VITERS;
+    double bytes = (double)VK * sizeof(float) + (double)VNB * sizeof(act_q8_0_t);
+    isink += xq8[0].qs[0] + xq8[VNB - 1].qs[31];
+    printf("%-28s %10.4f %10.2f %10.2f %14.5f\n", "quant_act_q8 (K=2048)", dt, bytes / (dt * 1e-3) / 1e9, (double)VK / (dt * 1e-3) / 1e9, xq8[0].d * 100.0f + (float)xq8[VNB/2].qs[7]);
+
+    for (int w = 0; w < 50; w++) quant_act_q5(vx, xq5, VK);
+    t0 = bk_now_ms();
+    for (int it = 0; it < VITERS; it++) quant_act_q5(vx, xq5, VK);
+    dt = (bk_now_ms() - t0) / VITERS;
+    isink += xq5[0].qs[0] + xq5[VNB - 1].qs[31];
+    printf("%-28s %10.4f %10.2f %10.2f %14.5f\n", "quant_act_q5 (K=2048)", dt, bytes / (dt * 1e-3) / 1e9, (double)VK / (dt * 1e-3) / 1e9, xq5[0].d * 100.0f + (float)xq5[VNB/2].qs[7]);
+
+    for (int w = 0; w < 50; w++) build_lut16(xq8, l16, bs8, VNB);
+    t0 = bk_now_ms();
+    for (int it = 0; it < VITERS; it++) build_lut16(xq8, l16, bs8, VNB);
+    dt = (bk_now_ms() - t0) / VITERS;
+    bytes = (double)VNB * sizeof(act_q8_0_t) + (double)(VK / 4) * sizeof(lut16_t);
+    isink += l16[3].lo[15] + bs8[VNB - 1];
+    printf("%-28s %10.4f %10.2f %10.2f %14d\n", "build_lut16 (nb=64)", dt, bytes / (dt * 1e-3) / 1e9, (double)(VK / 4) * 16.0 / (dt * 1e-3) / 1e9, bs8[0] + bs8[VNB - 1] + (int)l16[5].hi[11]);
+
+    for (int w = 0; w < 50; w++) build_lut8(xq5, l8, bs5, VNB);
+    t0 = bk_now_ms();
+    for (int it = 0; it < VITERS; it++) build_lut8(xq5, l8, bs5, VNB);
+    dt = (bk_now_ms() - t0) / VITERS;
+    bytes = (double)VNB * sizeof(act_q8_0_t) + (double)(VK / 4) * sizeof(lut8_t);
+    isink += l8[3].v[15] + bs5[VNB - 1];
+    printf("%-28s %10.4f %10.2f %10.2f %14d\n", "build_lut8 (nb=64)", dt, bytes / (dt * 1e-3) / 1e9, (double)(VK / 4) * 16.0 / (dt * 1e-3) / 1e9, bs5[0] + bs5[VNB - 1] + (int)l8[5].v[11]);
+
+    for (int w = 0; w < 50; w++) vec_gelu_tanh_mul(vo, vg, vu, VK);
+    t0 = bk_now_ms();
+    for (int it = 0; it < VITERS; it++) vec_gelu_tanh_mul(vo, vg, vu, VK);
+    dt = (bk_now_ms() - t0) / VITERS;
+    double gsum = 0.0;
+    for (int i = 0; i < VK; i++) gsum += vo[i];
+    vsink += (float)gsum;
+    bytes = (double)VK * sizeof(float) * 3.0;
+    printf("%-28s %10.4f %10.2f %10.2f %14.5f\n", "vec_gelu_tanh_mul (n=2048)", dt, bytes / (dt * 1e-3) / 1e9, (double)VK / (dt * 1e-3) / 1e9, gsum);
+
+    /* Attention MQA (NH=4, HD=256, len=256, cap=512, wrapped across ring boundary) */
+    {
+        const int NH = 4, HD = 256, CAP = 512, WIN = 256, POS = 600, AITERS = 200;
+        float *aq = (float *)malloc((size_t)NH * HD * sizeof(float));
+        float *ao = (float *)malloc((size_t)NH * HD * sizeof(float));
+        float *asc = (float *)malloc((size_t)CAP * sizeof(float));
+        uint16_t *kc = (uint16_t *)malloc((size_t)CAP * HD * sizeof(uint16_t));
+        uint16_t *vc = (uint16_t *)malloc((size_t)CAP * HD * sizeof(uint16_t));
+        if (aq && ao && asc && kc && vc) {
+            for (int i = 0; i < NH * HD; i++) aq[i] = bk_f32() * 0.5f;
+            for (int i = 0; i < CAP * HD; i++) {
+                kc[i] = bsct_f32_to_f16(bk_f32() * 0.25f);
+                vc[i] = bsct_f32_to_f16(bk_f32() * 0.25f);
+            }
+            float scale = 1.0f / sqrtf((float)HD);
+            for (int w = 0; w < 10; w++) vec_attn_mqa_layer(ao, aq, kc, vc, NH, HD, POS, WIN, CAP, scale, asc);
+            t0 = bk_now_ms();
+            for (int it = 0; it < AITERS; it++) vec_attn_mqa_layer(ao, aq, kc, vc, NH, HD, POS, WIN, CAP, scale, asc);
+            dt = (bk_now_ms() - t0) / AITERS;
+            double asum = 0.0;
+            for (int i = 0; i < NH * HD; i++) asum += ao[i];
+            vsink += (float)asum;
+            double abytes = (double)WIN * HD * sizeof(uint16_t) * 2.0;
+            double aops = (double)NH * WIN * HD * 4.0;
+            printf("%-28s %10.4f %10.2f %10.2f %14.5f\n", "vec_attn_mqa (4x256,L256)", dt, abytes / (dt * 1e-3) / 1e9, aops / (dt * 1e-3) / 1e9, asum);
+        }
+        free(aq); free(ao); free(asc); free(kc); free(vc);
+    }
+
+    /* GEMV kernels on num_threads */
+    biscuit_pool_t pool;
+    if (pool_init(&pool, num_threads) != 0) {
+        fprintf(stderr, "pool_init failed\n");
+        return 1;
+    }
+    int shapes[][2] = { {1024, 1024}, {3072, 1024} };
+    const char *knames[5] = { "gemv_q4_tbl_nvz", "gemv_q4_tbl_s8", "gemv_i2_tbl_nvz", "gemv_i2_tbl_s8", "gemv_q8_smull" };
+    pool_begin_burst(&pool);
+    for (int si = 0; si < 2; si++) {
+        int N = shapes[si][0], K = shapes[si][1];
+        int nb = K / 32;
+        int iters = (N == 1024) ? 100 : 40;
+        float *y = (float *)malloc((size_t)N * sizeof(float));
+        size_t q4b = bsct_matrix_bytes(BSCT_QUANT_Q4_0_TILE, (uint32_t)N, (uint32_t)K);
+        size_t i2b = bsct_matrix_bytes(BSCT_QUANT_I2_TILE,   (uint32_t)N, (uint32_t)K);
+        size_t q8b = bsct_matrix_bytes(BSCT_QUANT_Q8_0_ROW,  (uint32_t)N, (uint32_t)K);
+        uint8_t *wq4 = (uint8_t *)malloc(q4b);
+        uint8_t *wi2 = (uint8_t *)malloc(i2b);
+        block_q8_0_t *wq8 = (block_q8_0_t *)malloc(q8b);
+        if (!y || !wq4 || !wi2 || !wq8) { fprintf(stderr, "oom in GEMV bench\n"); return 1; }
+
+        /* Fill deterministic valid tiles (fp16 scales + quantized payload bytes). */
+        uint16_t d_q4 = bsct_f32_to_f16(0.05f);
+        uint16_t d_i2 = bsct_f32_to_f16(0.08f);
+        uint16_t d_q8 = bsct_f32_to_f16(0.01f);
+        for (size_t off = 0; off < q4b; off += Q4_TILE_B) {
+            uint16_t *dw = (uint16_t *)(wq4 + off);
+            for (int r = 0; r < 16; r++) dw[r] = d_q4;
+            for (int j = 32; j < Q4_TILE_B; j++) wq4[off + j] = (uint8_t)(bk_next() & 0xFFu);
+        }
+        for (size_t off = 0; off < i2b; off += I2_TILE_B) {
+            uint16_t *dw = (uint16_t *)(wi2 + off);
+            for (int r = 0; r < 16; r++) dw[r] = d_i2;
+            for (int j = 32; j < I2_TILE_B; j++) wi2[off + j] = (uint8_t)(bk_next() & 0xFFu);
+        }
+        for (size_t bi = 0; bi < (size_t)N * nb; bi++) {
+            wq8[bi].d = d_q8;
+            for (int j = 0; j < 32; j++) wq8[bi].qs[j] = (int8_t)((int)(bk_next() % 255u) - 127);
+        }
+
+        const void *ws[5] = { wq4, wq4, wi2, wi2, wq8 };
+        size_t mbytes[5] = { q4b, q4b, i2b, i2b, q8b };
+        const act_q8_0_t *xs[5] = { xq8, xq5, xq8, xq5, xq8 };
+        const lut16_t *l16s[5] = { l16, NULL, l16, NULL, NULL };
+        const lut8_t  *l8s[5]  = { NULL, l8, NULL, l8, NULL };
+        const int32_t *bss[5]  = { bs8, bs5, NULL, NULL, NULL };
+
+        for (int ki = 0; ki < 5; ki++) {
+            for (int w = 0; w < 10; w++) pool_dispatch(&pool, ki, ws[ki], xs[ki], l16s[ki], l8s[ki], bss[ki], y, N, K);
+            t0 = bk_now_ms();
+            for (int it = 0; it < iters; it++) pool_dispatch(&pool, ki, ws[ki], xs[ki], l16s[ki], l8s[ki], bss[ki], y, N, K);
+            dt = (bk_now_ms() - t0) / iters;
+            double csum = 0.0;
+            for (int r = 0; r < N; r++) csum += y[r];
+            vsink += (float)csum;
+            char label[32];
+            snprintf(label, sizeof(label), "%s %dx%d", knames[ki], N, K);
+            printf("%-28s %10.4f %10.2f %10.2f %14.3f\n", label, dt, (double)mbytes[ki] / (dt * 1e-3) / 1e9, (2.0 * (double)N * (double)K) / (dt * 1e-3) / 1e9, csum);
+        }
+        free(y); free(wq4); free(wi2); free(wq8);
+    }
+    pool_end_burst(&pool);
+    pool_destroy(&pool);
+    free(vx); free(vg); free(vu); free(vo);
+    free(xq8); free(xq5); free(l16); free(l8); free(bs8); free(bs5);
+    (void)vsink; (void)isink;
+    return 0;
+}
+
 static void print_usage(const char *argv0) {
     fprintf(stderr,
         "Usage: %s --model <path.bsct> [options]\n"
@@ -192,6 +386,7 @@ static void print_usage(const char *argv0) {
         "  --pin-prefix-file <path>   Tokenize and KV-pin file contents at startup\n"
         "  --system-prefix            KV-pin built-in compact Biscuit developer prefix\n"
         "  --bench [n]                Run decode benchmark (default 32 tokens)\n"
+        "  --bench-kernels            Run standalone kernel microbenchmark (no model needed)\n"
         "  --parity-check <json|file> Print exact logits JSON for token IDs\n"
         "  --serve-unix <path>        Run Turnstile daemon on Unix socket\n"
         "  --serve-tcp <host:port>    Run Turnstile daemon on TCP socket\n"
@@ -217,6 +412,7 @@ int main(int argc, char **argv) {
     float top_p = 0.95f;
     float rep_penalty = 1.0f;
     int do_bench = 0;
+    int do_bench_kernels = 0;
     int bench_n = 32;
     int use_sys_prefix = 0;
     int daemon_limits = 0;
@@ -242,6 +438,7 @@ int main(int argc, char **argv) {
             do_bench = 1;
             if (i + 1 < argc && argv[i + 1][0] != '-') bench_n = atoi(argv[++i]);
         }
+        else if (strcmp(argv[i], "--bench-kernels") == 0) do_bench_kernels = 1;
         else if (strcmp(argv[i], "--parity-check") == 0 && i + 1 < argc) parity_spec = argv[++i];
         else if (strcmp(argv[i], "--serve-unix") == 0 && i + 1 < argc) serve_unix = argv[++i];
         else if (strcmp(argv[i], "--serve-tcp") == 0 && i + 1 < argc) serve_tcp = argv[++i];
@@ -249,6 +446,10 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--blood-addr") == 0 && i + 1 < argc) blood_addr = argv[++i];
         else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) { print_usage(argv[0]); return 0; }
         else { fprintf(stderr, "unknown argument: %s\n", argv[i]); print_usage(argv[0]); return 1; }
+    }
+
+    if (do_bench_kernels) {
+        return run_bench_kernels(num_threads);
     }
 
     if (!model_path) {

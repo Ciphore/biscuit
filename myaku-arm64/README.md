@@ -6,20 +6,24 @@ Built and cross-compiled against upstream commit `2e8fa07052d272ab35c534f3f31ec3
 
 ## Contents
 
-- `myaku-aarch64.patch` — clean, minimal diff against `NathanFlurry/myaku` (`2e8fa070`, 15 files, 789 diff lines)
+- `myaku-aarch64.patch` — clean, minimal diff against `NathanFlurry/myaku` (`2e8fa070`, 15 files, 944 diff lines, including the soak-leak fix in `std/rt/fiber_stack.blood`)
 - `verify-aarch64-tls.py` — ELF64 AArch64 static verifier: checks `PT_INTERP` absence, `.note.blood.reload` version `1`, zero ARMv8.1/8.2 LSE atomic instructions, and scans `mrs xN, tpidr_el0` usage across `bl`/`blr` calls
 - `selftest/` — 6-part native ARM64 fiber selftest (`10,000` fibers + FP `d8–d15` preservation, work-stealing + TLS `job_id` stability, channels, 200×30 ms concurrent timers, 32-pair `epoll` loopback TCP echo, `myaku.broadcast` + `myaku.Select`)
 - `bench-server/` — HTTP/1.1 + SSE streaming benchmark server (`BLOOD_TASKS=fibers` toggles OS threads vs Myaku fibers in the same binary): `/healthz`, `/api/wait?ms=50`, `/api/live` (SSE via `myaku.broadcast` + `myaku.Select`), `/` (runtime telemetry JSON)
+- `soaktest/` — deterministic fast-forward soak test exercising `64 KiB` + `256 KiB` pinned `Poll` fibers (`NAMED_FOR_GOOD`), `myaku.broadcast` + `myaku.Select`, and unpinned churn (`2 ms / 5 ms` shrink intervals = `6,000×` faster than 30 s default)
 
 No large binaries are stored in `myaku-arm64/`; built binaries go to `scratch/myaku-arm64/dist/`.
 
-## Built & Verified Artifacts
+## Built & Verified Artifacts (Post-Soak-Fix)
 
 | Artifact | Size | Format | `.note.blood.reload` | LSE insns | `mrs tpidr_el0` | SHA-256 |
 |---|---|---|---|---|---|---|
-| `myaku-fiber-selftest-arm64` | 826,344 B (807 KB) | ELF64 LE AArch64, static, stripped | `[1]` | `0` / 177,071 | 1,519 | `b08117c49d21b7e156d23e136cf4afd04dbed2ff5303e8bc07759f101d186359` |
-| `myaku-bench-server-arm64` | 880,296 B (860 KB) | ELF64 LE AArch64, static, stripped | `[1]` | `0` / 188,628 | 1,742 | `f5c7ae38377d94e5b1e58118548623010e310f1a81307e7dd4d84f9863808e72` |
-| `myaku-aarch64.patch` | 789 lines | unified git diff | — | — | — | `c679c114a2acd685fd51f7978dacbb6cd2d21a176f6bbc895a681a39` |
+| `myaku-fiber-selftest-arm64` | 826,984 B (808 KB) | ELF64 LE AArch64, static, stripped | `[1]` | `0` / 177,219 | 1,519 | `bfd9c65f407076c4dbf6729fce4d5361a10408fbddc73462ac78e7cd2ac4a0ea` |
+| `myaku-bench-server-arm64` | 880,936 B (860 KB) | ELF64 LE AArch64, static, stripped | `[1]` | `0` / 188,776 | 1,742 | `749c2957f975341d21f19b1777cd4025efa5bed82104886dd829c69ff8ce5e61` |
+| `myaku-soaktest-arm64` | 791,144 B (773 KB) | ELF64 LE AArch64, static, stripped | `[1]` | `0` / 166,939 | 1,404 | `8e4bc508af5dad770d0a48fe31dd528ce8647d2eb3f13bf02b087ca58de0a81e` |
+| `myaku-aarch64.patch` | 944 lines | unified git diff | — | — | — | `3cba42fea48c3c2986a3ec21133bf160ad0df38c7526821c38a2a8f51097355a` |
+
+*(Pre-fix baseline hashes: `myaku-fiber-selftest-arm64` `826,344 B` `b08117c4…`, `myaku-bench-server-arm64` `880,296 B` `f5c7ae38…` — exact `+640 B` delta from the `fiber_stack.blood` soak-leak fix.)*
 
 Additional binary checks passed:
 - `__clear_cache` linked from `libclang_rt.builtins-aarch64.a` (`dc cvau, x10` = `0xd50b7b2a`, `ic ivau, x9` = `0xd50b7529` present in both binaries)
@@ -103,16 +107,31 @@ fiber_entry_stub:                 ; offset +152 (0x98)
 
 Initial frame at `sp = top - 176` (all 22 `u64` words zeroed first): `sp+0` = `f` (`x19`), `sp+8` = `main` (`x20`), `sp+80` = `0` (`x29` fp), `sp+88` = `FS_CODE + 152` (`x30` lr). After `add sp, sp, #176; ret`, `sp == top` (16-byte aligned because `FIBER_BLOCK = 1536` is a multiple of 16).
 
-## Investigation of Upstream's +11% Two-Hour Soak Leak
+## Root Cause & Fix for Upstream's +11% Two-Hour Soak Leak
 
-Upstream `DETAILS.md` notes *"Memory grows slowly under long, steady load. In a two-hour soak test, resident memory grew about 11% and had not levelled off."* Inspecting `std/rt/fiber_stack.blood`, `std/rt/fiber.blood`, `std/rt/fiber_io.blood`, and `std/sys/poll/task_queue.blood` reveals four concrete retention paths (documented here without altering fragile pool locking semantics):
+Upstream `DETAILS.md` notes *"Memory grows slowly under long, steady load. In a two-hour soak test, resident memory grew about 11% and had not levelled off."* Inspecting `std/rt/fiber_stack.blood`, `std/rt/fiber.blood`, `std/rt/fiber_io.blood`, and `std/sys/poll/task_queue.blood` identified two active steady-load ring-growth mechanisms (plus two bounded/historical retention paths):
 
-1. **Sticky `NAMED_FOR_GOOD` pins (`fiber_stack.blood:359-366, 922`, `task_queue.blood:121`):** Calling `fiber_stack_pin()` permanently ORs `0x8000_0000` into `FB_NAMES`, which is never cleared when a stack is reused. In `fiber_pool_shrink()`, pinned stacks are never unmapped — their 4 KiB top page and 2 kernel VMAs stay live forever, and they are re-inserted at `SP_NEW` with a fresh timestamp `now`.
-2. **Monotonic ring advancement on non-empty pools (`fiber_stack.blood:855-862, 922`):** `fiber_pool_set()` resets `SP_OLD`/`SP_NEW` back to `0` *only* when `old == new` (pool completely empty). Under steady load where at least one idle or pinned stack stays in the pool, `fiber_pool_shrink()` pops aged pinned stacks from `SP_OLD` and re-pushes them at `SP_NEW`, steadily faulting more pages of the 16 MiB `FIBER_RING` per class (up to 64 MiB virtual/resident across 4 classes).
-3. **Retired stacks (`fiber.blood:2058`):** Tasks that trap (`FB_TRAPPED != 0`) or reach `FIBER_GEN_MOST` (`0x7FF_FFFF`) call `fiber_stack_retire()` and remain mapped permanently.
-4. **Unfreed fd/waiter structures (`fiber_io.blood`):** `ROOT_FIBER_FDS` (256 KiB directory + 4 MiB chunks) and `FG_PLACES` (`fiber_fd_place`, 16 B per extra concurrent waiter on a single fd) grow monotonically to historical peak and are never unmapped.
+1. **Monotonic `FIBER_RING` advancement in `fiber_pool_set()`:** `SP_OLD`/`SP_NEW` reset back to `0` *only* when `old == new` (pool completely empty). Under steady load where at least one idle or pinned stack stays in the pool, `fiber_pool_shrink()` pops aged entries from `SP_OLD` and re-pushes them at `SP_NEW`, steadily faulting more pages of the `16 MiB` `FIBER_RING` per class (up to `64 MiB` across 4 classes).
+2. **Unlock/re-push churn on `NAMED_FOR_GOOD` pinned stacks in `fiber_pool_shrink()`:** `fiber_stack_pin()` permanently ORs `0x8000_0000` into `FB_NAMES`. Because `fiber_pool_shrink()` unlocked and re-pushed aged pinned stacks at `SP_NEW` with a fresh timestamp `now`, pinned stacks accelerated ring marching instead of staying compacted in place.
+3. *(Historical/peak paths, untouched)* Retired trapped/max-gen stacks (`fiber_stack_retire()`) and peak-sized fd/waiter structures (`ROOT_FIBER_FDS`, `FG_PLACES`).
 
-(Also note: `demo/webserver/main.blood` itself pushes every client handle into an unpruned `Vec<Task>` — our `bench-server/` avoids that by using `std.tasks.TaskSet` with `keep_results: false`.)
+*(Also note: `demo/webserver/main.blood` itself pushes every client handle into an unpruned `Vec<Task>` — our `bench-server/` avoids that by using `std.tasks.TaskSet` with `keep_results: false`.)*
+
+### Fix Architecture (`std/rt/fiber_stack.blood`, `+640 B` Binary Delta)
+
+Implemented directly in `myaku-aarch64.patch`:
+- **O(1) amortized disjoint window compaction (`FIBER_RING_COMPACT = 256` = 1 page):** Once `old >= 256` and the live window `[old, new)` is disjoint from `[0, count)`, `fiber_pool_set()` slides the live entries back to index `0` in one pass, keeping `FIBER_RING` resident usage flat within a single page per class instead of marching toward `16 MiB`.
+- **`FIBER_CAME_COLD` bit 63 timestamp flag:** Stores cold-transition state in bit 63 (`0x8000_0000_0000_0000u64`) of the entry timestamp word so `fiber_pool_shrink()` avoids redundant cold work on already-demoted stacks.
+- **In-lock single-pinned-stack compaction:** Keeps `NAMED_FOR_GOOD` pinned stacks inside the pool lock during shrink passes, eliminating unlock/re-push churn and ring advancement.
+
+### Live Echo Dot Cortex-A53 Soak Verification (`myaku-soaktest`)
+
+Run for `15 s` at `6,000×` fast-forward shrink intervals (`2 ms / 5 ms` ≈ **25 hours** of upstream `30 s` cycles) with `2,200` `64 KiB` + `2,200` `256 KiB` pinned `Poll` fibers (`soaktest/`):
+
+| Build | Start RSS | End RSS | Delta | Steady State |
+|---|---:|---:|---:|---|
+| **Pre-fix (`myaku-soaktest-pre`)** | `60,656 KiB` | `72,660 KiB` | **`+12,004 KiB` (`+11.7 MiB` / `+19.8%` leak)** | Climbing |
+| **Post-fix (`myaku-soaktest-post`)** | `59,408 KiB` | `55,044 KiB` | **`−4,364 KiB`** | **Flat at `55,044 ± 40 KiB` (`17,616 KiB` / `17.2 MiB` lower vs pre-fix)** |
 
 ## Reproducing the Build
 
@@ -152,8 +171,10 @@ Verified live on the 2016 Echo Dot (4× Cortex-A53 @ 1.50 GHz, 512 MiB RAM, main
 
 | Configuration | Result | Key Metrics |
 |---|---|---|
-| `BLOOD_FIBER_WORKERS=4` | **6/6 PASS** | **10,000 stackful fibers in `20 ms`** (`500k` fibers/s), `fp_bad=0`, `job_id_bad=0`, `31,428` switches, `14,454` cross-core steals, `32/32` epoll TCP pairs, `200×30 ms` timers in `32 ms` |
-| `BLOOD_FIBER_WORKERS=4 BLOOD_FIBER_MIGRATE=1 BLOOD_TASKS_CHECK=1` | **6/6 PASS** | `33,016` switches, `22,102` cross-core steals, `0` TLS/FP faults |
+| `BLOOD_FIBER_WORKERS=4` (post-soak-fix) | **6/6 PASS** | `10,000` stackful fibers in `27 ms`, `32,193` switches, `13,003` cross-core steals, `0` TLS/FP faults |
+| `BLOOD_FIBER_WORKERS=4 BLOOD_FIBER_MIGRATE=1 BLOOD_TASKS_CHECK=1` (post-soak-fix) | **6/6 PASS** | `32,794` switches, `21,221` cross-core steals, `0` TLS/FP faults |
+| `BLOOD_FIBER_WORKERS=4` (initial port) | **6/6 PASS** | **10,000 stackful fibers in `20 ms`** (`500k` fibers/s), `fp_bad=0`, `job_id_bad=0`, `31,428` switches, `14,454` steals, `32/32` epoll TCP pairs, `200×30 ms` timers in `32 ms` |
+| `BLOOD_FIBER_WORKERS=4 BLOOD_FIBER_MIGRATE=1 BLOOD_TASKS_CHECK=1` (initial port) | **6/6 PASS** | `33,016` switches, `22,102` cross-core steals, `0` TLS/FP faults |
 
 ### 5-Way Concurrency Shootout — 500 Clients (`results.txt`)
 

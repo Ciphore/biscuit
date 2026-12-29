@@ -1,0 +1,89 @@
+Project Biscuit — Blood v4.3 Full-LTO + Hardware PGO, Wi-Fi HIF Study, Myaku-ARM64 Soak Fix, and Cortex-A53 NEON AI Kernels
+Date: 2026-12-29
+Hardware: Amazon Echo Dot 2nd Gen (biscuit, MediaTek MT8163V/B, 4x Cortex-A53 ARMv8.0-A + aes/pmull/sha1/sha2/crc32, 0 LSE, 512 MiB RAM, 5 GHz Wi-Fi)
+OS: Mainline-based aarch64 Linux 7.0.0-rc6
+Public Endpoint: https://biscuit.ciphore.com/
+
+================================================================
+1. BLOOD v4.3 FULL-LTO + HARDWARE PGO (blood-biscuit/)
+================================================================
+Code optimizations:
+- Cross-TLS-record response coalescing (conn.blood drains all decrypted TLS records per 64 KiB recv_upto before sealing/flushing)
+- Batched atomic counters (TunnelBatchCounters)
+- Zero-alloc Poll.wait event reuse (conn.blood + http_server.blood)
+- Single-pass byte-dispatch zero-alloc synthetic_visitor_ua (util.blood; eliminated #5 hottest function at 4.78M hits in live PGO profile)
+- ECHO_TCP_NOTSENT_LOWAT support
+
+Build & profile:
+- Profile: scratch/pgo/blood-v43.profdata (live Echo Dot traffic, 0 stale fn(s))
+- LLVM ARMv8 crypto unrolling: 943 -> 2,511 instructions
+- ARMv8.2 LSE instructions: 0
+- Stripped static aarch64-unknown-linux-musl binary: ~2.4 MiB
+
+Live Echo Dot results (https://biscuit.ciphore.com/):
+- /healthz (1,536c, v4.3 PGO): 0.0391 CPU-ms/req (first sub-40 us run; 8.2x less CPU than Go fused, 2.1x less than Rust v3)
+                               28.9k cycles/req (27.9k at 2,048c — 2.7x fewer than Rust v3)
+                               3.58 MiB peak RSS (30x smaller than Go fused)
+                               46.4 C max SoC | 3.18% user CPU | 18.5% total Echo CPU
+- Wire TX (v4.3 --pgo=off):    66.5-67.4 B/req TX @ 1,536c / 2,048c (0 errors, 5,945.9 req/s @ 2,048c)
+- mixed (1,000/s):             0 errors | 53.1k cycles/req | 9.63% total Echo CPU (90.4% idle) | 3.77 MiB RSS
+- mixed (3,500/s):             0.0627 CPU-ms/req (45.4k cycles/req) | 0.96 TX pkt/req (first sub-1.0 TX pkt/req mixed run)
+                               3.87 MiB peak RSS | 46.9 C max SoC
+- /healthz 1,536c single peak: 7,175.85 req/s (88,266/88,266 OK, 0 errors, 0.040 CPU-ms/req, 19.49% total CPU, 46.0 C)
+  (recorded during today's cubic A-B-B-A run below)
+
+================================================================
+2. NETWORK STACK & WI-FI HIF DISCOVERY (A-B-B-A cubic vs bbr on v4.2)
+================================================================
+- cubic paired avg: 5,977 req/s (7,175.85 peak, 660 ms avg p99)
+- bbr paired avg:   5,075 req/s (1,677 ms avg p99 — 2.5x worse tail latency)
+- Cause: on pfifo_fast (no tc qdisc swap on live wlan0), BBR falls back to software hrtimer pacing that fragments 5 GHz Wi-Fi A-MPDU bursts.
+- Hardware ceiling: across every run (3,678 -> 7,176 req/s), irq206 (AHB_SLAVE_HIF) pinned at ~5,300-6,000 IRQs/s while 80%+ CPU stayed idle, proving packet-rate across the MT6625L HIF is the true physical ceiling.
+- Persisted setting: net.ipv4.tcp_slow_start_after_idle=0 in server/dist/mainline-bootstrap.sh (keeping cubic).
+
+================================================================
+3. UPSTREAM MYAKU-ARM64 +11% TWO-HOUR SOAK LEAK FIX (myaku-arm64/)
+================================================================
+Root cause:
+- Monotonic index march in FIBER_RING (16 MiB / class) inside fiber_pool_set()
+- Unlock/re-push churn on NAMED_FOR_GOOD pinned stacks inside fiber_pool_shrink()
+
+Fix (+640 B binary delta in std/rt/fiber_stack.blood):
+- Patch: myaku-arm64/myaku-aarch64.patch (944 lines, SHA-256 3cba42fea48c3c2986a3ec21133bf160ad0df38c7526821c38a2a8f51097355a)
+- O(1) amortized disjoint window compaction (FIBER_RING_COMPACT = 256 = 1 page)
+- FIBER_CAME_COLD bit 63 tracking
+- In-lock single-pinned-stack compaction
+
+Live Echo Dot soak verification (myaku-soaktest, 15 s @ 6,000x fast-forward 2 ms / 5 ms shrink intervals ~= 25 hours of upstream 30 s cycles; 2,200 64 KiB + 2,200 256 KiB pinned Poll fibers):
+- Pre-fix (myaku-soaktest-pre):   60,656 KiB -> 72,660 KiB (+12,004 KiB / +11.7 MiB / +19.8% leak)
+- Post-fix (myaku-soaktest-post): 59,408 KiB -> 55,044 KiB (-4,364 KiB, flat at 55,044 +/- 40 KiB; 17,616 KiB / 17.2 MiB lower RSS than pre-fix)
+
+Post-fix native Echo Dot selftest (myaku-fiber-selftest-arm64):
+- WORKERS=4:                6/6 PASS (10,000 fibers in 27 ms, 32,193 switches, 13,003 steals)
+- WORKERS=4 MIGRATE=1 CHK:  6/6 PASS (32,794 switches, 21,221 steals, 0 TLS/FP faults)
+
+Post-fix artifacts (scratch/myaku-arm64/dist/):
+- myaku-fiber-selftest-arm64: 826,984 B | 0 LSE / 177,219 insns | 1,519 mrs tpidr_el0 | SHA-256 bfd9c65f407076c4dbf6729fce4d5361a10408fbddc73462ac78e7cd2ac4a0ea
+- myaku-bench-server-arm64:   880,936 B | 0 LSE / 188,776 insns | 1,742 mrs tpidr_el0 | SHA-256 749c2957f975341d21f19b1777cd4025efa5bed82104886dd829c69ff8ce5e61
+- myaku-soaktest-arm64:       791,144 B | 0 LSE / 166,939 insns | 1,404 mrs tpidr_el0 | SHA-256 8e4bc508af5dad770d0a48fe31dd528ce8647d2eb3f13bf02b087ca58de0a81e
+
+================================================================
+4. CORTEX-A53 ARMv8.0-A NEON AI KERNEL SPEEDUPS (engine/)
+================================================================
+Binary: biscuit-llm-arm64 (342,056 B / 334 KiB, MD5 fcbd02a590683e872e393dbe0d3982f3)
+Flags:  -flto -fno-math-errno | 0 LSE / 0 DOT / 0 FP16-ALU
+Validation: live Echo Dot --bench-kernels A/B, exact matching checksums, zero regressions across all 11 kernels (Cortex-A53 vzip/vqtbl permute-unit contention caught & reverted).
+
+Kernel                               Before -> After (ms)    Speedup / Notes
+------------------------------------------------------------------------------------------------
+vec_gelu_tanh_mul (n=2048)           0.2615 -> 0.0293        8.92x  (NEON Cody-Waite + Estrin, max_err = 4.77e-7)
+quant_act_q8 (K=2048)                0.0271 -> 0.0034        7.97x  (vcvtnq_s32_f32, bit-exact)
+quant_act_q5 (K=2048)                0.0270 -> 0.0035        7.71x  (vcvtnq_s32_f32, bit-exact)
+build_lut16 (nb=64)                  0.0135 -> 0.0061        2.21x  (branchless vld4_s8 + vtrn1q butterfly, bit-exact)
+build_lut8 (nb=64)                   0.0077 -> 0.0071        1.08x  (bit-exact)
+vec_attn_mqa (4x256, L=256)          1.1355 -> 0.7868        1.44x  (4-head tiled online-softmax, KV read once/4 heads)
+gemv_q8_smull (1024x1024, 3 thr)     0.4200 -> 0.3336        1.26x  (4-row NEON + hw vcvt_f32_f16)
+gemv_q8_smull (3072x1024, 3 thr)     1.2948 -> 1.0415        1.24x  (0.8871 ms / 3.77 GB/s on 4 thr)
+gemv_q4_tbl_s8 (3072x1024, 3 thr)    0.4570 -> 0.4383        +4.3%  (4.04 GB/s; 1024x1024 hits 6.68 GB/s / 23.74 GOPS @ 4 thr)
+gemv_i2_tbl_s8 (1024x1024)           0.0623 (3 thr)          33.68 GOPS @ 3 thr | 0.0472 ms (44.45 GOPS / 5.90 GB/s) @ 4 thr
+gemv_i2_tbl_s8 (3072x1024)           0.2000 (3 thr)          31.46 GOPS @ 3 thr | 0.1606 ms (39.17 GOPS) @ 4 thr

@@ -1,0 +1,5 @@
+Package {
+    name: "soaktest"
+    entry: "soaktest.main"
+    deps: [Dep { name: "myaku" }]
+}
