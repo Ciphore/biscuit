@@ -80,6 +80,14 @@ typedef struct {
     lut8_t     *l8;
     int32_t    *bsum;
 
+    /* Batched prefill scratch (B up to BISCUIT_PREFILL_BATCH=8, ~0.36 MiB total) */
+    float  *xb;
+    float  *hb;
+    float  *qkv_gu_b;
+    float  *attn_out_b;
+    int8_t *xt_buf;
+    float  *xd_buf;
+
     float *rope_inv_local;
     float *rope_inv_global;
     float *rope_cos_local;
@@ -132,6 +140,9 @@ int  engine_forward_token(
     uint64_t *out_cycles,
     uint64_t *out_instrs
 );
+
+/* Batched prefill forward pass starting at e->cur_pos (processes chunks of up to B=8). */
+int  engine_forward_tokens(biscuit_engine_t *e, const int *tokens, int n_tokens, int compute_last_logits);
 
 /* Prefill a sequence of tokens starting at e->cur_pos. */
 int  engine_prefill(biscuit_engine_t *e, const uint32_t *tokens, int n, int compute_last_logits);

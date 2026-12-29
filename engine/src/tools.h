@@ -97,6 +97,98 @@ int tool_parse_wikipedia_extract(const char *json, char *out_title, size_t title
 int tool_should_keep_search_snippet(const char *query, const char *search_snip, const char *hyd_snip);
 int tool_parse_wikipedia_search(const char *json, const char *query, char *out_title, size_t title_cap, char *out_snippet, size_t snip_cap);
 int tool_parse_ddg_instant_answer(const char *json, char *out_title, size_t title_cap, char *out_snippet, size_t snip_cap);
+
+/* Anti-hallucination, deterministic age, distance, and Wikidata structured-fact helpers. */
+typedef enum {
+    WD_KIND_NONE = 0,
+    WD_KIND_CEO,
+    WD_KIND_FOUNDER,
+    WD_KIND_POPULATION,
+    WD_KIND_DOB
+} wd_query_kind_t;
+
+int tool_parse_iso_date(const char *s, int *out_y, int *out_m, int *out_d);
+int tool_detect_future_year_query(const char *query, int today_y);
+int tool_compute_age_from_text(
+    const char *snippet,
+    int today_y,
+    int today_m,
+    int today_d,
+    int *out_age,
+    char *out_dob,
+    size_t out_dob_cap
+);
+int tool_parse_distance_query(const char *query, char *out_a, size_t a_cap, char *out_b, size_t b_cap);
+double tool_haversine_km(double lat1, double lon1, double lat2, double lon2);
+int tool_parse_wikidata_search(
+    const char *json,
+    const char *query,
+    int kind,
+    char *out_qid,
+    size_t qid_cap,
+    char *out_label,
+    size_t label_cap
+);
+int tool_parse_wikidata_claims_qids(
+    const char *json,
+    const char *prop,
+    int max_qids,
+    char out_qids[][24],
+    int *out_count
+);
+int tool_parse_wikidata_label(const char *json, const char *qid, char *out_label, size_t label_cap);
+int tool_parse_wikidata_dob(const char *json, char *out_iso_dob, size_t out_cap);
+int tool_parse_wikidata_population(const char *json, int64_t *out_pop, int *out_year);
+
+/* Zero-key live knowledge & utility router helpers (exported for unit tests). */
+int tool_try_unit_convert(const char *query, char *out_title, size_t title_cap, char *out_snippet, size_t snip_cap);
+int tool_match_crypto_query(const char *query, char out_sym[8], char out_name[24]);
+int tool_parse_coinbase_spot(
+    const char *json,
+    const char *sym,
+    const char *name,
+    const char *today,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap
+);
+int tool_parse_fx_query(const char *query, double *out_amount, char out_base[4], char out_target[4]);
+int tool_parse_erapi_rate(
+    const char *json,
+    const char *base,
+    const char *target,
+    double amount,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap
+);
+int tool_match_sports_query(const char *query, char out_sport[24], char out_league[16], char out_team[32]);
+int tool_parse_espn_scoreboard(
+    const char *json,
+    const char *league_label,
+    const char *team_filter,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap
+);
+int tool_is_hn_query(const char *query);
+int tool_parse_hn_frontpage(const char *json, char *out_title, size_t title_cap, char *out_snippet, size_t snip_cap);
+int tool_parse_dict_query(const char *query, char *out_term, size_t term_cap, int *out_slang_only);
+int tool_parse_free_dictionary(const char *json, char *out_title, size_t title_cap, char *out_snippet, size_t snip_cap);
+int tool_parse_urban_dictionary(const char *json, char *out_title, size_t title_cap, char *out_snippet, size_t snip_cap);
+size_t tool_strip_markdown_links(const char *src, char *dst, size_t dst_cap);
+int tool_parse_grokipedia_search(
+    const char *json,
+    const char *query,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap
+);
+
 int tool_web_search(
     const char *query,
     int timeout_ms,

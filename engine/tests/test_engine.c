@@ -1332,7 +1332,10 @@ static void test_tools_and_mock_http(void) {
 
     assert(tool_parse_call("<start_function_call>call:get_device_telemetry{}<end_function_call>", &c) == 0);
     assert(tool_execute(&c, hp, fg, sizeof(fg), jout, sizeof(jout)) == 0);
-    assert(strstr(fg, "cpu_pct:12.5") && strstr(fg, "active_visitors:3"));
+    assert(strstr(fg, "cpu_temp_c:") && strstr(fg, "ram_free_mb:200") &&
+           strstr(fg, "ram_total_mb:468") && strstr(fg, "uptime_h:"));
+    assert(strstr(jout, "\"cpu_temp_c\":") && strstr(jout, "\"ram_free_mb\":200") &&
+           strstr(jout, "\"ram_total_mb\":468") && strstr(jout, "\"uptime_h\":"));
     pthread_join(th, NULL);
 
     printf("PASS: test_tools_and_mock_http\n");
@@ -1976,6 +1979,25 @@ static void test_web_search_and_active_rag(void) {
     assert(biscuit_should_arm_auto_rag("Are you sure about that?") == 0);
     assert(biscuit_should_arm_auto_rag("Can you spell Mississippi?") == 0);
     assert(biscuit_should_arm_auto_rag("Write me a short story?") == 0);
+    assert(biscuit_should_arm_auto_rag("what does a cow say?") == 0);
+    assert(biscuit_should_arm_auto_rag("what does the dog say?") == 0);
+    assert(biscuit_should_arm_auto_rag("what does rizz mean?") == 1);
+    assert(biscuit_should_arm_auto_rag("what does the word ephemeral mean?") == 1);
+    assert(biscuit_should_arm_auto_rag("price of bitcoin") == 1);
+    assert(biscuit_should_arm_auto_rag("btc price") == 1);
+    assert(biscuit_should_arm_auto_rag("how much is ethereum?") == 1);
+    assert(biscuit_should_arm_auto_rag("100 eur to usd") == 1);
+    assert(biscuit_should_arm_auto_rag("usd to jpy") == 1);
+    assert(biscuit_should_arm_auto_rag("72F to Celsius") == 1);
+    assert(biscuit_should_arm_auto_rag("convert 72F to C") == 1);
+    assert(biscuit_should_arm_auto_rag("541 meters to km") == 1);
+    assert(biscuit_should_arm_auto_rag("100 km to miles") == 1);
+    assert(biscuit_should_arm_auto_rag("nba scores") == 1);
+    assert(biscuit_should_arm_auto_rag("lakers score") == 1);
+    assert(biscuit_should_arm_auto_rag("hacker news front page") == 1);
+    assert(biscuit_should_arm_auto_rag("define ephemeral") == 1);
+    assert(biscuit_should_arm_auto_rag("definition of ephemeral") == 1);
+    assert(biscuit_should_arm_auto_rag("meaning of ephemeral") == 1);
 
     /* 7. Rolling entropy tracker: ignores whitespace/<think>, triggers at >=6 tokens >2.2b, disarms on tool call */
     auto_rag_tracker_t tr;
@@ -2138,6 +2160,370 @@ static void test_mixed_q8_and_kv2048(const char *path) {
     printf("PASS: test_mixed_q8_and_kv2048 (per-tensor Q8_0_ROW + Q4_0_TILE/Q5_S8 + KV_MAX=2048 OK)\n");
 }
 
+static void test_batched_prefill_and_q8_kv_parity(const char *tmp_q3, const char *tmp_mix) {
+    /* 1. Direct dot2_q8_q8 / vec_attn_gqa_layer_q8 parity vs scalar FP32-dequantized Q8_0 KV reference */
+    const int NH = 4, NKV = 2, HD = 64, CAP = 32, POS = 45, WIN = 28;
+    const int nb = HD / 32;
+    const int kv_dim = NKV * HD;
+    const int kv_blk_stride = NKV * nb;
+    float *q = (float *)malloc((size_t)NH * HD * sizeof(float));
+    float *kf = (float *)malloc((size_t)CAP * kv_dim * sizeof(float));
+    float *vf = (float *)malloc((size_t)CAP * kv_dim * sizeof(float));
+    block_q8_0_t *kc = (block_q8_0_t *)calloc((size_t)CAP * kv_blk_stride, sizeof(block_q8_0_t));
+    block_q8_0_t *vc = (block_q8_0_t *)calloc((size_t)CAP * kv_blk_stride, sizeof(block_q8_0_t));
+    float *out_fast = (float *)calloc((size_t)NH * HD, sizeof(float));
+    float *out_ref  = (float *)calloc((size_t)NH * HD, sizeof(float));
+    assert(q && kf && vf && kc && vc && out_fast && out_ref);
+
+    for (int i = 0; i < NH * HD; i++) q[i] = rng_f32() * 1.5f;
+    for (int s = 0; s < CAP; s++) {
+        for (int i = 0; i < kv_dim; i++) {
+            kf[s * kv_dim + i] = rng_f32() * 1.2f;
+            vf[s * kv_dim + i] = rng_f32() * 1.2f;
+        }
+        kv_quantize_q8_0(kc + (size_t)s * kv_blk_stride, kf + (size_t)s * kv_dim, kv_dim);
+        kv_quantize_q8_0(vc + (size_t)s * kv_blk_stride, vf + (size_t)s * kv_dim, kv_dim);
+    }
+
+    float scale = 1.0f / sqrtf((float)HD);
+    vec_attn_gqa_layer_q8(out_fast, q, kc, vc, NH, NKV, HD, POS, WIN, CAP, scale);
+
+    /* Scalar reference using exact dequantized Q8_0 K/V (q quantized to Q8_0 only introduces ~1e-2 error) */
+    int start = (POS + 1 > WIN) ? (POS + 1 - WIN) : 0;
+    int group_sz = NH / NKV;
+    for (int h = 0; h < NH; h++) {
+        int kvh = h / group_sz;
+        const float *qh = q + (size_t)h * HD;
+        float sc[64];
+        int n = 0;
+        float mx = -INFINITY;
+        for (int t = start; t <= POS; t++) {
+            int slot = t % CAP;
+            const block_q8_0_t *kt = kc + (size_t)slot * kv_blk_stride + kvh * nb;
+            float dot = 0.0f;
+            for (int b = 0; b < nb; b++) {
+                float kd = bsct_f16_to_f32(kt[b].d);
+                for (int j = 0; j < 32; j++) dot += qh[b * 32 + j] * (kd * (float)kt[b].qs[j]);
+            }
+            sc[n] = dot * scale;
+            if (sc[n] > mx) mx = sc[n];
+            n++;
+        }
+        float sum = 0.0f;
+        for (int i = 0; i < n; i++) { sc[i] = expf(sc[i] - mx); sum += sc[i]; }
+        float *oh = out_ref + (size_t)h * HD;
+        memset(oh, 0, (size_t)HD * sizeof(float));
+        int idx = 0;
+        for (int t = start; t <= POS; t++, idx++) {
+            int slot = t % CAP;
+            float w = sc[idx] / sum;
+            const block_q8_0_t *vt = vc + (size_t)slot * kv_blk_stride + kvh * nb;
+            for (int b = 0; b < nb; b++) {
+                float vd = bsct_f16_to_f32(vt[b].d);
+                for (int j = 0; j < 32; j++) oh[b * 32 + j] += w * (vd * (float)vt[b].qs[j]);
+            }
+        }
+    }
+    float max_attn_diff = 0.0f;
+    for (int i = 0; i < NH * HD; i++) {
+        float d = fabsf(out_fast[i] - out_ref[i]);
+        if (d > max_attn_diff) max_attn_diff = d;
+        assert_close(out_fast[i], out_ref[i], 0.04f, "dot2_q8_q8_attn_parity");
+    }
+    free(q); free(kf); free(vf); free(kc); free(vc); free(out_fast); free(out_ref);
+
+    /* 2. Batched engine_forward_tokens() parity vs M=1 engine_forward_token() on both models */
+    const char *models[2] = { tmp_q3, tmp_mix };
+    int prompt_toks[11] = { 1, 5, 12, 7, 23, 9, 14, 3, 18, 6, 11 };
+    for (int mi = 0; mi < 2; mi++) {
+        biscuit_engine_t e_seq, e_bat;
+        char err[128];
+        assert(engine_init(&e_seq, models[mi], 2, 16, err, sizeof(err)) == 0);
+        assert(engine_init(&e_bat, models[mi], 2, 16, err, sizeof(err)) == 0);
+        e_seq.act_mode = BSCT_ACT_Q8;
+        e_bat.act_mode = BSCT_ACT_Q8;
+
+        for (int i = 0; i < 11; i++) {
+            int want_l = (i == 10);
+            assert(engine_forward_token(&e_seq, (uint32_t)prompt_toks[i], (uint32_t)i, want_l, NULL, NULL, NULL) == 0);
+            e_seq.cur_pos++;
+        }
+        assert(engine_forward_tokens(&e_bat, prompt_toks, 11, 1) == 0);
+        assert(e_bat.cur_pos == e_seq.cur_pos);
+
+        float max_l_diff = 0.0f;
+        for (uint32_t v = 0; v < e_seq.model.header.vocab_size; v++) {
+            assert(isfinite(e_seq.logits[v]) && isfinite(e_bat.logits[v]));
+            float d = fabsf(e_bat.logits[v] - e_seq.logits[v]);
+            if (d > max_l_diff) max_l_diff = d;
+            assert_close(e_bat.logits[v], e_seq.logits[v], 0.08f, "batched_prefill_parity");
+        }
+        /* Check KV continuity by decoding one more token on both */
+        assert(engine_forward_token(&e_seq, 4, e_seq.cur_pos, 1, NULL, NULL, NULL) == 0);
+        assert(engine_forward_token(&e_bat, 4, e_bat.cur_pos, 1, NULL, NULL, NULL) == 0);
+        for (uint32_t v = 0; v < e_seq.model.header.vocab_size; v++) {
+            assert_close(e_bat.logits[v], e_seq.logits[v], 0.08f, "batched_prefill_next_tok_parity");
+        }
+        engine_free(&e_seq);
+        engine_free(&e_bat);
+        (void)max_l_diff;
+    }
+    printf("PASS: test_batched_prefill_and_q8_kv_parity (dot2_q8_q8 max_diff=%.4f, B=8+3 parity OK)\n", max_attn_diff);
+}
+
+static void test_track2_wikidata_age_distance_guards(void) {
+    /* 1. Future-year guard */
+    assert(tool_detect_future_year_query("Who won the 2027 Super Bowl?", 2026) == 2027);
+    assert(tool_detect_future_year_query("2028 Olympics medalists", 2026) == 2028);
+    assert(tool_detect_future_year_query("Who won the 2026 Super Bowl?", 2026) == 0);
+    assert(tool_detect_future_year_query("GTA 6 release in 2027", 2026) == 0);
+
+    /* 2. Deterministic age computation */
+    int age = 0;
+    char dob[64];
+    assert(tool_compute_age_from_text("Sabrina Carpenter (born May 11, 1999) is an American singer.", 2026, 12, 29, &age, dob, sizeof(dob)) == 0);
+    assert(age == 27 && strcmp(dob, "May 11, 1999") == 0);
+    assert(tool_compute_age_from_text("Elon Musk (born 28 June 1971) is an entrepreneur.", 2026, 6, 27, &age, dob, sizeof(dob)) == 0);
+    assert(age == 54 && strcmp(dob, "June 28, 1971") == 0);
+    assert(tool_compute_age_from_text("Elon Musk (born 28 June 1971) is an entrepreneur.", 2026, 6, 28, &age, dob, sizeof(dob)) == 0);
+    assert(age == 55);
+    assert(tool_compute_age_from_text("born 1989-12-13", 2026, 12, 29, &age, dob, sizeof(dob)) == 0);
+    assert(age == 37 && strcmp(dob, "December 13, 1989") == 0);
+    assert(tool_compute_age_from_text("+1971-06-28T00:00:00Z", 2026, 12, 29, &age, dob, sizeof(dob)) == 0);
+    assert(age == 55 && strcmp(dob, "June 28, 1971") == 0);
+
+    /* 3. Haversine distance parser & math */
+    char pa[64], pb[64];
+    assert(tool_parse_distance_query("how far is LA from SF?", pa, sizeof(pa), pb, sizeof(pb)) == 0);
+    assert(strcmp(pa, "Los Angeles") == 0 && strcmp(pb, "San Francisco") == 0);
+    assert(tool_parse_distance_query("LA distance from SF", pa, sizeof(pa), pb, sizeof(pb)) == 0);
+    assert(strcmp(pa, "Los Angeles") == 0 && strcmp(pb, "San Francisco") == 0);
+    assert(tool_parse_distance_query("distance between New York and Tokyo in miles", pa, sizeof(pa), pb, sizeof(pb)) == 0);
+    assert(strcmp(pa, "New York") == 0 && strcmp(pb, "Tokyo") == 0);
+    double la_sf_km = tool_haversine_km(34.0522, -118.2437, 37.7749, -122.4194);
+    assert(la_sf_km > 550.0 && la_sf_km < 570.0);
+    double nyc_ldn_km = tool_haversine_km(40.7128, -74.0060, 51.5074, -0.1278);
+    assert(nyc_ldn_km > 5540.0 && nyc_ldn_km < 5600.0);
+
+    /* 4. Wikidata search scoring & disambiguation */
+    char qid[24], label[128];
+    assert(tool_parse_wikidata_search(
+        "{\"search\":["
+        "{\"id\":\"Q89\",\"label\":\"Apple\",\"description\":\"edible fruit\"},"
+        "{\"id\":\"Q312\",\"label\":\"Apple Inc.\",\"description\":\"American multinational technology company\"}"
+        "]}", "who is the CEO of Apple?", WD_KIND_CEO, qid, sizeof(qid), label, sizeof(label)) == 0);
+    assert(strcmp(qid, "Q312") == 0);
+
+    assert(tool_parse_wikidata_search(
+        "{\"search\":["
+        "{\"id\":\"Q999\",\"label\":\"Taylor Swift\",\"description\":\"2006 studio album\"},"
+        "{\"id\":\"Q26876\",\"label\":\"Taylor Swift\",\"description\":\"American singer-songwriter\"}"
+        "]}", "how old is Taylor Swift?", WD_KIND_DOB, qid, sizeof(qid), label, sizeof(label)) == 0);
+    assert(strcmp(qid, "Q26876") == 0);
+
+    assert(tool_parse_wikidata_search(
+        "{\"search\":["
+        "{\"id\":\"Q111\",\"label\":\"Tokyo\",\"description\":\"2019 song\"},"
+        "{\"id\":\"Q1490\",\"label\":\"Tokyo\",\"description\":\"capital and largest city of Japan\"}"
+        "]}", "population of Tokyo", WD_KIND_POPULATION, qid, sizeof(qid), label, sizeof(label)) == 0);
+    assert(strcmp(qid, "Q1490") == 0);
+
+    /* 5. Wikidata claims: P169 / P112 / P569 / P1082 + mul label fallback */
+    char qids[4][24];
+    int qcnt = 0;
+    assert(tool_parse_wikidata_claims_qids(
+        "{\"claims\":{\"P169\":["
+        "{\"rank\":\"deprecated\",\"mainsnak\":{\"snaktype\":\"value\",\"datavalue\":{\"value\":{\"id\":\"Q1\"}}}},"
+        "{\"rank\":\"normal\",\"qualifiers\":{\"P582\":[{\"datavalue\":{\"value\":{\"time\":\"+2011-08-24T00:00:00Z\"}}}]},\"mainsnak\":{\"snaktype\":\"value\",\"datavalue\":{\"value\":{\"id\":\"Q19837\"}}}},"
+        "{\"rank\":\"preferred\",\"mainsnak\":{\"snaktype\":\"value\",\"datavalue\":{\"value\":{\"id\":\"Q265852\"}}}}"
+        "]}}", "P169", 1, qids, &qcnt) == 0);
+    assert(qcnt == 1 && strcmp(qids[0], "Q265852") == 0);
+
+    assert(tool_parse_wikidata_label(
+        "{\"entities\":{\"Q265852\":{\"labels\":{\"mul\":{\"language\":\"mul\",\"value\":\"Tim Cook\"}}}}}",
+        "Q265852", label, sizeof(label)) == 0);
+    assert(strcmp(label, "Tim Cook") == 0);
+
+    char iso_dob[24];
+    assert(tool_parse_wikidata_dob(
+        "{\"claims\":{\"P569\":["
+        "{\"rank\":\"deprecated\",\"mainsnak\":{\"datavalue\":{\"value\":{\"time\":\"+1990-01-01T00:00:00Z\"}}}},"
+        "{\"rank\":\"normal\",\"mainsnak\":{\"datavalue\":{\"value\":{\"time\":\"+1971-06-28T00:00:00Z\"}}}}"
+        "]}}", iso_dob, sizeof(iso_dob)) == 0);
+    assert(strcmp(iso_dob, "1971-06-28") == 0);
+
+    int64_t pop = 0;
+    int yr = 0;
+    assert(tool_parse_wikidata_population(
+        "{\"claims\":{\"P1082\":["
+        "{\"rank\":\"normal\",\"qualifiers\":{\"P585\":[{\"datavalue\":{\"value\":{\"time\":\"+2020-01-01T00:00:00Z\"}}}]},\"mainsnak\":{\"datavalue\":{\"value\":{\"amount\":\"+14047594\"}}}},"
+        "{\"rank\":\"preferred\",\"qualifiers\":{\"P585\":[{\"datavalue\":{\"value\":{\"time\":\"+2024-01-01T00:00:00Z\"}}}]},\"mainsnak\":{\"datavalue\":{\"value\":{\"amount\":\"+14178241\"}}}}"
+        "]}}", &pop, &yr) == 0);
+    assert(pop == 14178241 && yr == 2024);
+
+    /* 6. Strict 2-of-2 / 70% keyword + exact 4-digit year gate */
+    char title[160], snip[1024];
+    assert(tool_parse_wikipedia_search(
+        "{\"query\":{\"search\":[{\"ns\":0,\"title\":\"Super Bowl LVII\",\"snippet\":\"The 2023 Super Bowl was played in Glendale.\"}]}}",
+        "2024 Super Bowl winner", title, sizeof(title), snip, sizeof(snip)) != 0);
+    assert(tool_parse_wikipedia_search(
+        "{\"query\":{\"search\":[{\"ns\":0,\"title\":\"Python language\",\"snippet\":\"Python is a high-level programming language created by Guido.\"}]}}",
+        "Python compiler", title, sizeof(title), snip, sizeof(snip)) != 0); /* 1 of 2 keywords rejected */
+    assert(tool_parse_wikipedia_search(
+        "{\"query\":{\"search\":[{\"ns\":0,\"title\":\"One World Trade\",\"snippet\":\"One World Trade tower in Manhattan.\"}]}}",
+        "One World Trade Center", title, sizeof(title), snip, sizeof(snip)) == 0); /* 3 of 4 = 75% >= 70% */
+    assert(tool_parse_wikipedia_search(
+        "{\"query\":{\"search\":[{\"ns\":0,\"title\":\"Manhattan\",\"snippet\":\"Quantum mechanics in Manhattan.\"}]}}",
+        "quantum entanglement photon bell", title, sizeof(title), snip, sizeof(snip)) != 0); /* 1 of 4 rejected */
+
+    printf("PASS: test_track2_wikidata_age_distance_guards\n");
+}
+
+static void test_zero_key_providers(void) {
+    char title[160], snip[1024];
+
+    /* 1. Local Deterministic Unit Converter */
+    assert(tool_try_unit_convert("72F to Celsius", title, sizeof(title), snip, sizeof(snip)) == 1);
+    assert(strstr(snip, "22.22\xC2\xB0""C") != NULL);
+    assert(tool_try_unit_convert("convert 72F to C", title, sizeof(title), snip, sizeof(snip)) == 1);
+    assert(strstr(snip, "22.22\xC2\xB0""C") != NULL);
+    assert(tool_try_unit_convert("25 C to F", title, sizeof(title), snip, sizeof(snip)) == 1);
+    assert(strstr(snip, "77\xC2\xB0""F") != NULL);
+    assert(tool_try_unit_convert("541 meters to km", title, sizeof(title), snip, sizeof(snip)) == 1);
+    assert(strstr(snip, "0.541 km") != NULL);
+    assert(tool_try_unit_convert("100 km to miles", title, sizeof(title), snip, sizeof(snip)) == 1);
+    assert(strstr(snip, "62.14 miles") != NULL);
+    assert(tool_try_unit_convert("50 miles to km", title, sizeof(title), snip, sizeof(snip)) == 1);
+    assert(strstr(snip, "80.47 km") != NULL);
+    assert(tool_try_unit_convert("150 lbs to kg", title, sizeof(title), snip, sizeof(snip)) == 1);
+    assert(strstr(snip, "68.04 kg") != NULL);
+    assert(tool_try_unit_convert("70 kg to lbs", title, sizeof(title), snip, sizeof(snip)) == 1);
+    assert(strstr(snip, "154.32 lbs") != NULL);
+    assert(tool_try_unit_convert("6 feet to meters", title, sizeof(title), snip, sizeof(snip)) == 1);
+    assert(strstr(snip, "1.83 m") != NULL);
+    assert(tool_try_unit_convert("6 ft to cm", title, sizeof(title), snip, sizeof(snip)) == 1);
+    assert(strstr(snip, "182.88 cm") != NULL);
+    assert(tool_try_unit_convert("10 oz to grams", title, sizeof(title), snip, sizeof(snip)) == 1);
+    assert(strstr(snip, "283.5 g") != NULL);
+    assert(tool_try_unit_convert("1 gallon to liters", title, sizeof(title), snip, sizeof(snip)) == 1);
+    assert(strstr(snip, "3.79 L") != NULL);
+    assert(tool_try_unit_convert("100 EUR to USD", title, sizeof(title), snip, sizeof(snip)) == 0);
+    assert(tool_try_unit_convert("LA to SF", title, sizeof(title), snip, sizeof(snip)) == 0);
+
+    /* 2. Coinbase crypto spot price */
+    char sym[8], cname[24];
+    assert(tool_match_crypto_query("price of bitcoin", sym, cname) == 1 && strcmp(sym, "BTC") == 0);
+    assert(tool_match_crypto_query("btc price", sym, cname) == 1 && strcmp(sym, "BTC") == 0);
+    assert(tool_match_crypto_query("how much is ethereum", sym, cname) == 1 && strcmp(sym, "ETH") == 0);
+    assert(tool_match_crypto_query("sol price", sym, cname) == 1 && strcmp(sym, "SOL") == 0);
+    assert(tool_match_crypto_query("who created bitcoin", sym, cname) == 0);
+    assert(tool_parse_coinbase_spot("{\"data\":{\"amount\":\"48015.3\",\"base\":\"BTC\",\"currency\":\"USD\"}}",
+                                    "BTC", "Bitcoin", "2026-12-29", title, sizeof(title), snip, sizeof(snip)) == 0);
+    assert(strcmp(snip, "Bitcoin (BTC) live spot price: $48,015.30 USD (as of 2026-12-29).") == 0);
+    assert(tool_parse_coinbase_spot("{\"data\":{\"amount\":\"0.04621\",\"base\":\"DOGE\",\"currency\":\"USD\"}}",
+                                    "DOGE", "Dogecoin", "2026-12-29", title, sizeof(title), snip, sizeof(snip)) == 0);
+    assert(strstr(snip, "$0.0462 USD") != NULL);
+
+    /* 3. Open ER-API FX conversion */
+    double amt = 0.0;
+    char base[4], tgt[4];
+    assert(tool_parse_fx_query("100 EUR to USD", &amt, base, tgt) == 1 &&
+           fabs(amt - 100.0) < 1e-6 && strcmp(base, "EUR") == 0 && strcmp(tgt, "USD") == 0);
+    assert(tool_parse_fx_query("USD to JPY", &amt, base, tgt) == 1 &&
+           fabs(amt - 1.0) < 1e-6 && strcmp(base, "USD") == 0 && strcmp(tgt, "JPY") == 0);
+    assert(tool_parse_fx_query("50 GBP in USD", &amt, base, tgt) == 1 &&
+           fabs(amt - 50.0) < 1e-6 && strcmp(base, "GBP") == 0 && strcmp(tgt, "USD") == 0);
+    assert(tool_parse_fx_query("exchange rate USD to CAD", &amt, base, tgt) == 1 &&
+           strcmp(base, "USD") == 0 && strcmp(tgt, "CAD") == 0);
+    assert(tool_parse_fx_query("USD to USD", &amt, base, tgt) == 0);
+    assert(tool_parse_erapi_rate(
+        "{\"result\":\"success\",\"base_code\":\"EUR\",\"rates\":{\"USD\":1.0961,\"EUR\":1,\"JPY\":162.5}}",
+        "EUR", "USD", 100.0, title, sizeof(title), snip, sizeof(snip)) == 0);
+    assert(strstr(snip, "100 EUR = 109.61 USD") != NULL && strstr(snip, "1.0961 USD") != NULL);
+
+    /* 4. ESPN public scoreboard */
+    char sport[24], league[16], team[32];
+    assert(tool_match_sports_query("nba scores", sport, league, team) == 1 &&
+           strcmp(sport, "basketball") == 0 && strcmp(league, "nba") == 0 && team[0] == '\0');
+    assert(tool_match_sports_query("did the Eagles win?", sport, league, team) == 1 &&
+           strcmp(sport, "football") == 0 && strcmp(league, "nfl") == 0 && strcmp(team, "Eagles") == 0);
+    assert(tool_match_sports_query("lakers score", sport, league, team) == 1 &&
+           strcmp(league, "nba") == 0 && strcmp(team, "Lakers") == 0);
+    const char *espn_sample =
+        "{\"events\":["
+        "{\"name\":\"Chicago Bulls at Atlanta Hawks\",\"shortName\":\"CHI @ ATL\",\"competitions\":[{\"competitors\":["
+        "{\"homeAway\":\"home\",\"score\":\"0\",\"team\":{\"shortDisplayName\":\"Hawks\",\"displayName\":\"Atlanta Hawks\",\"abbreviation\":\"ATL\"}},"
+        "{\"homeAway\":\"away\",\"score\":\"0\",\"team\":{\"shortDisplayName\":\"Bulls\",\"displayName\":\"Chicago Bulls\",\"abbreviation\":\"CHI\"}}"
+        "],\"status\":{\"type\":{\"state\":\"pre\",\"shortDetail\":\"12/29 - 7:00 PM EST\"}}}]},"
+        "{\"name\":\"Houston Texans at Philadelphia Eagles\",\"shortName\":\"HOU @ PHI\",\"competitions\":[{\"competitors\":["
+        "{\"homeAway\":\"home\",\"score\":\"13\",\"team\":{\"shortDisplayName\":\"Eagles\",\"displayName\":\"Philadelphia Eagles\",\"abbreviation\":\"PHI\"}},"
+        "{\"homeAway\":\"away\",\"score\":\"17\",\"team\":{\"shortDisplayName\":\"Texans\",\"displayName\":\"Houston Texans\",\"abbreviation\":\"HOU\"}}"
+        "],\"status\":{\"type\":{\"state\":\"post\",\"shortDetail\":\"Final\"}}}]}"
+        "]}";
+    assert(tool_parse_espn_scoreboard(espn_sample, "NFL", "Eagles", title, sizeof(title), snip, sizeof(snip)) == 0);
+    assert(strcmp(snip, "Texans 17, Eagles 13 (Final).") == 0);
+    assert(tool_parse_espn_scoreboard(espn_sample, "NBA", "", title, sizeof(title), snip, sizeof(snip)) == 0);
+    assert(strstr(snip, "Bulls at Hawks (12/29 - 7:00 PM EST)") != NULL);
+
+    /* 5. Hacker News Algolia front page */
+    assert(tool_is_hn_query("hacker news front page") == 1);
+    assert(tool_is_hn_query("top tech news") == 1);
+    assert(tool_is_hn_query("weather in tokyo") == 0);
+    assert(tool_parse_hn_frontpage(
+        "{\"hits\":["
+        "{\"_highlightResult\":{\"title\":{\"value\":\"<em>Wrong</em>\"}},\"title\":\"A 26-year-old glibc bug\",\"points\":537},"
+        "{\"title\":\"Europe's Electricity, Live\",\"points\":529},"
+        "{\"title\":\"Marlin-4B model\",\"points\":416}"
+        "]}", title, sizeof(title), snip, sizeof(snip)) == 0);
+    assert(strstr(snip, "1. A 26-year-old glibc bug (537 pts)") != NULL);
+    assert(strstr(snip, "2. Europe's Electricity, Live (529 pts)") != NULL);
+    assert(strstr(snip, "Wrong") == NULL);
+
+    /* 6. Free Dictionary & Urban Dictionary */
+    char term[64];
+    int slang = 0;
+    assert(tool_parse_dict_query("what does a cow say?", term, sizeof(term), &slang) == 0);
+    assert(tool_parse_dict_query("what does rizz mean?", term, sizeof(term), &slang) == 1 &&
+           strcmp(term, "rizz") == 0 && slang == 0);
+    assert(tool_parse_dict_query("define ephemeral", term, sizeof(term), &slang) == 1 &&
+           strcmp(term, "ephemeral") == 0 && slang == 0);
+    assert(tool_parse_dict_query("slang brainrot", term, sizeof(term), &slang) == 1 &&
+           strcmp(term, "brainrot") == 0 && slang == 1);
+
+    assert(tool_parse_free_dictionary(
+        "[{\"word\":\"ephemeral\",\"meanings\":[{\"partOfSpeech\":\"noun\",\"definitions\":[{\"definition\":\"Something which lasts for a short period of time.\"}]}]}]",
+        title, sizeof(title), snip, sizeof(snip)) == 0);
+    assert(strcmp(snip, "ephemeral (noun): Something which lasts for a short period of time.") == 0);
+
+    assert(tool_parse_urban_dictionary(
+        "{\"list\":[{\"word\":\"Rizz\",\"definition\":\"Another [word] for [charisma] and charm.\"}]}",
+        title, sizeof(title), snip, sizeof(snip)) == 0);
+    assert(strcmp(snip, "Rizz (slang): Another word for charisma and charm.") == 0);
+    assert(strchr(snip, '[') == NULL && strchr(snip, ']') == NULL);
+
+    /* 7. Grokipedia markdown stripping + JSON parser + relevance/year gate */
+    char stripped[512];
+    tool_strip_markdown_links("See [One World Trade Center](https://grokipedia.com/page/OWTC) [](https://x.io) now.", stripped, sizeof(stripped));
+    assert(strcmp(stripped, "See One World Trade Center  now.") == 0);
+    tool_strip_markdown_links("/celebs/a44169355/taylor-swift/) The family maintained records.", stripped, sizeof(stripped));
+    assert(strcmp(stripped, "The family maintained records.") == 0);
+    tool_strip_markdown_links(", by Elon Musk, who invested $100 million.", stripped, sizeof(stripped));
+    assert(strcmp(stripped, "by Elon Musk, who invested $100 million.") == 0);
+
+    assert(tool_parse_grokipedia_search(
+        "{\"results\":["
+        "{\"slug\":\"Bad\",\"title\":\"Taylor Swift discography\",\"snippet\":\"Song | 3:21 | | 4. | Picture | 2:55\"},"
+        "{\"slug\":\"Taylor_Swift\",\"title\":\"Taylor Swift\",\"snippet\":\"/celebs/a44/) Taylor Alison Swift (born December 13, 1989) is an American singer-songwriter.\"}"
+        "]}", "Taylor Swift", title, sizeof(title), snip, sizeof(snip)) == 0);
+    assert(strcmp(title, "Taylor Swift") == 0 && strstr(snip, "born December 13, 1989") != NULL);
+    assert(strstr(snip, "/celebs/") == NULL);
+    assert(tool_parse_grokipedia_search(
+        "{\"results\":[{\"slug\":\"X\",\"title\":\"Super Bowl LVII\",\"snippet\":\"The 2023 Super Bowl was played in Arizona.\"}]}",
+        "2024 Super Bowl winner", title, sizeof(title), snip, sizeof(snip)) != 0);
+
+    printf("PASS: test_zero_key_providers (unit-convert, coinbase, er-api, espn, hn, dict/urban, grokipedia OK)\n");
+}
+
 int main(void) {
     const char *tmp = "/tmp/biscuit-unit-test.bsct";
     const char *tmp_q3 = "/tmp/biscuit-unit-test-qwen3.bsct";
@@ -2151,7 +2537,10 @@ int main(void) {
     test_qwen3_bpe_fsm_forward_and_greedy(tmp_q3);
     test_tools_and_mock_http();
     test_web_search_and_active_rag();
+    test_track2_wikidata_age_distance_guards();
+    test_zero_key_providers();
     test_mixed_q8_and_kv2048(tmp_mix);
+    test_batched_prefill_and_q8_kv_parity(tmp_q3, tmp_mix);
     test_daemon_turnstile(tmp);
     test_daemon_sse_stream(tmp);
     test_daemon_qwen3_status_and_kv_boundary(tmp_q3);

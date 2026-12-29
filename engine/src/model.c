@@ -92,6 +92,7 @@ static size_t layout_arena(biscuit_engine_t *e, uint8_t *base) {
     uint32_t max_k = H;
     if (q_dim > max_k) max_k = q_dim;
     if (FF > max_k) max_k = FF;
+    uint32_t qkv_gu_dim = (2u * FF > qkv_dim) ? (2u * FF) : qkv_dim;
 
     size_t off = 0;
 
@@ -150,12 +151,19 @@ static size_t layout_arena(biscuit_engine_t *e, uint8_t *base) {
     e->l8       = (lut8_t *)arena_bump(base, &off, (size_t)(max_k / 4u) * sizeof(lut8_t));
     e->bsum     = (int32_t *)arena_bump(base, &off, (size_t)(max_k / 32u) * sizeof(int32_t));
 
+    e->xb         = (float *)arena_bump(base, &off, (size_t)BISCUIT_PREFILL_BATCH * (size_t)H * sizeof(float));
+    e->hb         = (float *)arena_bump(base, &off, (size_t)BISCUIT_PREFILL_BATCH * (size_t)H * sizeof(float));
+    e->qkv_gu_b   = (float *)arena_bump(base, &off, (size_t)BISCUIT_PREFILL_BATCH * (size_t)qkv_gu_dim * sizeof(float));
+    e->attn_out_b = (float *)arena_bump(base, &off, (size_t)BISCUIT_PREFILL_BATCH * (size_t)q_dim * sizeof(float));
+    e->xt_buf     = (int8_t *)arena_bump(base, &off, (size_t)BISCUIT_PREFILL_BATCH * (size_t)max_k);
+    e->xd_buf     = (float *)arena_bump(base, &off, (size_t)BISCUIT_PREFILL_BATCH * (size_t)(max_k / 32u) * sizeof(float));
+
     e->rope_inv_local  = (float *)arena_bump(base, &off, (size_t)half_dim * sizeof(float));
     e->rope_inv_global = (float *)arena_bump(base, &off, (size_t)half_dim * sizeof(float));
-    e->rope_cos_local  = (float *)arena_bump(base, &off, (size_t)half_dim * sizeof(float));
-    e->rope_sin_local  = (float *)arena_bump(base, &off, (size_t)half_dim * sizeof(float));
-    e->rope_cos_global = (float *)arena_bump(base, &off, (size_t)half_dim * sizeof(float));
-    e->rope_sin_global = (float *)arena_bump(base, &off, (size_t)half_dim * sizeof(float));
+    e->rope_cos_local  = (float *)arena_bump(base, &off, (size_t)BISCUIT_PREFILL_BATCH * (size_t)half_dim * sizeof(float));
+    e->rope_sin_local  = (float *)arena_bump(base, &off, (size_t)BISCUIT_PREFILL_BATCH * (size_t)half_dim * sizeof(float));
+    e->rope_cos_global = (float *)arena_bump(base, &off, (size_t)BISCUIT_PREFILL_BATCH * (size_t)half_dim * sizeof(float));
+    e->rope_sin_global = (float *)arena_bump(base, &off, (size_t)BISCUIT_PREFILL_BATCH * (size_t)half_dim * sizeof(float));
 
     e->gen_history = (uint32_t *)arena_bump(base, &off, (size_t)h->max_seq_len * sizeof(uint32_t));
     e->cand_ids    = (uint32_t *)arena_bump(base, &off, (size_t)BISCUIT_SAMPLE_TOPK * sizeof(uint32_t));
@@ -472,20 +480,239 @@ int engine_forward_token(
     return 0;
 }
 
-int engine_prefill(biscuit_engine_t *e, const uint32_t *tokens, int n, int compute_last_logits) {
-    if (n <= 0) return 0;
-    if (e->cur_pos + (uint32_t)n > e->model.header.max_seq_len) return -1;
-    pool_begin_burst(&e->pool);
-    for (int i = 0; i < n; i++) {
-        int want_logits = compute_last_logits && (i == n - 1);
-        if (engine_forward_token(e, tokens[i], e->cur_pos, want_logits, NULL, NULL, NULL) != 0) {
-            pool_end_burst(&e->pool);
+static void batch_linear_proj(
+    biscuit_engine_t *e,
+    uint32_t quant,
+    const uint8_t *w,
+    const float *x_in,
+    int in_stride,
+    float *y_out,
+    int out_stride,
+    int N,
+    int K,
+    int B
+) {
+    if (quant == BSCT_QUANT_Q4_0_TILE && out_stride == N) {
+        quant_act_batch_transpose(x_in, B, K, in_stride, e->act_mode, e->xt_buf, e->xd_buf);
+        pool_dispatch_gemm_q4(&e->pool, w, e->xt_buf, e->xd_buf, y_out, N, K, B);
+        return;
+    }
+    int k = pick_body_kernel(quant, e->act_mode);
+    for (int t = 0; t < B; t++) {
+        prepare_act(e, x_in + (size_t)t * (size_t)in_stride, K, k);
+        pool_dispatch(&e->pool, k, w, e->xq, e->l16, e->l8, e->bsum, y_out + (size_t)t * (size_t)out_stride, N, K);
+    }
+}
+
+static int engine_forward_chunk(
+    biscuit_engine_t *e,
+    const uint32_t *tokens,
+    int B,
+    uint32_t base_pos,
+    int compute_last_logits
+) {
+    const bsct_header_t *h = &e->model.header;
+    uint32_t L = h->num_layers;
+    uint32_t H = h->hidden_size;
+    uint32_t FF = h->intermediate_size;
+    uint32_t q_dim = h->num_heads * h->head_dim;
+    uint32_t kv_dim = h->num_kv_heads * h->head_dim;
+    uint32_t qkv_dim = q_dim + 2u * kv_dim;
+    uint32_t half_dim = h->head_dim / 2u;
+    float eps = h->rms_norm_eps;
+    float attn_scale = 1.0f / sqrtf(h->query_pre_attn_scalar);
+    int is_qwen3 = (h->arch_type == BSCT_ARCH_QWEN3);
+    int hk = pick_head_kernel(h->lm_head_quant, e->act_mode);
+    float embed_scale = sqrtf((float)H);
+
+    /* 1. Embedding lookup + RoPE precompute for all B tokens in chunk */
+    for (int t = 0; t < B; t++) {
+        float *xt = e->xb + (size_t)t * (size_t)H;
+        bsct_dequant_embed_row(&e->model, tokens[t], xt);
+        if (!is_qwen3) vec_scale(xt, embed_scale, (int)H);
+        uint32_t pos = base_pos + (uint32_t)t;
+        if (!is_qwen3) {
+            vec_rope_precompute(
+                e->rope_inv_local, (int)half_dim, (int)pos,
+                e->rope_cos_local + (size_t)t * half_dim,
+                e->rope_sin_local + (size_t)t * half_dim
+            );
+        }
+        vec_rope_precompute(
+            e->rope_inv_global, (int)half_dim, (int)pos,
+            e->rope_cos_global + (size_t)t * half_dim,
+            e->rope_sin_global + (size_t)t * half_dim
+        );
+    }
+
+    /* 2. Transformer layers: read each Q4_0_TILE weight matrix ONCE per chunk of B tokens */
+    for (uint32_t l = 0; l < L; l++) {
+        const bsct_layer_t *ly = &e->model.layers[l];
+        int is_full = is_qwen3 || (((l + 1u) % h->sliding_window_pattern) == 0u);
+        uint32_t win = is_full ? h->max_seq_len : h->sliding_window;
+        uint32_t cap = e->layer_cap[l];
+        uint32_t qkv_q = ly->qkv_quant ? ly->qkv_quant : h->body_quant;
+        uint32_t o_q   = ly->o_quant ? ly->o_quant : h->body_quant;
+        uint32_t gu_q  = ly->gate_up_quant ? ly->gate_up_quant : h->body_quant;
+        uint32_t dn_q  = ly->down_quant ? ly->down_quant : h->body_quant;
+
+        /* Pre-attention RMSNorm + batched fused QKV projection */
+        for (int t = 0; t < B; t++) {
+            vec_rms_norm(e->hb + (size_t)t * H, e->xb + (size_t)t * H, ly->input_layernorm, (int)H, eps);
+        }
+        batch_linear_proj(e, qkv_q, ly->qkv_proj, e->hb, (int)H, e->qkv_gu_b, (int)qkv_dim, (int)qkv_dim, (int)H, B);
+
+        /* Per-token QK-norm, RoPE, KV store, and causal attention (exact sliding-window wrap safety) */
+        for (int t = 0; t < B; t++) {
+            uint32_t pos = base_pos + (uint32_t)t;
+            float *q = e->qkv_gu_b + (size_t)t * qkv_dim;
+            float *k = q + q_dim;
+            float *v = k + kv_dim;
+            float *ao = e->attn_out_b + (size_t)t * q_dim;
+
+            for (uint32_t qh = 0; qh < h->num_heads; qh++) {
+                float *qptr = q + (size_t)qh * h->head_dim;
+                vec_rms_norm(qptr, qptr, ly->q_norm, (int)h->head_dim, eps);
+            }
+            for (uint32_t kh = 0; kh < h->num_kv_heads; kh++) {
+                float *kptr = k + (size_t)kh * h->head_dim;
+                vec_rms_norm(kptr, kptr, ly->k_norm, (int)h->head_dim, eps);
+            }
+
+            const float *ct = (is_full ? e->rope_cos_global : e->rope_cos_local) + (size_t)t * half_dim;
+            const float *st = (is_full ? e->rope_sin_global : e->rope_sin_local) + (size_t)t * half_dim;
+            vec_rope_apply(q, (int)h->num_heads,    (int)h->head_dim, ct, st);
+            vec_rope_apply(k, (int)h->num_kv_heads, (int)h->head_dim, ct, st);
+
+            uint32_t slot = pos % cap;
+            if (h->kv_quant == BSCT_KV_Q8_0) {
+                size_t kv_blocks = (size_t)(kv_dim / 32u);
+                kv_quantize_q8_0(e->k_cache_q8[l] + (size_t)slot * kv_blocks, k, (int)kv_dim);
+                kv_quantize_q8_0(e->v_cache_q8[l] + (size_t)slot * kv_blocks, v, (int)kv_dim);
+                pool_dispatch_attn_q8(
+                    &e->pool, ao, q, e->k_cache_q8[l], e->v_cache_q8[l],
+                    (int)h->num_heads, (int)h->num_kv_heads, (int)h->head_dim,
+                    (int)pos, (int)win, (int)cap, attn_scale
+                );
+            } else {
+                vec_store_kv_f16(e->k_cache[l] + (size_t)slot * kv_dim, k, (int)kv_dim);
+                vec_store_kv_f16(e->v_cache[l] + (size_t)slot * kv_dim, v, (int)kv_dim);
+                pool_dispatch_attn_f16(
+                    &e->pool, ao, q, e->k_cache[l], e->v_cache[l],
+                    (int)h->num_heads, (int)h->num_kv_heads, (int)h->head_dim,
+                    (int)pos, (int)win, (int)cap, attn_scale
+                );
+            }
+        }
+
+        /* Batched O projection (reuse qkv_gu_b since qkv_gu_dim >= H) + residual */
+        batch_linear_proj(e, o_q, ly->o_proj, e->attn_out_b, (int)q_dim, e->qkv_gu_b, (int)H, (int)H, (int)q_dim, B);
+        for (int t = 0; t < B; t++) {
+            float *ot = e->qkv_gu_b + (size_t)t * H;
+            if (!is_qwen3) vec_rms_norm(ot, ot, ly->post_attention_layernorm, (int)H, eps);
+            vec_add(e->xb + (size_t)t * H, ot, (int)H);
+        }
+
+        /* Pre-FFN RMSNorm + batched fused gate_up projection */
+        const float *ffn_norm = is_qwen3 ? ly->post_attention_layernorm : ly->pre_feedforward_layernorm;
+        for (int t = 0; t < B; t++) {
+            vec_rms_norm(e->hb + (size_t)t * H, e->xb + (size_t)t * H, ffn_norm, (int)H, eps);
+        }
+        batch_linear_proj(e, gu_q, ly->gate_up_proj, e->hb, (int)H, e->qkv_gu_b, (int)(2u * FF), (int)(2u * FF), (int)H, B);
+
+        /* In-place SwiGLU / GeGLU into first FF floats of each token's [2*FF] slice */
+        for (int t = 0; t < B; t++) {
+            float *gu = e->qkv_gu_b + (size_t)t * (2u * FF);
+            if (is_qwen3) vec_silu_mul(gu, gu, gu + FF, (int)FF);
+            else vec_gelu_tanh_mul(gu, gu, gu + FF, (int)FF);
+        }
+
+        /* Batched down projection (reuse hb) + residual */
+        batch_linear_proj(e, dn_q, ly->down_proj, e->qkv_gu_b, (int)(2u * FF), e->hb, (int)H, (int)H, (int)FF, B);
+        for (int t = 0; t < B; t++) {
+            float *dt = e->hb + (size_t)t * H;
+            if (!is_qwen3) vec_rms_norm(dt, dt, ly->post_feedforward_layernorm, (int)H, eps);
+            vec_add(e->xb + (size_t)t * H, dt, (int)H);
+        }
+    }
+
+    /* 3. Final norm + tied LM head ONLY for the last token when requested */
+    if (compute_last_logits) {
+        const float *xl = e->xb + (size_t)(B - 1) * H;
+        memcpy(e->x, xl, (size_t)H * sizeof(float));
+        vec_rms_norm(e->h, e->x, e->model.final_norm, (int)H, eps);
+        prepare_act(e, e->h, (int)H, hk);
+        pool_dispatch(&e->pool, hk, e->model.embed_tokens, e->xq, e->l16, e->l8, e->bsum, e->logits, (int)h->vocab_size, (int)H);
+    }
+    return 0;
+}
+
+static int engine_forward_tokens_u32(biscuit_engine_t *e, const uint32_t *tokens, int n_tokens, int compute_last_logits) {
+    if (n_tokens <= 0) return 0;
+    if (e->cur_pos + (uint32_t)n_tokens > e->model.header.max_seq_len) return -1;
+
+    int own_burst = (atomic_load_explicit(&e->pool.state, memory_order_acquire) != POOL_ACTIVE);
+    if (own_burst) pool_begin_burst(&e->pool);
+
+    int off = 0;
+    while (off < n_tokens) {
+        int chunk = n_tokens - off;
+        if (chunk > BISCUIT_PREFILL_BATCH) chunk = BISCUIT_PREFILL_BATCH;
+        int want_logits = compute_last_logits && (off + chunk == n_tokens);
+        if (chunk == 1) {
+            if (engine_forward_token(e, tokens[off], e->cur_pos, want_logits, NULL, NULL, NULL) != 0) {
+                if (own_burst) pool_end_burst(&e->pool);
+                return -1;
+            }
+            e->cur_pos++;
+        } else {
+            if (engine_forward_chunk(e, tokens + off, chunk, e->cur_pos, want_logits) != 0) {
+                if (own_burst) pool_end_burst(&e->pool);
+                return -1;
+            }
+            e->cur_pos += (uint32_t)chunk;
+        }
+        off += chunk;
+    }
+
+    if (own_burst) pool_end_burst(&e->pool);
+    return 0;
+}
+
+int engine_forward_tokens(biscuit_engine_t *e, const int *tokens, int n_tokens, int compute_last_logits) {
+    if (n_tokens <= 0) return 0;
+    if (!e || !tokens) return -1;
+    if (e->cur_pos + (uint32_t)n_tokens > e->model.header.max_seq_len) return -1;
+
+    int own_burst = (atomic_load_explicit(&e->pool.state, memory_order_acquire) != POOL_ACTIVE);
+    if (own_burst) pool_begin_burst(&e->pool);
+
+    uint32_t tmp[BISCUIT_PREFILL_BATCH];
+    int off = 0;
+    while (off < n_tokens) {
+        int chunk = n_tokens - off;
+        if (chunk > BISCUIT_PREFILL_BATCH) chunk = BISCUIT_PREFILL_BATCH;
+        for (int i = 0; i < chunk; i++) {
+            if (tokens[off + i] < 0) {
+                if (own_burst) pool_end_burst(&e->pool);
+                return -1;
+            }
+            tmp[i] = (uint32_t)tokens[off + i];
+        }
+        int want_logits = compute_last_logits && (off + chunk == n_tokens);
+        if (engine_forward_tokens_u32(e, tmp, chunk, want_logits) != 0) {
+            if (own_burst) pool_end_burst(&e->pool);
             return -1;
         }
-        e->cur_pos++;
+        off += chunk;
     }
-    pool_end_burst(&e->pool);
+
+    if (own_burst) pool_end_burst(&e->pool);
     return 0;
+}
+
+int engine_prefill(biscuit_engine_t *e, const uint32_t *tokens, int n, int compute_last_logits) {
+    return engine_forward_tokens_u32(e, tokens, n, compute_last_logits);
 }
 
 int engine_pin_prefix(biscuit_engine_t *e, const uint32_t *tokens, int n) {
@@ -766,14 +993,14 @@ int biscuit_should_arm_auto_rag(const char *prompt) {
         if (contains_ci(low, kToolTerms[i])) return 0;
     }
 
-    /* Reject mostly numeric/arithmetic prompts like "247 / 3 * 1.2" */
+    /* Reject mostly numeric/arithmetic prompts like "247 / 3 * 1.2" (unless converting units/FX). */
     int digits_ops = 0, letters = 0;
     for (size_t i = 0; i < w; i++) {
         unsigned char c = (unsigned char)low[i];
         if (isdigit(c) || c == '+' || c == '-' || c == '*' || c == '/' || c == '^' || c == '%' || c == '=') digits_ops++;
         else if (isalpha(c)) letters++;
     }
-    if (digits_ops > 0 && letters <= 4) return 0;
+    if (digits_ops > 0 && letters <= 4 && !contains_wb_ci(low, "to") && !contains_wb_ci(low, "in")) return 0;
 
     /* 3. Reject absurd / infinite / impossible / prompt-injection asks */
     static const char *kAbsurdOrInject[] = {
@@ -802,14 +1029,34 @@ int biscuit_should_arm_auto_rag(const char *prompt) {
         if (contains_wb_ci(low, kNonFactual[i])) return 0;
     }
 
-    /* 5. Require explicit factual question phrases OR concise factual indicator words */
+    /* Reject casual animal/sound questions ("what does a cow say?") while allowing "what does <term> mean". */
+    if ((contains_ci(low, "what does a ") || contains_ci(low, "what does the ")) &&
+        !contains_ci(low, " mean")) {
+        return 0;
+    }
+
+    /* 5. Require explicit factual question phrases OR live utility/knowledge indicator words */
+    if (contains_ci(low, "what does ") && contains_ci(low, " mean")) return 1;
+
     static const char *kFactHints[] = {
-        "who ", "what ", "when ", "where ", "which ", "why ",
+        "who ", "what is ", "what are ", "what was ", "what were ",
+        "what year ", "what country ", "what city ", "what percentage ",
+        "what's the capital", "what's the population",
+        "when ", "where ", "which ", "why ",
         "how did ", "how many ", "how tall ", "how far ", "how old ", "how long ",
-        "explain ", "define ", "tell me about ", "capital of ", "president of ",
+        "explain ", "define ", "definition of ", "meaning of ", "convert ",
+        "tell me about ", "capital of ", "president of ",
         "population of ", "invented ", "discovered ", "author of ", "history of ",
-        "meaning of ", "latest ", "current ", "newest ", "news about ",
+        "latest ", "current ", "newest ", "news about ",
         "search the web", "search for ", "look up ",
+        "price of", "bitcoin", "ethereum", "solana", "dogecoin", "litecoin",
+        "to usd", "to eur", "to jpy", "to gbp", "to cad",
+        "in usd", "in eur", "in jpy", "in gbp", "in cad",
+        "to celsius", "to fahrenheit", "to km", "to miles", "to kg", "to lbs",
+        "to meters", "to cm", "to grams", "to liters",
+        "in celsius", "in fahrenheit", "in km", "in miles",
+        "hacker news", "hn front page", "trending on hn", "top tech news",
+        "slang ", "exchange rate",
         NULL
     };
     for (int i = 0; kFactHints[i]; i++) {
@@ -820,9 +1067,12 @@ int biscuit_should_arm_auto_rag(const char *prompt) {
         "tallest", "largest", "biggest", "highest", "oldest", "youngest",
         "longest", "fastest", "population", "capital", "ceo", "president",
         "founder", "distance", "height", "age", "born", "birthday",
-        "net worth", "inventor", "author", "director", NULL
+        "net worth", "inventor", "author", "director",
+        "btc", "eth", "sol", "doge", "xrp", "ada", "ltc",
+        "score", "scores", "nba", "nfl", "mlb", "nhl", "hn",
+        NULL
     };
-    for (int i = 0; kFactWords[i]; i++) {
+    for (int i = 0; i < (int)(sizeof(kFactWords) / sizeof(kFactWords[0])) - 1; i++) {
         if (contains_wb_ci(low, kFactWords[i])) return 1;
     }
     return 0;

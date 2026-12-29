@@ -16,6 +16,7 @@
 
 #define Q4_TILE_B 288
 #define I2_TILE_B 544
+#define BISCUIT_PREFILL_BATCH 8
 
 typedef struct __attribute__((packed)) {
     uint16_t d;
@@ -39,12 +40,14 @@ typedef struct {
 /* Activation quantization & LUT builders */
 void quant_act_q8(const float *x, act_q8_0_t *q8, int K);
 void quant_act_q5(const float *x, act_q8_0_t *q5, int K);
+void quant_act_batch_transpose(const float *xb, int B, int K, int row_stride, int act_mode, int8_t *xt_buf, float *xd_buf);
 void build_lut16(const act_q8_0_t *q8, lut16_t *l16, int32_t *bsum, int nb);
 void build_lut8(const act_q8_0_t *q5, lut8_t *l8, int32_t *bsum5, int nb);
 
 /* All 5 verified ARMv8.0 Cortex-A53 NEON T-MAC / SMULL kernels (with scalar fallback) */
 void gemv_q4_tbl_nvz(const uint8_t *w, const act_q8_0_t *x, const lut16_t *luts, const int32_t *bsum, float *y, int r0, int r1, int K);
 void gemv_q4_tbl_s8(const uint8_t *w, const act_q8_0_t *q5, const lut8_t *l8, const int32_t *bsum5, float *y, int r0, int r1, int K);
+void gemm_q4_tile(const uint8_t *w, const int8_t *xt_buf, const float *xd_buf, float *y, int r0, int r1, int N, int K, int B);
 void gemv_i2_tbl_nvz(const uint8_t *w, const act_q8_0_t *x, const lut16_t *luts, float *y, int r0, int r1, int K);
 void gemv_i2_tbl_s8(const uint8_t *w, const act_q8_0_t *q5, const lut8_t *l8, float *y, int r0, int r1, int K);
 void gemv_q8_smull(const block_q8_0_t *w, const act_q8_0_t *x, float *y, int r0, int r1, int K);
@@ -110,6 +113,7 @@ int biscuit_pin_cpu(int cpu);
 #define POOL_JOB_GEMV     0
 #define POOL_JOB_ATTN_F16 1
 #define POOL_JOB_ATTN_Q8  2
+#define POOL_JOB_GEMM_Q4  3
 
 struct biscuit_pool;
 typedef struct {
@@ -146,6 +150,9 @@ typedef struct biscuit_pool {
     const lut16_t     *l16;
     const lut8_t      *l8;
     const int32_t     *bsum;
+    const int8_t      *xt_buf;
+    const float       *xd_buf;
+    int                B;
     float             *y;
 
     /* Parallel attention job descriptor */
@@ -177,6 +184,16 @@ void pool_dispatch(
     float *y,
     int N,
     int K
+);
+void pool_dispatch_gemm_q4(
+    biscuit_pool_t *p,
+    const uint8_t *w,
+    const int8_t *xt_buf,
+    const float *xd_buf,
+    float *y,
+    int N,
+    int K,
+    int B
 );
 void pool_dispatch_attn_f16(
     biscuit_pool_t *p,

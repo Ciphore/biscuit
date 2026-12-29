@@ -1535,8 +1535,16 @@ int tool_extract_entity_candidate(const char *query, char *out, size_t out_cap) 
         "what is the birthday of ", "what's the birthday of ",
         "what is the net worth of ", "what's the net worth of ",
         "what is the population of ", "what's the population of ",
+        "population of ",
         "what is the capital of ", "what's the capital of ",
         "what is the height of ", "what's the height of ",
+        "what is the headquarters of ", "what's the headquarters of ",
+        "headquarters of ",
+        "what is the market cap of ", "what's the market cap of ",
+        "market cap of ",
+        "what is the stock price of ", "what's the stock price of ",
+        "stock price of ",
+        "who founded ",
         "when was ", "when is ", "when did ", "where was ", "where is ",
         "what is the ", "what are the ", "what is ", "what was ", "what were ", "what are ",
         "who is the ", "who is ", "who was ", "who were ",
@@ -1561,7 +1569,9 @@ int tool_extract_entity_candidate(const char *query, char *out, size_t out_cap) 
         " latest stable release version", " latest version", " release",
         " date of birth", " birth date", " birthdate", " birthday",
         " net worth", " current ceo", " current president", " current founder",
+        " chief executive officer", " chief executive",
         " population", " capital", " height", " biography", " wikipedia",
+        " headquarters", " market cap", " stock price", " stock",
         " age", " old", " born", " dob", " ceo", " president",
         " founder", " founders", " bio", " wiki",
         " is", " was", " are", " were", NULL
@@ -1904,6 +1914,1003 @@ int tool_parse_ddg_instant_answer(
     return 0;
 }
 
+static int is_leap_year(int y) {
+    return (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+}
+
+static int days_in_month(int y, int m) {
+    static const int mdays[12] = {31,28,31,30,31,30,31,31,30,31,30,31};
+    if (m < 1 || m > 12) return 0;
+    if (m == 2 && is_leap_year(y)) return 29;
+    return mdays[m - 1];
+}
+
+int tool_parse_iso_date(const char *s, int *out_y, int *out_m, int *out_d) {
+    if (!s) return -1;
+    if (*s == '+') s++;
+    if (!isdigit((unsigned char)s[0]) || !isdigit((unsigned char)s[1]) ||
+        !isdigit((unsigned char)s[2]) || !isdigit((unsigned char)s[3]) ||
+        s[4] != '-' ||
+        !isdigit((unsigned char)s[5]) || !isdigit((unsigned char)s[6]) ||
+        s[7] != '-' ||
+        !isdigit((unsigned char)s[8]) || !isdigit((unsigned char)s[9])) {
+        return -1;
+    }
+    int y = (s[0] - '0') * 1000 + (s[1] - '0') * 100 + (s[2] - '0') * 10 + (s[3] - '0');
+    int m = (s[5] - '0') * 10 + (s[6] - '0');
+    int d = (s[8] - '0') * 10 + (s[9] - '0');
+    if (y < 1000 || y > 2199 || m < 1 || m > 12 || d < 1 || d > days_in_month(y, m)) return -1;
+    if (out_y) *out_y = y;
+    if (out_m) *out_m = m;
+    if (out_d) *out_d = d;
+    return 0;
+}
+
+static int extract_query_years(const char *query, int years[4]) {
+    if (!query || !years) return 0;
+    int n = 0;
+    for (const char *p = query; *p && n < 4; ) {
+        if (isdigit((unsigned char)*p) && (p == query || !isdigit((unsigned char)p[-1]))) {
+            const char *s = p;
+            while (isdigit((unsigned char)*p)) p++;
+            if ((size_t)(p - s) == 4) {
+                int y = (s[0] - '0') * 1000 + (s[1] - '0') * 100 + (s[2] - '0') * 10 + (s[3] - '0');
+                if (y >= 1000 && y <= 2199) {
+                    int dup = 0;
+                    for (int i = 0; i < n; i++) {
+                        if (years[i] == y) { dup = 1; break; }
+                    }
+                    if (!dup) years[n++] = y;
+                }
+            }
+        } else {
+            p++;
+        }
+    }
+    return n;
+}
+
+static int contains_year_token(const char *text, int year) {
+    if (!text || !text[0] || year < 1000 || year > 2199) return 0;
+    char ybuf[8];
+    snprintf(ybuf, sizeof(ybuf), "%04d", year);
+    for (const char *p = strstr(text, ybuf); p; p = strstr(p + 1, ybuf)) {
+        int left_ok = (p == text || !isdigit((unsigned char)p[-1]));
+        int right_ok = !isdigit((unsigned char)p[4]);
+        if (left_ok && right_ok) return 1;
+    }
+    return 0;
+}
+
+int tool_detect_future_year_query(const char *query, int today_y) {
+    if (!query || !query[0] || today_y < 1900) return 0;
+    int years[4];
+    int n = extract_query_years(query, years);
+    if (n == 0) return 0;
+
+    int future_year = 0;
+    for (int i = 0; i < n; i++) {
+        if (years[i] > today_y) {
+            if (future_year == 0 || years[i] < future_year) future_year = years[i];
+        }
+    }
+    if (future_year == 0) return 0;
+
+    static const char *kOutcomeWords[] = {
+        "winner", "winners", "won", "champion", "champions",
+        "result", "results", "score", "scores", "outcome",
+        "mvp", "loser", "lost", "beat", "defeated",
+        "medal", "medalist", "medalists", "awarded", NULL
+    };
+    for (int i = 0; kOutcomeWords[i]; i++) {
+        if (ci_find_word(query, kOutcomeWords[i], 0) != NULL) return future_year;
+    }
+    return 0;
+}
+
+static int parse_month_name(const char **pp) {
+    static const struct { const char *full; const char *abbr; int num; } kMonths[] = {
+        {"january", "jan", 1}, {"february", "feb", 2}, {"march", "mar", 3},
+        {"april", "apr", 4}, {"may", "may", 5}, {"june", "jun", 6},
+        {"july", "jul", 7}, {"august", "aug", 8}, {"september", "sept", 9},
+        {"october", "oct", 10}, {"november", "nov", 11}, {"december", "dec", 12},
+        {NULL, NULL, 0}
+    };
+    const char *p = *pp;
+    for (int i = 0; kMonths[i].full; i++) {
+        size_t fl = strlen(kMonths[i].full);
+        if (strncasecmp(p, kMonths[i].full, fl) == 0 && !isalpha((unsigned char)p[fl])) {
+            *pp = p + fl;
+            return kMonths[i].num;
+        }
+        size_t al = strlen(kMonths[i].abbr);
+        if (strncasecmp(p, kMonths[i].abbr, al) == 0 &&
+            (p[al] == '.' || !isalpha((unsigned char)p[al]))) {
+            *pp = p + al + (p[al] == '.' ? 1 : 0);
+            return kMonths[i].num;
+        }
+        if (kMonths[i].num == 9 && strncasecmp(p, "sep", 3) == 0 &&
+            (p[3] == '.' || !isalpha((unsigned char)p[3]))) {
+            *pp = p + 3 + (p[3] == '.' ? 1 : 0);
+            return 9;
+        }
+    }
+    return 0;
+}
+
+int tool_compute_age_from_text(
+    const char *snippet,
+    int today_y,
+    int today_m,
+    int today_d,
+    int *out_age,
+    char *out_dob,
+    size_t out_dob_cap
+) {
+    static const char *kMonthNames[13] = {
+        "", "January", "February", "March", "April", "May", "June",
+        "July", "August", "September", "October", "November", "December"
+    };
+    if (out_dob && out_dob_cap > 0) out_dob[0] = '\0';
+    if (!snippet || !snippet[0] || today_y < 1900 || today_m < 1 || today_m > 12 || today_d < 1 || today_d > 31) {
+        return -1;
+    }
+
+    int y = 0, m = 0, d = 0, found = 0;
+
+    /* 1. Look for "born <Month D, YYYY>", "born <D Month YYYY>", or "born <YYYY-MM-DD>". */
+    const char *p = snippet;
+    while (!found && (p = ci_find_word(p, "born", 0)) != NULL) {
+        const char *q = p + 4;
+        while (*q == ' ' || *q == '\t' || *q == ':' || *q == ',') q++;
+
+        /* Try ISO right after "born " */
+        if (tool_parse_iso_date(q, &y, &m, &d) == 0) {
+            found = 1;
+            break;
+        }
+
+        /* Try "Month D, YYYY" */
+        const char *mq = q;
+        int mm = parse_month_name(&mq);
+        if (mm > 0) {
+            while (*mq == ' ' || *mq == '\t') mq++;
+            if (isdigit((unsigned char)*mq)) {
+                char *end = NULL;
+                long dv = strtol(mq, &end, 10);
+                if (end > mq && dv >= 1 && dv <= 31) {
+                    mq = end;
+                    while (*mq == ' ' || *mq == '\t' || *mq == ',') mq++;
+                    if (isdigit((unsigned char)mq[0]) && isdigit((unsigned char)mq[1]) &&
+                        isdigit((unsigned char)mq[2]) && isdigit((unsigned char)mq[3]) &&
+                        !isdigit((unsigned char)mq[4])) {
+                        int yv = (mq[0] - '0') * 1000 + (mq[1] - '0') * 100 + (mq[2] - '0') * 10 + (mq[3] - '0');
+                        if (dv <= days_in_month(yv, mm)) {
+                            y = yv; m = mm; d = (int)dv;
+                            found = 1;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        /* Try "D Month YYYY" */
+        if (isdigit((unsigned char)*q)) {
+            char *end = NULL;
+            long dv = strtol(q, &end, 10);
+            if (end > q && dv >= 1 && dv <= 31) {
+                const char *dq = end;
+                while (*dq == ' ' || *dq == '\t') dq++;
+                int m2 = parse_month_name(&dq);
+                if (m2 > 0) {
+                    while (*dq == ' ' || *dq == '\t' || *dq == ',') dq++;
+                    if (isdigit((unsigned char)dq[0]) && isdigit((unsigned char)dq[1]) &&
+                        isdigit((unsigned char)dq[2]) && isdigit((unsigned char)dq[3]) &&
+                        !isdigit((unsigned char)dq[4])) {
+                        int yv = (dq[0] - '0') * 1000 + (dq[1] - '0') * 100 + (dq[2] - '0') * 10 + (dq[3] - '0');
+                        if (dv <= days_in_month(yv, m2)) {
+                            y = yv; m = m2; d = (int)dv;
+                            found = 1;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        p += 4;
+    }
+
+    /* 2. Fallback: Wikidata "+YYYY-MM-DD" or standalone ISO date string "YYYY-MM-DD". */
+    if (!found) {
+        const char *plus = strchr(snippet, '+');
+        while (plus) {
+            if (tool_parse_iso_date(plus + 1, &y, &m, &d) == 0) {
+                found = 1;
+                break;
+            }
+            plus = strchr(plus + 1, '+');
+        }
+    }
+    if (!found) {
+        const char *s = snippet;
+        while (*s == ' ' || *s == '\t') s++;
+        if (tool_parse_iso_date(s, &y, &m, &d) == 0 && (s[10] == '\0' || s[10] == 'T' || s[10] == ' ')) {
+            found = 1;
+        }
+    }
+
+    if (!found || y < 1800 || y > today_y) return -1;
+    if (y == today_y && (m > today_m || (m == today_m && d > today_d))) return -1;
+
+    int age = today_y - y - ((today_m < m || (today_m == m && today_d < d)) ? 1 : 0);
+    if (age < 0 || age > 150) return -1;
+    if (out_age) *out_age = age;
+    if (out_dob && out_dob_cap > 0) {
+        snprintf(out_dob, out_dob_cap, "%s %d, %04d", kMonthNames[m], d, y);
+    }
+    return 0;
+}
+
+static int is_age_query(const char *query) {
+    if (!query || !query[0]) return 0;
+    return (ci_find_word(query, "age", 0) != NULL ||
+            ci_strstr(query, "how old") != NULL ||
+            ci_find_word(query, "born", 0) != NULL ||
+            ci_find_word(query, "birthday", 0) != NULL ||
+            ci_find_word(query, "birthdate", 0) != NULL ||
+            ci_strstr(query, "date of birth") != NULL ||
+            ci_find_word(query, "dob", 0) != NULL);
+}
+
+static int has_corporate_intent(const char *query) {
+    if (!query || !query[0]) return 0;
+    static const char *kCorp[] = {
+        "ceo", "founder", "company", "corporation", "corp", "inc",
+        "stock", "headquarters", "hq", "ticker", "shares", "revenue",
+        "earnings", "subsidiary", NULL
+    };
+    for (int i = 0; kCorp[i]; i++) {
+        if (ci_find_word(query, kCorp[i], (i == 1)) != NULL) return 1;
+    }
+    return (ci_strstr(query, "chief executive") != NULL ||
+            ci_strstr(query, "market cap") != NULL ||
+            ci_strstr(query, "parent company") != NULL ||
+            ci_strstr(query, "owned by") != NULL);
+}
+
+static wd_query_kind_t classify_wikidata_query(const char *query) {
+    if (!query || !query[0]) return WD_KIND_NONE;
+    if (is_age_query(query)) return WD_KIND_DOB;
+    if (ci_find_word(query, "ceo", 0) != NULL || ci_strstr(query, "chief executive") != NULL) {
+        return WD_KIND_CEO;
+    }
+    if (ci_find_word(query, "founder", 1) != NULL || ci_strstr(query, "who founded") != NULL) {
+        return WD_KIND_FOUNDER;
+    }
+    if (ci_find_word(query, "population", 0) != NULL || ci_strstr(query, "how many people live") != NULL) {
+        return WD_KIND_POPULATION;
+    }
+    return WD_KIND_NONE;
+}
+
+static int looks_non_company_extract(const char *extract) {
+    if (!extract || !extract[0]) return 0;
+    static const char *kCorpHints[] = {
+        "company", "corporation", "conglomerate", "multinational", "technology",
+        "business", "software", "manufacturer", "headquartered", "subsidiary",
+        "retailer", "e-commerce", "airline", "bank", "developer", "publicly traded",
+        "chief executive", "ceo", "founded in", "founded by", "inc.", "corp.", NULL
+    };
+    for (int i = 0; kCorpHints[i]; i++) {
+        if (ci_strstr(extract, kCorpHints[i]) != NULL) return 0;
+    }
+    static const char *kNonCorp[] = {
+        "edible fruit", "apple tree", "river in", "south america", "set of letters",
+        "writing system", "written language", "greek prefix", "prefix", "given name",
+        "department of colombia", "comune", "genus of", "arachnid", "video game", NULL
+    };
+    for (int i = 0; kNonCorp[i]; i++) {
+        if (ci_strstr(extract, kNonCorp[i]) != NULL) return 1;
+    }
+    return 1;
+}
+
+/* -------------------------------------------------------------------------
+ * City-to-City Haversine Distance helpers
+ * ------------------------------------------------------------------------- */
+
+static void trim_place_inplace(char *s) {
+    if (!s) return;
+    size_t l = strlen(s);
+    while (l > 0 && (s[l - 1] == ' ' || s[l - 1] == '\t' || s[l - 1] == '?' ||
+                     s[l - 1] == '!' || s[l - 1] == '.' || s[l - 1] == ',')) {
+        s[--l] = '\0';
+    }
+    static const char *kStripTail[] = {
+        " in miles", " in km", " in kilometers", " in kilometres",
+        " straight line", " straight-line", " as the crow flies",
+        " apart", " away", " driving", " flying", " distance", NULL
+    };
+    for (int pass = 0; pass < 3; pass++) {
+        int changed = 0;
+        l = strlen(s);
+        for (int i = 0; kStripTail[i]; i++) {
+            size_t tl = strlen(kStripTail[i]);
+            if (l > tl && strcasecmp(s + l - tl, kStripTail[i]) == 0) {
+                s[l - tl] = '\0';
+                changed = 1;
+                break;
+            }
+        }
+        if (!changed) break;
+    }
+    char *p = s;
+    while (*p == ' ' || *p == '\t') p++;
+    if (strncasecmp(p, "the ", 4) == 0 && p[4] != '\0') p += 4;
+    if (p != s) memmove(s, p, strlen(p) + 1);
+    l = strlen(s);
+    while (l > 0 && (s[l - 1] == ' ' || s[l - 1] == '\t' || s[l - 1] == '?')) s[--l] = '\0';
+}
+
+static void normalize_place_abbrev(const char *in, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!in || !in[0]) return;
+    char tmp[96];
+    snprintf(tmp, sizeof(tmp), "%s", in);
+    trim_place_inplace(tmp);
+
+    static const struct { const char *abbr; const char *full; } kMap[] = {
+        {"la", "Los Angeles"}, {"l.a.", "Los Angeles"}, {"l.a", "Los Angeles"},
+        {"sf", "San Francisco"}, {"s.f.", "San Francisco"}, {"s.f", "San Francisco"},
+        {"nyc", "New York"}, {"n.y.c.", "New York"}, {"n.y.c", "New York"},
+        {"dc", "Washington"}, {"d.c.", "Washington"}, {"d.c", "Washington"},
+        {"washington dc", "Washington"}, {"washington d.c", "Washington"},
+        {"washington, dc", "Washington"}, {"washington, d.c", "Washington"},
+        {"chi", "Chicago"}, {"atl", "Atlanta"}, {"bos", "Boston"},
+        {"sea", "Seattle"}, {"mia", "Miami"}, {"dal", "Dallas"},
+        {"hou", "Houston"}, {"phx", "Phoenix"}, {"ldn", "London"},
+        {NULL, NULL}
+    };
+    for (int i = 0; kMap[i].abbr; i++) {
+        if (strcasecmp(tmp, kMap[i].abbr) == 0) {
+            snprintf(out, cap, "%s", kMap[i].full);
+            return;
+        }
+    }
+    snprintf(out, cap, "%s", tmp);
+    normalize_entity_case(out);
+}
+
+int tool_parse_distance_query(const char *query, char *out_a, size_t a_cap, char *out_b, size_t b_cap) {
+    if (out_a && a_cap > 0) out_a[0] = '\0';
+    if (out_b && b_cap > 0) out_b[0] = '\0';
+    if (!query || !out_a || !out_b || a_cap < 2 || b_cap < 2) return -1;
+
+    char clean[160];
+    if (tool_sanitize_search_query(query, clean, sizeof(clean)) != 0) return -1;
+    size_t clen = strlen(clean);
+    while (clen > 0 && (clean[clen - 1] == '?' || clean[clen - 1] == '!' || clean[clen - 1] == '.' || clean[clen - 1] == ' ')) {
+        clean[--clen] = '\0';
+    }
+    if (clen < 5) return -1;
+
+    /* Must have distance intent */
+    int has_intent = (ci_strstr(clean, "how far") != NULL ||
+                      ci_find_word(clean, "distance", 0) != NULL ||
+                      ci_strstr(clean, "miles from") != NULL ||
+                      ci_strstr(clean, "miles between") != NULL ||
+                      ci_strstr(clean, "km from") != NULL ||
+                      ci_strstr(clean, "km between") != NULL ||
+                      ci_strstr(clean, "kilometers from") != NULL ||
+                      ci_strstr(clean, "kilometers between") != NULL ||
+                      ci_strstr(clean, "kilometres from") != NULL ||
+                      ci_strstr(clean, "kilometres between") != NULL);
+    if (!has_intent) return -1;
+
+    const char *p = clean;
+    static const char *kLeadDist[] = {
+        "what is the straight-line distance ", "what is the straight line distance ",
+        "what is the driving distance ", "what is the distance ",
+        "what's the distance ", "how many miles is it ",
+        "how many miles is ", "how many miles ",
+        "how many kilometers is it ", "how many kilometers is ", "how many kilometers ",
+        "how many kilometres is it ", "how many kilometres is ", "how many kilometres ",
+        "how many km is it ", "how many km is ", "how many km ",
+        "how far is it ", "how far is ", "how far ",
+        "straight-line distance ", "straight line distance ", "driving distance ",
+        "distance ", "miles ", "kilometers ", "kilometres ", "km ", NULL
+    };
+    int stripped = 0;
+    for (int i = 0; kLeadDist[i]; i++) {
+        size_t pl = strlen(kLeadDist[i]);
+        if (strncasecmp(p, kLeadDist[i], pl) == 0 && p[pl] != '\0') {
+            p += pl;
+            stripped = 1;
+            break;
+        }
+    }
+
+    char raw_a[96], raw_b[96];
+    raw_a[0] = raw_b[0] = '\0';
+
+    if (strncasecmp(p, "between ", 8) == 0) {
+        p += 8;
+        const char *sep = ci_strstr(p, " and ");
+        if (!sep) return -1;
+        size_t al = (size_t)(sep - p);
+        if (al == 0 || al >= sizeof(raw_a)) return -1;
+        memcpy(raw_a, p, al); raw_a[al] = '\0';
+        snprintf(raw_b, sizeof(raw_b), "%s", sep + 5);
+    } else if (strncasecmp(p, "from ", 5) == 0) {
+        p += 5;
+        const char *sep = ci_strstr(p, " to ");
+        if (!sep) return -1;
+        size_t al = (size_t)(sep - p);
+        if (al == 0 || al >= sizeof(raw_a)) return -1;
+        memcpy(raw_a, p, al); raw_a[al] = '\0';
+        snprintf(raw_b, sizeof(raw_b), "%s", sep + 4);
+    } else if (stripped) {
+        const char *sep = ci_strstr(p, " from ");
+        size_t slen = 6;
+        if (!sep) { sep = ci_strstr(p, " to "); slen = 4; }
+        if (!sep) return -1;
+        size_t al = (size_t)(sep - p);
+        if (al == 0 || al >= sizeof(raw_a)) return -1;
+        memcpy(raw_a, p, al); raw_a[al] = '\0';
+        snprintf(raw_b, sizeof(raw_b), "%s", sep + slen);
+    } else {
+        /* Handle "<A> distance from <B>" / "<A> distance to <B>" */
+        const char *mid = ci_strstr(clean, " distance from ");
+        size_t mlen = 15;
+        if (!mid) { mid = ci_strstr(clean, " distance to "); mlen = 13; }
+        if (!mid) return -1;
+        size_t al = (size_t)(mid - clean);
+        if (al == 0 || al >= sizeof(raw_a)) return -1;
+        memcpy(raw_a, clean, al); raw_a[al] = '\0';
+        snprintf(raw_b, sizeof(raw_b), "%s", mid + mlen);
+    }
+
+    trim_place_inplace(raw_a);
+    trim_place_inplace(raw_b);
+    if (strlen(raw_a) < 2 || strlen(raw_b) < 2 || strlen(raw_a) > 64 || strlen(raw_b) > 64) {
+        return -1;
+    }
+    normalize_place_abbrev(raw_a, out_a, a_cap);
+    normalize_place_abbrev(raw_b, out_b, b_cap);
+    return (out_a[0] && out_b[0]) ? 0 : -1;
+}
+
+double tool_haversine_km(double lat1, double lon1, double lat2, double lon2) {
+    static const double kPi = 3.14159265358979323846;
+    static const double kEarthKm = 6371.0088;
+    double dlat = (lat2 - lat1) * (kPi / 180.0);
+    double dlon = (lon2 - lon1) * (kPi / 180.0);
+    double r1 = lat1 * (kPi / 180.0);
+    double r2 = lat2 * (kPi / 180.0);
+    double s1 = sin(dlat * 0.5);
+    double s2 = sin(dlon * 0.5);
+    double a = s1 * s1 + cos(r1) * cos(r2) * s2 * s2;
+    if (a < 0.0) a = 0.0;
+    if (a > 1.0) a = 1.0;
+    double c = 2.0 * atan2(sqrt(a), sqrt(1.0 - a));
+    return kEarthKm * c;
+}
+
+/* -------------------------------------------------------------------------
+ * Bounded JSON navigation helpers for Wikidata structured claims
+ * ------------------------------------------------------------------------- */
+
+static void skip_ws_end(const char **pp, const char *end) {
+    while (*pp < end && (**pp == ' ' || **pp == '\t' || **pp == '\r' || **pp == '\n')) (*pp)++;
+}
+
+static const char *json_skip_value(const char *p, const char *end) {
+    skip_ws_end(&p, end);
+    if (p >= end) return NULL;
+    if (*p == '"') {
+        p++;
+        while (p < end) {
+            if (*p == '\\') {
+                p += (p + 1 < end) ? 2 : 1;
+            } else if (*p == '"') {
+                return p + 1;
+            } else {
+                p++;
+            }
+        }
+        return NULL;
+    }
+    if (*p == '{' || *p == '[') {
+        char open = *p, close = (*p == '{') ? '}' : ']';
+        int depth = 0, in_str = 0, esc = 0;
+        while (p < end) {
+            char c = *p++;
+            if (in_str) {
+                if (esc) esc = 0;
+                else if (c == '\\') esc = 1;
+                else if (c == '"') in_str = 0;
+            } else {
+                if (c == '"') in_str = 1;
+                else if (c == open) depth++;
+                else if (c == close) {
+                    depth--;
+                    if (depth == 0) return p;
+                }
+            }
+        }
+        return NULL;
+    }
+    while (p < end && *p != ',' && *p != '}' && *p != ']' &&
+           *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
+        p++;
+    }
+    return p;
+}
+
+/* Find value slice [val_start, val_end) for a direct top-level key of object [obj, obj_end). */
+static int json_obj_find_member(
+    const char *obj,
+    const char *obj_end,
+    const char *key,
+    const char **out_start,
+    const char **out_end
+) {
+    if (!obj || !obj_end || obj >= obj_end || !key) return -1;
+    const char *p = obj;
+    skip_ws_end(&p, obj_end);
+    if (p >= obj_end || *p != '{') return -1;
+    p++;
+    for (;;) {
+        skip_ws_end(&p, obj_end);
+        if (p >= obj_end || *p == '}') return -1;
+        if (*p != '"') return -1;
+        char kbuf[96];
+        const char *ks = p;
+        if (json_parse_string_adv(&ks, kbuf, sizeof(kbuf)) != 0 || ks > obj_end) return -1;
+        p = ks;
+        skip_ws_end(&p, obj_end);
+        if (p >= obj_end || *p != ':') return -1;
+        p++;
+        skip_ws_end(&p, obj_end);
+        const char *vs = p;
+        const char *ve = json_skip_value(vs, obj_end);
+        if (!ve) return -1;
+        if (strcmp(kbuf, key) == 0) {
+            if (out_start) *out_start = vs;
+            if (out_end) *out_end = ve;
+            return 0;
+        }
+        p = ve;
+        skip_ws_end(&p, obj_end);
+        if (p < obj_end && *p == ',') { p++; continue; }
+        return -1;
+    }
+}
+
+static int json_obj_get_str(const char *obj, const char *obj_end, const char *key, char *out, size_t out_cap) {
+    if (out && out_cap > 0) out[0] = '\0';
+    const char *vs = NULL, *ve = NULL;
+    if (json_obj_find_member(obj, obj_end, key, &vs, &ve) != 0) return -1;
+    if (*vs != '"') return -1;
+    const char *tmp = vs;
+    return json_parse_string_adv(&tmp, out, out_cap);
+}
+
+static int is_valid_qid(const char *s) {
+    if (!s || s[0] != 'Q' || !isdigit((unsigned char)s[1])) return 0;
+    for (const char *p = s + 1; *p; p++) {
+        if (!isdigit((unsigned char)*p)) return 0;
+    }
+    return 1;
+}
+
+static int wd_score_search_item(const char *entity, const char *label, const char *desc, wd_query_kind_t kind, int idx) {
+    int score = (idx < 5) ? (5 - idx) : 0;
+    if (entity && entity[0] && label && label[0]) {
+        if (strcasecmp(label, entity) == 0) score += 12;
+        else if (strncasecmp(label, entity, strlen(entity)) == 0 &&
+                 (label[strlen(entity)] == ' ' || label[strlen(entity)] == '.' || label[strlen(entity)] == ',')) {
+            score += 8;
+        } else if (ci_find_word(label, entity, 0) != NULL) {
+            score += 4;
+        }
+    }
+    if (!desc || !desc[0]) {
+        return (kind == WD_KIND_CEO || kind == WD_KIND_FOUNDER || kind == WD_KIND_POPULATION) ? -10 : score;
+    }
+
+    if (kind == WD_KIND_CEO || kind == WD_KIND_FOUNDER) {
+        static const char *kPos[] = {
+            "company", "corporation", "conglomerate", "multinational", "technology",
+            "business", "enterprise", "software", "manufacturer", "firm",
+            "platform", "organization", "organisation", "startup", "airline",
+            "bank", "retailer", "automaker", "developer", "studio",
+            "foundry", "holding", "service", "search engine", "social media",
+            "e-commerce", "research", "artificial intelligence", "nonprofit",
+            "non-profit", "laboratory", "semiconductor", "chipmaker", NULL
+        };
+        static const char *kNeg[] = {
+            "fruit", "river", "tree", "plant", "genus", "species", "arachnid",
+            "given name", "surname", "disambiguation", "video game", "album",
+            "song", "film", "movie", "episode", "television", "tv series",
+            "department of", "comune", "municipality", "written language",
+            "set of letters", "record label", "asteroid", "crater", "mountain",
+            "island", "fictional", "wikimedia", NULL
+        };
+        int pos = 0;
+        for (int i = 0; kPos[i]; i++) {
+            if (ci_strstr(desc, kPos[i]) != NULL) {
+                score += (pos == 0) ? 20 : 4;
+                pos++;
+                if (pos >= 3) break;
+            }
+        }
+        for (int i = 0; kNeg[i]; i++) {
+            if (ci_strstr(desc, kNeg[i]) != NULL) { score -= 25; break; }
+        }
+        return (score >= 12) ? score : -1;
+    }
+
+    if (kind == WD_KIND_DOB) {
+        static const char *kPos[] = {
+            "born ", "singer", "actor", "actress", "entrepreneur", "businessman",
+            "businesswoman", "engineer", "scientist", "politician", "author",
+            "writer", "athlete", "player", "musician", "rapper", "songwriter",
+            "director", "producer", "billionaire", "executive", "president",
+            "investor", "ceo", "founder", "composer", "painter", "journalist",
+            "youtuber", "model", "comedian", "physician", "professor",
+            "philosopher", "mathematician", "economist", "architect", "human", NULL
+        };
+        static const char *kNeg[] = {
+            "album", "song", "single", "episode", "film", "movie", "discography",
+            "wikimedia", "perfume", "brand", "book", "novel", "magazine",
+            "list of", "category", "disambiguation", "television series",
+            "tv series", "video game", "soundtrack", NULL
+        };
+        int pos = 0;
+        for (int i = 0; kPos[i]; i++) {
+            if (ci_strstr(desc, kPos[i]) != NULL) {
+                score += (pos == 0) ? 20 : 4;
+                pos++;
+                if (pos >= 2) break;
+            }
+        }
+        for (int i = 0; kNeg[i]; i++) {
+            if (ci_strstr(desc, kNeg[i]) != NULL) { score -= 25; break; }
+        }
+        return (score >= 10) ? score : -1;
+    }
+
+    if (kind == WD_KIND_POPULATION) {
+        static const char *kPos[] = {
+            "city", "capital", "country", "metropolis", "municipality", "town",
+            "village", "prefecture", "state", "province", "region", "borough",
+            "county", "commune", "comune", "island", "nation", "republic",
+            "kingdom", "federation", "territory", "district", "megacity",
+            "sovereign", NULL
+        };
+        static const char *kNeg[] = {
+            "album", "song", "film", "movie", "episode", "video game", "novel",
+            "company", "corporation", "band", "singer", "actor", "surname",
+            "given name", "disambiguation", "wikimedia", "station", "airport",
+            "university", "river", NULL
+        };
+        int pos = 0;
+        for (int i = 0; kPos[i]; i++) {
+            if (ci_strstr(desc, kPos[i]) != NULL) {
+                score += (pos == 0) ? 20 : 4;
+                pos++;
+                if (pos >= 2) break;
+            }
+        }
+        for (int i = 0; kNeg[i]; i++) {
+            if (ci_strstr(desc, kNeg[i]) != NULL) { score -= 25; break; }
+        }
+        return (score >= 10) ? score : -1;
+    }
+
+    return score;
+}
+
+int tool_parse_wikidata_search(
+    const char *json,
+    const char *query,
+    int kind,
+    char *out_qid,
+    size_t qid_cap,
+    char *out_label,
+    size_t label_cap
+) {
+    if (out_qid && qid_cap > 0) out_qid[0] = '\0';
+    if (out_label && label_cap > 0) out_label[0] = '\0';
+    if (!json || !json[0]) return -1;
+
+    const char *end = json + strlen(json);
+    const char *arr = NULL, *arr_end = NULL;
+    if (json_obj_find_member(json, end, "search", &arr, &arr_end) != 0 || *arr != '[') return -1;
+
+    char entity[96];
+    if (!query || tool_extract_entity_candidate(query, entity, sizeof(entity)) != 0) {
+        snprintf(entity, sizeof(entity), "%s", query ? query : "");
+    }
+
+    const char *p = arr + 1;
+    int best_score = 0;
+    char best_qid[24], best_label[128];
+    best_qid[0] = best_label[0] = '\0';
+
+    for (int idx = 0; idx < 8; idx++) {
+        skip_ws_end(&p, arr_end);
+        if (p < arr_end && *p == ',') { p++; skip_ws_end(&p, arr_end); }
+        if (p >= arr_end || *p != '{') break;
+        const char *oe = json_skip_value(p, arr_end);
+        if (!oe) break;
+
+        char qid[24], label[128], desc[256];
+        qid[0] = label[0] = desc[0] = '\0';
+        json_obj_get_str(p, oe, "id", qid, sizeof(qid));
+        json_obj_get_str(p, oe, "label", label, sizeof(label));
+        json_obj_get_str(p, oe, "description", desc, sizeof(desc));
+
+        if (is_valid_qid(qid)) {
+            int sc = wd_score_search_item(entity, label, desc, (wd_query_kind_t)kind, idx);
+            if (sc > best_score) {
+                best_score = sc;
+                snprintf(best_qid, sizeof(best_qid), "%s", qid);
+                snprintf(best_label, sizeof(best_label), "%s", label[0] ? label : entity);
+            }
+        }
+        p = oe;
+    }
+
+    if (best_score <= 0 || !best_qid[0]) return -1;
+    if (out_qid && qid_cap > 0) snprintf(out_qid, qid_cap, "%s", best_qid);
+    if (out_label && label_cap > 0) snprintf(out_label, label_cap, "%s", best_label);
+    return 0;
+}
+
+static int claim_has_qualifier(const char *claim, const char *claim_end, const char *qual_prop) {
+    const char *qs = NULL, *qe = NULL;
+    if (json_obj_find_member(claim, claim_end, "qualifiers", &qs, &qe) != 0 || *qs != '{') return 0;
+    const char *ps = NULL, *pe = NULL;
+    return (json_obj_find_member(qs, qe, qual_prop, &ps, &pe) == 0 && *ps == '[' && pe > ps + 2);
+}
+
+static int claim_qualifier_year(const char *claim, const char *claim_end, const char *qual_prop) {
+    const char *qs = NULL, *qe = NULL;
+    if (json_obj_find_member(claim, claim_end, "qualifiers", &qs, &qe) != 0 || *qs != '{') return 0;
+    const char *arr = NULL, *arr_end = NULL;
+    if (json_obj_find_member(qs, qe, qual_prop, &arr, &arr_end) != 0 || *arr != '[') return 0;
+    const char *p = arr + 1;
+    skip_ws_end(&p, arr_end);
+    if (p >= arr_end || *p != '{') return 0;
+    const char *oe = json_skip_value(p, arr_end);
+    if (!oe) return 0;
+    const char *dv = NULL, *dve = NULL, *val = NULL, *vale = NULL;
+    if (json_obj_find_member(p, oe, "datavalue", &dv, &dve) != 0) return 0;
+    if (json_obj_find_member(dv, dve, "value", &val, &vale) != 0) return 0;
+    char tbuf[48];
+    if (json_obj_get_str(val, vale, "time", tbuf, sizeof(tbuf)) != 0) return 0;
+    const char *tp = (tbuf[0] == '+') ? tbuf + 1 : tbuf;
+    if (isdigit((unsigned char)tp[0]) && isdigit((unsigned char)tp[1]) &&
+        isdigit((unsigned char)tp[2]) && isdigit((unsigned char)tp[3])) {
+        return (tp[0] - '0') * 1000 + (tp[1] - '0') * 100 + (tp[2] - '0') * 10 + (tp[3] - '0');
+    }
+    return 0;
+}
+
+int tool_parse_wikidata_claims_qids(
+    const char *json,
+    const char *prop,
+    int max_qids,
+    char out_qids[][24],
+    int *out_count
+) {
+    if (out_count) *out_count = 0;
+    if (!json || !prop || !out_qids || max_qids <= 0) return -1;
+
+    const char *end = json + strlen(json);
+    const char *claims = NULL, *claims_end = NULL;
+    if (json_obj_find_member(json, end, "claims", &claims, &claims_end) != 0 || *claims != '{') return -1;
+    const char *arr = NULL, *arr_end = NULL;
+    if (json_obj_find_member(claims, claims_end, prop, &arr, &arr_end) != 0 || *arr != '[') return -1;
+
+    char bucket[3][4][24];
+    int bcnt[3] = {0, 0, 0};
+
+    const char *p = arr + 1;
+    for (;;) {
+        skip_ws_end(&p, arr_end);
+        if (p < arr_end && *p == ',') { p++; skip_ws_end(&p, arr_end); }
+        if (p >= arr_end || *p != '{') break;
+        const char *oe = json_skip_value(p, arr_end);
+        if (!oe) break;
+
+        char rank[24];
+        rank[0] = '\0';
+        json_obj_get_str(p, oe, "rank", rank, sizeof(rank));
+        if (strcmp(rank, "deprecated") == 0) { p = oe; continue; }
+
+        int has_end = claim_has_qualifier(p, oe, "P582");
+        int b = -1;
+        if (strcmp(rank, "preferred") == 0 && !has_end) b = 0;
+        else if (strcmp(rank, "preferred") == 0) b = 1;
+        else if (!has_end) b = 2;
+
+        if (b >= 0 && bcnt[b] < 4) {
+            const char *ms = NULL, *mse = NULL, *dv = NULL, *dve = NULL, *val = NULL, *vale = NULL;
+            if (json_obj_find_member(p, oe, "mainsnak", &ms, &mse) == 0) {
+                char snak[24];
+                snak[0] = '\0';
+                json_obj_get_str(ms, mse, "snaktype", snak, sizeof(snak));
+                if ((!snak[0] || strcmp(snak, "value") == 0) &&
+                    json_obj_find_member(ms, mse, "datavalue", &dv, &dve) == 0 &&
+                    json_obj_find_member(dv, dve, "value", &val, &vale) == 0) {
+                    char qid[24];
+                    if (json_obj_get_str(val, vale, "id", qid, sizeof(qid)) == 0 && is_valid_qid(qid)) {
+                        int dup = 0;
+                        for (int k = 0; k < bcnt[b]; k++) {
+                            if (strcmp(bucket[b][k], qid) == 0) { dup = 1; break; }
+                        }
+                        if (!dup) snprintf(bucket[b][bcnt[b]++], 24, "%s", qid);
+                    }
+                }
+            }
+        }
+        p = oe;
+    }
+
+    int chosen = (bcnt[0] > 0) ? 0 : ((bcnt[1] > 0) ? 1 : ((bcnt[2] > 0) ? 2 : -1));
+    if (chosen < 0) return -1;
+    int n = bcnt[chosen] < max_qids ? bcnt[chosen] : max_qids;
+    for (int i = 0; i < n; i++) {
+        snprintf(out_qids[i], 24, "%s", bucket[chosen][i]);
+    }
+    if (out_count) *out_count = n;
+    return 0;
+}
+
+int tool_parse_wikidata_label(const char *json, const char *qid, char *out_label, size_t label_cap) {
+    if (out_label && label_cap > 0) out_label[0] = '\0';
+    if (!json || !qid || !out_label || label_cap < 2) return -1;
+
+    const char *end = json + strlen(json);
+    const char *ents = NULL, *ents_end = NULL;
+    if (json_obj_find_member(json, end, "entities", &ents, &ents_end) != 0 || *ents != '{') return -1;
+    const char *ent = NULL, *ent_end = NULL;
+    if (json_obj_find_member(ents, ents_end, qid, &ent, &ent_end) != 0 || *ent != '{') return -1;
+    const char *lbls = NULL, *lbls_end = NULL;
+    if (json_obj_find_member(ent, ent_end, "labels", &lbls, &lbls_end) != 0 || *lbls != '{') return -1;
+
+    static const char *kLangs[] = {"en", "mul", NULL};
+    for (int i = 0; kLangs[i]; i++) {
+        const char *lo = NULL, *loe = NULL;
+        if (json_obj_find_member(lbls, lbls_end, kLangs[i], &lo, &loe) == 0 && *lo == '{') {
+            if (json_obj_get_str(lo, loe, "value", out_label, label_cap) == 0 && out_label[0]) {
+                return 0;
+            }
+        }
+    }
+    return -1;
+}
+
+int tool_parse_wikidata_dob(const char *json, char *out_iso_dob, size_t out_cap) {
+    if (out_iso_dob && out_cap > 0) out_iso_dob[0] = '\0';
+    if (!json || !out_iso_dob || out_cap < 11) return -1;
+
+    const char *end = json + strlen(json);
+    const char *claims = NULL, *claims_end = NULL;
+    if (json_obj_find_member(json, end, "claims", &claims, &claims_end) != 0 || *claims != '{') return -1;
+    const char *arr = NULL, *arr_end = NULL;
+    if (json_obj_find_member(claims, claims_end, "P569", &arr, &arr_end) != 0 || *arr != '[') return -1;
+
+    int best_pref = -1;
+    int best_y = 0, best_m = 0, best_d = 0;
+    const char *p = arr + 1;
+    for (;;) {
+        skip_ws_end(&p, arr_end);
+        if (p < arr_end && *p == ',') { p++; skip_ws_end(&p, arr_end); }
+        if (p >= arr_end || *p != '{') break;
+        const char *oe = json_skip_value(p, arr_end);
+        if (!oe) break;
+
+        char rank[24];
+        rank[0] = '\0';
+        json_obj_get_str(p, oe, "rank", rank, sizeof(rank));
+        if (strcmp(rank, "deprecated") == 0) { p = oe; continue; }
+        int pref = (strcmp(rank, "preferred") == 0) ? 1 : 0;
+
+        const char *ms = NULL, *mse = NULL, *dv = NULL, *dve = NULL, *val = NULL, *vale = NULL;
+        if (json_obj_find_member(p, oe, "mainsnak", &ms, &mse) == 0 &&
+            json_obj_find_member(ms, mse, "datavalue", &dv, &dve) == 0 &&
+            json_obj_find_member(dv, dve, "value", &val, &vale) == 0) {
+            char tbuf[48];
+            int y = 0, m = 0, d = 0;
+            if (json_obj_get_str(val, vale, "time", tbuf, sizeof(tbuf)) == 0 &&
+                tool_parse_iso_date(tbuf, &y, &m, &d) == 0) {
+                if (pref > best_pref) {
+                    best_pref = pref;
+                    best_y = y; best_m = m; best_d = d;
+                }
+            }
+        }
+        p = oe;
+    }
+    if (best_pref < 0) return -1;
+    snprintf(out_iso_dob, out_cap, "%04d-%02d-%02d", best_y, best_m, best_d);
+    return 0;
+}
+
+int tool_parse_wikidata_population(const char *json, int64_t *out_pop, int *out_year) {
+    if (out_pop) *out_pop = 0;
+    if (out_year) *out_year = 0;
+    if (!json || !out_pop) return -1;
+
+    const char *end = json + strlen(json);
+    const char *claims = NULL, *claims_end = NULL;
+    if (json_obj_find_member(json, end, "claims", &claims, &claims_end) != 0 || *claims != '{') return -1;
+    const char *arr = NULL, *arr_end = NULL;
+    if (json_obj_find_member(claims, claims_end, "P1082", &arr, &arr_end) != 0 || *arr != '[') return -1;
+
+    int best_pref = -1, best_yr = -1;
+    int64_t best_val = 0;
+    const char *p = arr + 1;
+    for (;;) {
+        skip_ws_end(&p, arr_end);
+        if (p < arr_end && *p == ',') { p++; skip_ws_end(&p, arr_end); }
+        if (p >= arr_end || *p != '{') break;
+        const char *oe = json_skip_value(p, arr_end);
+        if (!oe) break;
+
+        char rank[24];
+        rank[0] = '\0';
+        json_obj_get_str(p, oe, "rank", rank, sizeof(rank));
+        if (strcmp(rank, "deprecated") == 0) { p = oe; continue; }
+        int pref = (strcmp(rank, "preferred") == 0) ? 1 : 0;
+        int yr = claim_qualifier_year(p, oe, "P585");
+
+        const char *ms = NULL, *mse = NULL, *dv = NULL, *dve = NULL, *val = NULL, *vale = NULL;
+        if (json_obj_find_member(p, oe, "mainsnak", &ms, &mse) == 0 &&
+            json_obj_find_member(ms, mse, "datavalue", &dv, &dve) == 0 &&
+            json_obj_find_member(dv, dve, "value", &val, &vale) == 0) {
+            char abuf[40];
+            if (json_obj_get_str(val, vale, "amount", abuf, sizeof(abuf)) == 0) {
+                char *ae = NULL;
+                long long pv = strtoll(abuf, &ae, 10);
+                if (ae > abuf && pv > 0) {
+                    if (pref > best_pref || (pref == best_pref && yr > best_yr)) {
+                        best_pref = pref;
+                        best_yr = yr;
+                        best_val = (int64_t)pv;
+                    }
+                }
+            }
+        }
+        p = oe;
+    }
+    if (best_pref < 0 || best_val <= 0) return -1;
+    *out_pop = best_val;
+    if (out_year) *out_year = (best_yr > 0) ? best_yr : 0;
+    return 0;
+}
+
+static void fmt_int_commas(int64_t v, char *out, size_t cap) {
+    char raw[32];
+    int len = snprintf(raw, sizeof(raw), "%lld", (long long)v);
+    if (len <= 0 || !out || cap == 0) return;
+    int start = (raw[0] == '-') ? 1 : 0;
+    int digits = len - start;
+    size_t w = 0;
+    if (start && w + 1 < cap) out[w++] = '-';
+    for (int i = 0; i < digits && w + 1 < cap; i++) {
+        if (i > 0 && (digits - i) % 3 == 0 && w + 1 < cap) out[w++] = ',';
+        out[w++] = raw[start + i];
+    }
+    out[w] = '\0';
+}
+
 static int is_search_stopword(const char *tok) {
     static const char *kStop[] = {
         "age", "old", "born", "birthday", "how", "far", "from", "much", "many",
@@ -2005,11 +3012,20 @@ static int score_wiki_search_hit(const char *query, const char *title, const cha
         score -= 4;
     }
 
+    /* Enforce exact year match: if query specifies a 4-digit year, hit title+snippet must contain it. */
+    int qyears[4];
+    int nyears = extract_query_years(query, qyears);
+    for (int i = 0; i < nyears; i++) {
+        int has_y = (title && contains_year_token(title, qyears[i])) ||
+                    (snippet && contains_year_token(snippet, qyears[i]));
+        if (!has_y) return -1;
+    }
+
     /* Enforce strict minimum relevance threshold */
     if (score <= 0) return -1;
     if (title_hits == 0 && snip_hits < 2) return -1;
-    if (nkw >= 2 && nkw <= 4 && any_hits * 2 < nkw) return -1;
-    if (nkw > 4 && any_hits < 2) return -1;
+    if (nkw == 2 && any_hits < 2) return -1;
+    if (nkw >= 3 && any_hits * 10 < nkw * 7) return -1;
     return score;
 }
 
@@ -2127,9 +3143,10 @@ static const char *find_ca_bundle(void) {
 }
 
 /* Safe fork/execv HTTPS GET via curl (NEVER system() or popen(), strict timeout, no shell). */
-static int https_get_curl(
+static int https_get_curl_cap(
     const char *url,
     int timeout_ms,
+    size_t max_filesize,
     int *out_status,
     char *out_body,
     size_t out_body_cap
@@ -2149,9 +3166,10 @@ static int https_get_curl(
     if (max_sec < 1) max_sec = 1;
     if (max_sec > 3) max_sec = 3;
     int conn_sec = (max_sec < 2) ? max_sec : 2;
-    char max_s[16], conn_s[16];
+    char max_s[16], conn_s[16], fsize_s[24];
     snprintf(max_s, sizeof(max_s), "%d", max_sec);
     snprintf(conn_s, sizeof(conn_s), "%d", conn_sec);
+    snprintf(fsize_s, sizeof(fsize_s), "%zu", max_filesize > 0 ? max_filesize : 32768u);
 
     int pipefd[2];
     if (pipe(pipefd) != 0) return -1;
@@ -2190,7 +3208,7 @@ static int https_get_curl(
         argv[ai++] = (char *)"--max-redirs";
         argv[ai++] = (char *)"2";
         argv[ai++] = (char *)"--max-filesize";
-        argv[ai++] = (char *)"32768";
+        argv[ai++] = fsize_s;
         argv[ai++] = (char *)"-w";
         argv[ai++] = (char *)"\n%{http_code}";
         argv[ai++] = (char *)"-A";
@@ -2265,6 +3283,1466 @@ static int https_get_curl(
     return 0;
 }
 
+static int https_get_curl(
+    const char *url,
+    int timeout_ms,
+    int *out_status,
+    char *out_body,
+    size_t out_body_cap
+) {
+    return https_get_curl_cap(url, timeout_ms, 32768u, out_status, out_body, out_body_cap);
+}
+
+/* -------------------------------------------------------------------------
+ * Zero-key live knowledge & utility router providers
+ * ------------------------------------------------------------------------- */
+
+static int json_obj_get_num(const char *obj, const char *obj_end, const char *key, double *out) {
+    const char *vs = NULL, *ve = NULL;
+    if (json_obj_find_member(obj, obj_end, key, &vs, &ve) != 0) return -1;
+    char *end = NULL;
+    double d = strtod(vs, &end);
+    if (end == vs || end > ve || !isfinite(d)) return -1;
+    if (out) *out = d;
+    return 0;
+}
+
+static void fmt_dec_trimmed(double v, int max_dec, char *buf, size_t cap) {
+    if (!buf || cap == 0) return;
+    if (fabs(v) < 1e-12) v = 0.0;
+    char fmt[16];
+    snprintf(fmt, sizeof(fmt), "%%.%df", max_dec);
+    snprintf(buf, cap, fmt, v);
+    char *dot = strchr(buf, '.');
+    if (dot) {
+        size_t l = strlen(buf);
+        while (l > 0 && buf[l - 1] == '0') buf[--l] = '\0';
+        if (l > 0 && buf[l - 1] == '.') buf[--l] = '\0';
+    }
+}
+
+static void fmt_money_commas(double v, int decimals, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    char raw[64], fmt[16];
+    snprintf(fmt, sizeof(fmt), "%%.%df", decimals);
+    snprintf(raw, sizeof(raw), fmt, v);
+    int neg = (raw[0] == '-') ? 1 : 0;
+    const char *num = neg ? raw + 1 : raw;
+    const char *dot = strchr(num, '.');
+    size_t int_len = dot ? (size_t)(dot - num) : strlen(num);
+    size_t w = 0;
+    if (neg && w + 1 < cap) out[w++] = '-';
+    for (size_t i = 0; i < int_len && w + 1 < cap; i++) {
+        if (i > 0 && (int_len - i) % 3 == 0 && w + 1 < cap) out[w++] = ',';
+        out[w++] = num[i];
+    }
+    if (dot) {
+        for (const char *p = dot; *p && w + 1 < cap; p++) out[w++] = *p;
+    }
+    out[w] = '\0';
+}
+
+/* 1. Local Deterministic Unit Converter (0 ms, no network) */
+enum { UFAM_NONE = 0, UFAM_TEMP, UFAM_LEN, UFAM_MASS, UFAM_VOL };
+
+typedef struct {
+    const char *alias;
+    int         family;
+    double      to_base;  /* base: m, kg, L (unused for temp) */
+    int         temp_id;  /* 0=C, 1=F, 2=K */
+    const char *label;
+} unit_def_t;
+
+static const unit_def_t kUnitDefs[] = {
+    /* Temperature */
+    {"f", UFAM_TEMP, 1.0, 1, "\xC2\xB0""F"},
+    {"fahrenheit", UFAM_TEMP, 1.0, 1, "\xC2\xB0""F"},
+    {"c", UFAM_TEMP, 1.0, 0, "\xC2\xB0""C"},
+    {"celsius", UFAM_TEMP, 1.0, 0, "\xC2\xB0""C"},
+    {"centigrade", UFAM_TEMP, 1.0, 0, "\xC2\xB0""C"},
+    {"k", UFAM_TEMP, 1.0, 2, "K"},
+    {"kelvin", UFAM_TEMP, 1.0, 2, "K"},
+    /* Length (base = meter) */
+    {"m", UFAM_LEN, 1.0, 0, "m"},
+    {"meter", UFAM_LEN, 1.0, 0, "m"},
+    {"meters", UFAM_LEN, 1.0, 0, "m"},
+    {"metre", UFAM_LEN, 1.0, 0, "m"},
+    {"metres", UFAM_LEN, 1.0, 0, "m"},
+    {"km", UFAM_LEN, 1000.0, 0, "km"},
+    {"kilometer", UFAM_LEN, 1000.0, 0, "km"},
+    {"kilometers", UFAM_LEN, 1000.0, 0, "km"},
+    {"kilometre", UFAM_LEN, 1000.0, 0, "km"},
+    {"kilometres", UFAM_LEN, 1000.0, 0, "km"},
+    {"cm", UFAM_LEN, 0.01, 0, "cm"},
+    {"centimeter", UFAM_LEN, 0.01, 0, "cm"},
+    {"centimeters", UFAM_LEN, 0.01, 0, "cm"},
+    {"centimetre", UFAM_LEN, 0.01, 0, "cm"},
+    {"centimetres", UFAM_LEN, 0.01, 0, "cm"},
+    {"mm", UFAM_LEN, 0.001, 0, "mm"},
+    {"millimeter", UFAM_LEN, 0.001, 0, "mm"},
+    {"millimeters", UFAM_LEN, 0.001, 0, "mm"},
+    {"mi", UFAM_LEN, 1609.344, 0, "miles"},
+    {"mile", UFAM_LEN, 1609.344, 0, "miles"},
+    {"miles", UFAM_LEN, 1609.344, 0, "miles"},
+    {"ft", UFAM_LEN, 0.3048, 0, "ft"},
+    {"foot", UFAM_LEN, 0.3048, 0, "ft"},
+    {"feet", UFAM_LEN, 0.3048, 0, "ft"},
+    {"in", UFAM_LEN, 0.0254, 0, "in"},
+    {"inch", UFAM_LEN, 0.0254, 0, "in"},
+    {"inches", UFAM_LEN, 0.0254, 0, "in"},
+    {"yd", UFAM_LEN, 0.9144, 0, "yd"},
+    {"yard", UFAM_LEN, 0.9144, 0, "yd"},
+    {"yards", UFAM_LEN, 0.9144, 0, "yd"},
+    /* Mass (base = kg) */
+    {"kg", UFAM_MASS, 1.0, 0, "kg"},
+    {"kilogram", UFAM_MASS, 1.0, 0, "kg"},
+    {"kilograms", UFAM_MASS, 1.0, 0, "kg"},
+    {"g", UFAM_MASS, 0.001, 0, "g"},
+    {"gram", UFAM_MASS, 0.001, 0, "g"},
+    {"grams", UFAM_MASS, 0.001, 0, "g"},
+    {"lb", UFAM_MASS, 0.45359237, 0, "lbs"},
+    {"lbs", UFAM_MASS, 0.45359237, 0, "lbs"},
+    {"pound", UFAM_MASS, 0.45359237, 0, "lbs"},
+    {"pounds", UFAM_MASS, 0.45359237, 0, "lbs"},
+    {"oz", UFAM_MASS, 0.028349523125, 0, "oz"},
+    {"ounce", UFAM_MASS, 0.028349523125, 0, "oz"},
+    {"ounces", UFAM_MASS, 0.028349523125, 0, "oz"},
+    /* Volume (base = liter) */
+    {"l", UFAM_VOL, 1.0, 0, "L"},
+    {"liter", UFAM_VOL, 1.0, 0, "L"},
+    {"liters", UFAM_VOL, 1.0, 0, "L"},
+    {"litre", UFAM_VOL, 1.0, 0, "L"},
+    {"litres", UFAM_VOL, 1.0, 0, "L"},
+    {"ml", UFAM_VOL, 0.001, 0, "mL"},
+    {"milliliter", UFAM_VOL, 0.001, 0, "mL"},
+    {"milliliters", UFAM_VOL, 0.001, 0, "mL"},
+    {"gal", UFAM_VOL, 3.785411784, 0, "gal"},
+    {"gallon", UFAM_VOL, 3.785411784, 0, "gal"},
+    {"gallons", UFAM_VOL, 3.785411784, 0, "gal"},
+    {NULL, UFAM_NONE, 0.0, 0, NULL}
+};
+
+static const unit_def_t *lookup_unit_def(const char *raw) {
+    char tok[40];
+    size_t w = 0;
+    const unsigned char *p = (const unsigned char *)raw;
+    while (*p == ' ' || *p == '\t') p++;
+    /* Skip degree symbol UTF-8 (C2 B0) or "deg " / "degrees " / "degree " */
+    if (p[0] == 0xC2u && p[1] == 0xB0u) p += 2;
+    else if (strncasecmp((const char *)p, "degrees ", 8) == 0) p += 8;
+    else if (strncasecmp((const char *)p, "degree ", 7) == 0) p += 7;
+    else if (strncasecmp((const char *)p, "deg ", 4) == 0) p += 4;
+    else if (strncasecmp((const char *)p, "deg.", 4) == 0) { p += 4; while (*p == ' ') p++; }
+    while (*p && w + 1 < sizeof(tok)) {
+        if (*p == ' ' || *p == '\t' || *p == '.' || *p == '?' || *p == '!') break;
+        tok[w++] = (char)tolower(*p++);
+    }
+    tok[w] = '\0';
+    while (*p == ' ' || *p == '\t' || *p == '.' || *p == '?' || *p == '!') p++;
+    if (*p != '\0' || w == 0) return NULL;
+    for (int i = 0; kUnitDefs[i].alias; i++) {
+        if (strcmp(tok, kUnitDefs[i].alias) == 0) return &kUnitDefs[i];
+    }
+    return NULL;
+}
+
+int tool_try_unit_convert(
+    const char *query,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap
+) {
+    if (!query || !query[0]) return 0;
+    char buf[160];
+    if (tool_sanitize_search_query(query, buf, sizeof(buf)) != 0) return 0;
+    size_t len = strlen(buf);
+    while (len > 0 && (buf[len - 1] == '?' || buf[len - 1] == '!' || buf[len - 1] == '.' || buf[len - 1] == ' ')) {
+        buf[--len] = '\0';
+    }
+    const char *p = buf;
+    static const char *kLead[] = {
+        "please convert ", "convert ", "what is ", "what's ",
+        "how many ", "change ", NULL
+    };
+    for (int i = 0; kLead[i]; i++) {
+        size_t pl = strlen(kLead[i]);
+        if (strncasecmp(p, kLead[i], pl) == 0 && p[pl] != '\0') {
+            p += pl;
+            break;
+        }
+    }
+    while (*p == ' ') p++;
+
+    char *end = NULL;
+    double val = strtod(p, &end);
+    if (end == p || !isfinite(val)) return 0;
+    p = end;
+    while (*p == ' ') p++;
+    if (!*p) return 0;
+
+    /* Find separator (" to ", " into ", or " in "), preferring " to " so "6 ft to in" parses cleanly. */
+    const char *sep = ci_strstr(p, " into ");
+    size_t slen = 6;
+    if (!sep) { sep = ci_strstr(p, " to "); slen = 4; }
+    if (!sep) { sep = ci_strstr(p, " in "); slen = 4; }
+    if (!sep || sep == p) return 0;
+
+    char u1_raw[40], u2_raw[40];
+    size_t l1 = (size_t)(sep - p);
+    if (l1 >= sizeof(u1_raw)) return 0;
+    memcpy(u1_raw, p, l1);
+    u1_raw[l1] = '\0';
+    while (l1 > 0 && u1_raw[l1 - 1] == ' ') u1_raw[--l1] = '\0';
+    snprintf(u2_raw, sizeof(u2_raw), "%s", sep + slen);
+
+    const unit_def_t *u1 = lookup_unit_def(u1_raw);
+    const unit_def_t *u2 = lookup_unit_def(u2_raw);
+    if (!u1 || !u2 || u1->family != u2->family) return 0;
+
+    double res = 0.0;
+    if (u1->family == UFAM_TEMP) {
+        double c = val;
+        if (u1->temp_id == 1) c = (val - 32.0) * (5.0 / 9.0);
+        else if (u1->temp_id == 2) c = val - 273.15;
+        if (u2->temp_id == 0) res = c;
+        else if (u2->temp_id == 1) res = c * (9.0 / 5.0) + 32.0;
+        else res = c + 273.15;
+    } else {
+        if (u1->family == UFAM_LEN && u1 == u2) return 0;
+        res = val * u1->to_base / u2->to_base;
+    }
+    if (!isfinite(res)) return 0;
+
+    char vbuf[32], rbuf[32];
+    fmt_dec_trimmed(val, 4, vbuf, sizeof(vbuf));
+    int rdec = (fabs(res) > 0.0 && fabs(res) < 1.0) ? 3 : 2;
+    if (fabs(res) > 0.0 && fabs(res) < 0.005) rdec = 4;
+    fmt_dec_trimmed(res, rdec, rbuf, sizeof(rbuf));
+
+    const char *sp1 = (u1->family == UFAM_TEMP && u1->temp_id != 2) ? "" : " ";
+    const char *sp2 = (u2->family == UFAM_TEMP && u2->temp_id != 2) ? "" : " ";
+    if (out_title && title_cap > 0) snprintf(out_title, title_cap, "Unit Conversion");
+    if (out_snippet && snip_cap > 0) {
+        snprintf(out_snippet, snip_cap, "%s%s%s = %s%s%s.", vbuf, sp1, u1->label, rbuf, sp2, u2->label);
+    }
+    return 1;
+}
+
+/* 2. Live Crypto Spot Price — Coinbase */
+int tool_match_crypto_query(const char *query, char out_sym[8], char out_name[24]) {
+    if (out_sym) out_sym[0] = '\0';
+    if (out_name) out_name[0] = '\0';
+    if (!query || !query[0]) return 0;
+
+    int has_price_intent = (
+        ci_find_word(query, "price", 0) != NULL ||
+        ci_find_word(query, "spot", 0) != NULL ||
+        ci_find_word(query, "worth", 0) != NULL ||
+        ci_find_word(query, "cost", 0) != NULL ||
+        ci_find_word(query, "value", 0) != NULL ||
+        ci_strstr(query, "trading at") != NULL ||
+        ci_strstr(query, "how much is") != NULL ||
+        ci_strstr(query, "how much does") != NULL
+    );
+    if (!has_price_intent) return 0;
+
+    static const struct { const char *kw; const char *sym; const char *name; } kCryptos[] = {
+        {"bitcoin", "BTC", "Bitcoin"}, {"btc", "BTC", "Bitcoin"},
+        {"ethereum", "ETH", "Ethereum"}, {"ether", "ETH", "Ethereum"}, {"eth", "ETH", "Ethereum"},
+        {"solana", "SOL", "Solana"}, {"sol", "SOL", "Solana"},
+        {"dogecoin", "DOGE", "Dogecoin"}, {"doge", "DOGE", "Dogecoin"},
+        {"xrp", "XRP", "XRP"}, {"ripple", "XRP", "XRP"},
+        {"cardano", "ADA", "Cardano"}, {"ada", "ADA", "Cardano"},
+        {"litecoin", "LTC", "Litecoin"}, {"ltc", "LTC", "Litecoin"},
+        {NULL, NULL, NULL}
+    };
+    for (int i = 0; kCryptos[i].kw; i++) {
+        if (ci_find_word(query, kCryptos[i].kw, 0) != NULL) {
+            if (out_sym) snprintf(out_sym, 8, "%s", kCryptos[i].sym);
+            if (out_name) snprintf(out_name, 24, "%s", kCryptos[i].name);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int tool_parse_coinbase_spot(
+    const char *json,
+    const char *sym,
+    const char *name,
+    const char *today,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap
+) {
+    if (!json || !json[0] || !sym || !name) return -1;
+    const char *end = json + strlen(json);
+    const char *data = NULL, *data_end = NULL;
+    if (json_obj_find_member(json, end, "data", &data, &data_end) != 0 || *data != '{') return -1;
+    char amt_s[40];
+    if (json_obj_get_str(data, data_end, "amount", amt_s, sizeof(amt_s)) != 0 || !amt_s[0]) return -1;
+    char *ae = NULL;
+    double price = strtod(amt_s, &ae);
+    if (ae == amt_s || !isfinite(price) || price <= 0.0) return -1;
+
+    char pbuf[48];
+    if (price >= 1.0) fmt_money_commas(price, 2, pbuf, sizeof(pbuf));
+    else snprintf(pbuf, sizeof(pbuf), "%.4f", price);
+
+    if (out_title && title_cap > 0) snprintf(out_title, title_cap, "%s (%s) Price", name, sym);
+    if (out_snippet && snip_cap > 0) {
+        if (today && today[0]) {
+            snprintf(out_snippet, snip_cap, "%s (%s) live spot price: $%s USD (as of %s).", name, sym, pbuf, today);
+        } else {
+            snprintf(out_snippet, snip_cap, "%s (%s) live spot price: $%s USD.", name, sym, pbuf);
+        }
+    }
+    return 0;
+}
+
+/* 3. Live Currency / FX Conversion — Open ER-API */
+static int lookup_fx_code(const char *tok, char out[4]) {
+    static const struct { const char *alias; const char *code; } kFx[] = {
+        {"usd", "USD"}, {"dollar", "USD"}, {"dollars", "USD"},
+        {"eur", "EUR"}, {"euro", "EUR"}, {"euros", "EUR"},
+        {"gbp", "GBP"}, {"pound", "GBP"}, {"pounds", "GBP"},
+        {"jpy", "JPY"}, {"yen", "JPY"},
+        {"cad", "CAD"}, {"aud", "AUD"}, {"chf", "CHF"},
+        {"cny", "CNY"}, {"rmb", "CNY"}, {"yuan", "CNY"},
+        {"inr", "INR"}, {"rupee", "INR"}, {"rupees", "INR"},
+        {"mxn", "MXN"}, {"peso", "MXN"}, {"pesos", "MXN"},
+        {"krw", "KRW"}, {"won", "KRW"},
+        {"brl", "BRL"},
+        {NULL, NULL}
+    };
+    for (int i = 0; kFx[i].alias; i++) {
+        if (strcasecmp(tok, kFx[i].alias) == 0) {
+            memcpy(out, kFx[i].code, 4);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int tool_parse_fx_query(const char *query, double *out_amount, char out_base[4], char out_target[4]) {
+    if (out_amount) *out_amount = 1.0;
+    if (out_base) out_base[0] = '\0';
+    if (out_target) out_target[0] = '\0';
+    if (!query || !query[0]) return 0;
+
+    char buf[160];
+    if (tool_sanitize_search_query(query, buf, sizeof(buf)) != 0) return 0;
+    size_t len = strlen(buf);
+    while (len > 0 && (buf[len - 1] == '?' || buf[len - 1] == '!' || buf[len - 1] == '.' || buf[len - 1] == ' ')) {
+        buf[--len] = '\0';
+    }
+    const char *p = buf;
+    static const char *kLead[] = {
+        "exchange rate for ", "exchange rate ", "convert ",
+        "what is the exchange rate for ", "what is ", "what's ",
+        "how much is ", "how many ", NULL
+    };
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; kLead[i]; i++) {
+            size_t pl = strlen(kLead[i]);
+            if (strncasecmp(p, kLead[i], pl) == 0 && p[pl] != '\0') {
+                p += pl;
+                while (*p == ' ') p++;
+                break;
+            }
+        }
+    }
+
+    double amt = 1.0;
+    if (isdigit((unsigned char)*p) || *p == '.') {
+        char *end = NULL;
+        double v = strtod(p, &end);
+        if (end > p && isfinite(v) && v > 0.0) {
+            amt = v;
+            p = end;
+            while (*p == ' ') p++;
+        }
+    }
+
+    char base_tok[24], tgt_tok[24];
+    size_t bl = 0;
+    while (*p && isalpha((unsigned char)*p) && bl + 1 < sizeof(base_tok)) {
+        base_tok[bl++] = *p++;
+    }
+    base_tok[bl] = '\0';
+    char base[4];
+    if (!lookup_fx_code(base_tok, base)) return 0;
+
+    while (*p == ' ') p++;
+    if (strncasecmp(p, "to ", 3) == 0) p += 3;
+    else if (strncasecmp(p, "in ", 3) == 0) p += 3;
+    else if (strncasecmp(p, "into ", 5) == 0) p += 5;
+    else return 0;
+    while (*p == ' ') p++;
+
+    size_t tl = 0;
+    while (*p && isalpha((unsigned char)*p) && tl + 1 < sizeof(tgt_tok)) {
+        tgt_tok[tl++] = *p++;
+    }
+    tgt_tok[tl] = '\0';
+    char target[4];
+    if (!lookup_fx_code(tgt_tok, target)) return 0;
+    if (strcmp(base, target) == 0) return 0;
+
+    if (out_amount) *out_amount = amt;
+    if (out_base) memcpy(out_base, base, 4);
+    if (out_target) memcpy(out_target, target, 4);
+    return 1;
+}
+
+int tool_parse_erapi_rate(
+    const char *json,
+    const char *base,
+    const char *target,
+    double amount,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap
+) {
+    if (!json || !json[0] || !base || !target || !isfinite(amount) || amount <= 0.0) return -1;
+    const char *end = json + strlen(json);
+    char res_s[24];
+    if (json_obj_get_str(json, end, "result", res_s, sizeof(res_s)) == 0 && strcmp(res_s, "success") != 0) {
+        return -1;
+    }
+    const char *rates = NULL, *rates_end = NULL;
+    if (json_obj_find_member(json, end, "rates", &rates, &rates_end) != 0 || *rates != '{') return -1;
+    double rate = 0.0;
+    if (json_obj_get_num(rates, rates_end, target, &rate) != 0 || rate <= 0.0) return -1;
+
+    double conv = amount * rate;
+    int cdec = (strcmp(target, "JPY") == 0 || strcmp(target, "KRW") == 0) ? 0 : 2;
+    if (conv < 1.0 && conv > 0.0) cdec = 4;
+    char abuf[40], cbuf[48], rbuf[32];
+    fmt_dec_trimmed(amount, 2, abuf, sizeof(abuf));
+    fmt_money_commas(conv, cdec, cbuf, sizeof(cbuf));
+    snprintf(rbuf, sizeof(rbuf), (rate >= 10.0) ? "%.2f" : "%.4f", rate);
+
+    if (out_title && title_cap > 0) snprintf(out_title, title_cap, "%s to %s Exchange Rate", base, target);
+    if (out_snippet && snip_cap > 0) {
+        snprintf(out_snippet, snip_cap, "%s %s = %s %s (rate: 1 %s = %s %s).",
+                 abuf, base, cbuf, target, base, rbuf, target);
+    }
+    return 0;
+}
+
+/* 4. Live Sports Scores — ESPN Public Scoreboard */
+int tool_match_sports_query(const char *query, char out_sport[24], char out_league[16], char out_team[32]) {
+    if (out_sport) out_sport[0] = '\0';
+    if (out_league) out_league[0] = '\0';
+    if (out_team) out_team[0] = '\0';
+    if (!query || !query[0]) return 0;
+
+    int has_intent = (
+        ci_find_word(query, "score", 0) != NULL ||
+        ci_find_word(query, "scores", 0) != NULL ||
+        ci_find_word(query, "scoreboard", 0) != NULL ||
+        ci_find_word(query, "game", 0) != NULL ||
+        ci_find_word(query, "games", 0) != NULL ||
+        ci_find_word(query, "won", 0) != NULL ||
+        ci_find_word(query, "beat", 0) != NULL ||
+        ci_find_word(query, "playing", 0) != NULL ||
+        ci_find_word(query, "win", 0) != NULL
+    );
+    if (!has_intent) return 0;
+
+    const char *sport = NULL, *league = NULL;
+    if (ci_find_word(query, "nba", 0) != NULL) { sport = "basketball"; league = "nba"; }
+    else if (ci_find_word(query, "nfl", 0) != NULL) { sport = "football"; league = "nfl"; }
+    else if (ci_find_word(query, "mlb", 0) != NULL) { sport = "baseball"; league = "mlb"; }
+    else if (ci_find_word(query, "nhl", 0) != NULL) { sport = "hockey"; league = "nhl"; }
+
+    static const struct { const char *kw; const char *sport; const char *league; const char *match; } kTeams[] = {
+        /* NBA */
+        {"lakers", "basketball", "nba", "Lakers"},
+        {"warriors", "basketball", "nba", "Warriors"},
+        {"celtics", "basketball", "nba", "Celtics"},
+        {"knicks", "basketball", "nba", "Knicks"},
+        {"heat", "basketball", "nba", "Heat"},
+        {"bulls", "basketball", "nba", "Bulls"},
+        {"bucks", "basketball", "nba", "Bucks"},
+        {"nuggets", "basketball", "nba", "Nuggets"},
+        {"suns", "basketball", "nba", "Suns"},
+        {"mavericks", "basketball", "nba", "Mavericks"},
+        {"mavs", "basketball", "nba", "Mavericks"},
+        {"76ers", "basketball", "nba", "76ers"},
+        {"sixers", "basketball", "nba", "76ers"},
+        {"nets", "basketball", "nba", "Nets"},
+        {"clippers", "basketball", "nba", "Clippers"},
+        {"rockets", "basketball", "nba", "Rockets"},
+        {"spurs", "basketball", "nba", "Spurs"},
+        {"thunder", "basketball", "nba", "Thunder"},
+        {"grizzlies", "basketball", "nba", "Grizzlies"},
+        {"timberwolves", "basketball", "nba", "Timberwolves"},
+        {"cavaliers", "basketball", "nba", "Cavaliers"},
+        {"cavs", "basketball", "nba", "Cavaliers"},
+        {"pacers", "basketball", "nba", "Pacers"},
+        {"hawks", "basketball", "nba", "Hawks"},
+        {"magic", "basketball", "nba", "Magic"},
+        {"hornets", "basketball", "nba", "Hornets"},
+        {"pistons", "basketball", "nba", "Pistons"},
+        {"raptors", "basketball", "nba", "Raptors"},
+        {"blazers", "basketball", "nba", "Trail Blazers"},
+        {"pelicans", "basketball", "nba", "Pelicans"},
+        {"kings", "basketball", "nba", "Kings"},
+        {"jazz", "basketball", "nba", "Jazz"},
+        {"wizards", "basketball", "nba", "Wizards"},
+        /* NFL */
+        {"chiefs", "football", "nfl", "Chiefs"},
+        {"49ers", "football", "nfl", "49ers"},
+        {"niners", "football", "nfl", "49ers"},
+        {"cowboys", "football", "nfl", "Cowboys"},
+        {"eagles", "football", "nfl", "Eagles"},
+        {"bills", "football", "nfl", "Bills"},
+        {"ravens", "football", "nfl", "Ravens"},
+        {"packers", "football", "nfl", "Packers"},
+        {"lions", "football", "nfl", "Lions"},
+        {"bears", "football", "nfl", "Bears"},
+        {"bengals", "football", "nfl", "Bengals"},
+        {"dolphins", "football", "nfl", "Dolphins"},
+        {"patriots", "football", "nfl", "Patriots"},
+        {"steelers", "football", "nfl", "Steelers"},
+        {"texans", "football", "nfl", "Texans"},
+        {"seahawks", "football", "nfl", "Seahawks"},
+        {"rams", "football", "nfl", "Rams"},
+        {"vikings", "football", "nfl", "Vikings"},
+        {"broncos", "football", "nfl", "Broncos"},
+        {"chargers", "football", "nfl", "Chargers"},
+        {"raiders", "football", "nfl", "Raiders"},
+        {"falcons", "football", "nfl", "Falcons"},
+        {"saints", "football", "nfl", "Saints"},
+        {"buccaneers", "football", "nfl", "Buccaneers"},
+        {"bucs", "football", "nfl", "Buccaneers"},
+        {"colts", "football", "nfl", "Colts"},
+        {"jaguars", "football", "nfl", "Jaguars"},
+        {"titans", "football", "nfl", "Titans"},
+        {"browns", "football", "nfl", "Browns"},
+        {"commanders", "football", "nfl", "Commanders"},
+        {"giants", "football", "nfl", "Giants"},
+        {"jets", "football", "nfl", "Jets"},
+        {"panthers", "football", "nfl", "Panthers"},
+        {"cardinals", "football", "nfl", "Cardinals"},
+        /* MLB */
+        {"dodgers", "baseball", "mlb", "Dodgers"},
+        {"yankees", "baseball", "mlb", "Yankees"},
+        {"mets", "baseball", "mlb", "Mets"},
+        {"red sox", "baseball", "mlb", "Red Sox"},
+        {"cubs", "baseball", "mlb", "Cubs"},
+        {"braves", "baseball", "mlb", "Braves"},
+        {"astros", "baseball", "mlb", "Astros"},
+        {"phillies", "baseball", "mlb", "Phillies"},
+        {"padres", "baseball", "mlb", "Padres"},
+        {"orioles", "baseball", "mlb", "Orioles"},
+        {"mariners", "baseball", "mlb", "Mariners"},
+        {"blue jays", "baseball", "mlb", "Blue Jays"},
+        {"guardians", "baseball", "mlb", "Guardians"},
+        {"brewers", "baseball", "mlb", "Brewers"},
+        {"pirates", "baseball", "mlb", "Pirates"},
+        {"reds", "baseball", "mlb", "Reds"},
+        {"tigers", "baseball", "mlb", "Tigers"},
+        {"royals", "baseball", "mlb", "Royals"},
+        {"rays", "baseball", "mlb", "Rays"},
+        {"angels", "baseball", "mlb", "Angels"},
+        {"marlins", "baseball", "mlb", "Marlins"},
+        {"rockies", "baseball", "mlb", "Rockies"},
+        {"nationals", "baseball", "mlb", "Nationals"},
+        {"white sox", "baseball", "mlb", "White Sox"},
+        {"twins", "baseball", "mlb", "Twins"},
+        {"diamondbacks", "baseball", "mlb", "Diamondbacks"},
+        /* NHL */
+        {"bruins", "hockey", "nhl", "Bruins"},
+        {"maple leafs", "hockey", "nhl", "Maple Leafs"},
+        {"leafs", "hockey", "nhl", "Maple Leafs"},
+        {"oilers", "hockey", "nhl", "Oilers"},
+        {"avalanche", "hockey", "nhl", "Avalanche"},
+        {"golden knights", "hockey", "nhl", "Golden Knights"},
+        {"hurricanes", "hockey", "nhl", "Hurricanes"},
+        {"stars", "hockey", "nhl", "Stars"},
+        {"lightning", "hockey", "nhl", "Lightning"},
+        {"penguins", "hockey", "nhl", "Penguins"},
+        {"capitals", "hockey", "nhl", "Capitals"},
+        {"blackhawks", "hockey", "nhl", "Blackhawks"},
+        {"red wings", "hockey", "nhl", "Red Wings"},
+        {"canadiens", "hockey", "nhl", "Canadiens"},
+        {"canucks", "hockey", "nhl", "Canucks"},
+        {"flames", "hockey", "nhl", "Flames"},
+        {"kraken", "hockey", "nhl", "Kraken"},
+        {"flyers", "hockey", "nhl", "Flyers"},
+        {"devils", "hockey", "nhl", "Devils"},
+        {"islanders", "hockey", "nhl", "Islanders"},
+        {"senators", "hockey", "nhl", "Senators"},
+        {"sabres", "hockey", "nhl", "Sabres"},
+        {"predators", "hockey", "nhl", "Predators"},
+        {"sharks", "hockey", "nhl", "Sharks"},
+        {"ducks", "hockey", "nhl", "Ducks"},
+        {"blue jackets", "hockey", "nhl", "Blue Jackets"},
+        {"rangers", "hockey", "nhl", "Rangers"},
+        {NULL, NULL, NULL, NULL}
+    };
+
+    const char *team = NULL;
+    for (int i = 0; kTeams[i].kw; i++) {
+        if (league && strcmp(kTeams[i].league, league) != 0) continue;
+        if (ci_find_word(query, kTeams[i].kw, 0) != NULL) {
+            if (!sport) { sport = kTeams[i].sport; league = kTeams[i].league; }
+            team = kTeams[i].match;
+            break;
+        }
+    }
+    /* Handle ambiguous teams when explicit league matches a different entry */
+    if (league && !team) {
+        if (strcmp(league, "mlb") == 0) {
+            if (ci_find_word(query, "giants", 0)) team = "Giants";
+            else if (ci_find_word(query, "cardinals", 0)) team = "Cardinals";
+            else if (ci_find_word(query, "rangers", 0)) team = "Rangers";
+        } else if (strcmp(league, "nhl") == 0) {
+            if (ci_find_word(query, "jets", 0)) team = "Jets";
+            else if (ci_find_word(query, "panthers", 0)) team = "Panthers";
+            else if (ci_find_word(query, "kings", 0)) team = "Kings";
+        }
+    }
+    if (!sport || !league) return 0;
+    if (out_sport) snprintf(out_sport, 24, "%s", sport);
+    if (out_league) snprintf(out_league, 16, "%s", league);
+    if (out_team) snprintf(out_team, 32, "%s", team ? team : "");
+    return 1;
+}
+
+int tool_parse_espn_scoreboard(
+    const char *json,
+    const char *league_label,
+    const char *team_filter,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap
+) {
+    if (out_title && title_cap > 0) out_title[0] = '\0';
+    if (out_snippet && snip_cap > 0) out_snippet[0] = '\0';
+    if (!json || !json[0]) return -1;
+
+    const char *end = json + strlen(json);
+    const char *evs = NULL, *evs_end = NULL;
+    if (json_obj_find_member(json, end, "events", &evs, &evs_end) != 0 || *evs != '[') return -1;
+
+    int max_games = (team_filter && team_filter[0]) ? 1 : 3;
+    int matched = 0;
+    char lines[3][160];
+    char first_title[128] = "";
+
+    const char *p = evs + 1;
+    for (;;) {
+        skip_ws_end(&p, evs_end);
+        if (p < evs_end && *p == ',') { p++; skip_ws_end(&p, evs_end); }
+        if (p >= evs_end || *p != '{') break;
+        const char *oe = json_skip_value(p, evs_end);
+        if (!oe) break;
+
+        char ev_name[128], ev_short[64];
+        ev_name[0] = ev_short[0] = '\0';
+        json_obj_get_str(p, oe, "name", ev_name, sizeof(ev_name));
+        json_obj_get_str(p, oe, "shortName", ev_short, sizeof(ev_short));
+
+        const char *comps = NULL, *comps_end = NULL;
+        if (json_obj_find_member(p, oe, "competitions", &comps, &comps_end) == 0 && *comps == '[') {
+            const char *c0 = comps + 1;
+            skip_ws_end(&c0, comps_end);
+            if (c0 < comps_end && *c0 == '{') {
+                const char *c0e = json_skip_value(c0, comps_end);
+                if (c0e) {
+                    char state[16] = "", short_detail[64] = "";
+                    const char *st = NULL, *ste = NULL, *stt = NULL, *stte = NULL;
+                    if (json_obj_find_member(c0, c0e, "status", &st, &ste) == 0 &&
+                        json_obj_find_member(st, ste, "type", &stt, &stte) == 0) {
+                        json_obj_get_str(stt, stte, "state", state, sizeof(state));
+                        json_obj_get_str(stt, stte, "shortDetail", short_detail, sizeof(short_detail));
+                    }
+
+                    char away_name[48] = "", home_name[48] = "";
+                    char away_disp[64] = "", home_disp[64] = "";
+                    char away_abbr[16] = "", home_abbr[16] = "";
+                    char away_score[16] = "0", home_score[16] = "0";
+                    const char *tarr = NULL, *tarr_end = NULL;
+                    if (json_obj_find_member(c0, c0e, "competitors", &tarr, &tarr_end) == 0 && *tarr == '[') {
+                        const char *tp = tarr + 1;
+                        for (int ti = 0; ti < 2; ti++) {
+                            skip_ws_end(&tp, tarr_end);
+                            if (tp < tarr_end && *tp == ',') { tp++; skip_ws_end(&tp, tarr_end); }
+                            if (tp >= tarr_end || *tp != '{') break;
+                            const char *tpe = json_skip_value(tp, tarr_end);
+                            if (!tpe) break;
+                            char ha[16] = "", sc[16] = "0", sname[48] = "", dname[64] = "", abbr[16] = "";
+                            json_obj_get_str(tp, tpe, "homeAway", ha, sizeof(ha));
+                            json_obj_get_str(tp, tpe, "score", sc, sizeof(sc));
+                            const char *tm = NULL, *tme = NULL;
+                            if (json_obj_find_member(tp, tpe, "team", &tm, &tme) == 0 && *tm == '{') {
+                                json_obj_get_str(tm, tme, "shortDisplayName", sname, sizeof(sname));
+                                json_obj_get_str(tm, tme, "displayName", dname, sizeof(dname));
+                                json_obj_get_str(tm, tme, "abbreviation", abbr, sizeof(abbr));
+                                if (!sname[0]) snprintf(sname, sizeof(sname), "%s", dname[0] ? dname : abbr);
+                            }
+                            if (strcmp(ha, "away") == 0) {
+                                snprintf(away_name, sizeof(away_name), "%s", sname);
+                                snprintf(away_disp, sizeof(away_disp), "%s", dname);
+                                snprintf(away_abbr, sizeof(away_abbr), "%s", abbr);
+                                snprintf(away_score, sizeof(away_score), "%s", sc[0] ? sc : "0");
+                            } else {
+                                snprintf(home_name, sizeof(home_name), "%s", sname);
+                                snprintf(home_disp, sizeof(home_disp), "%s", dname);
+                                snprintf(home_abbr, sizeof(home_abbr), "%s", abbr);
+                                snprintf(home_score, sizeof(home_score), "%s", sc[0] ? sc : "0");
+                            }
+                            tp = tpe;
+                        }
+                    }
+
+                    int hit = 1;
+                    if (team_filter && team_filter[0]) {
+                        hit = (ci_strstr(away_disp, team_filter) != NULL ||
+                               ci_strstr(home_disp, team_filter) != NULL ||
+                               ci_strstr(away_name, team_filter) != NULL ||
+                               ci_strstr(home_name, team_filter) != NULL ||
+                               strcasecmp(away_abbr, team_filter) == 0 ||
+                               strcasecmp(home_abbr, team_filter) == 0 ||
+                               ci_strstr(ev_name, team_filter) != NULL);
+                    }
+                    if (hit && away_name[0] && home_name[0] && matched < max_games) {
+                        if (strcmp(state, "pre") == 0) {
+                            snprintf(lines[matched], sizeof(lines[matched]), "%s at %s (%s)",
+                                     away_name, home_name, short_detail[0] ? short_detail : "Scheduled");
+                        } else {
+                            snprintf(lines[matched], sizeof(lines[matched]), "%s %s, %s %s (%s)",
+                                     away_name, away_score, home_name, home_score,
+                                     short_detail[0] ? short_detail : state);
+                        }
+                        if (matched == 0 && team_filter && team_filter[0]) {
+                            snprintf(first_title, sizeof(first_title), "%s",
+                                     ev_name[0] ? ev_name : (ev_short[0] ? ev_short : "ESPN Scoreboard"));
+                        }
+                        matched++;
+                        if (matched >= max_games) break;
+                    }
+                }
+            }
+        }
+        p = oe;
+    }
+
+    if (matched == 0) return -1;
+    char joined[768];
+    size_t jw = 0;
+    for (int i = 0; i < matched; i++) {
+        size_t need = (i > 0 ? 2 : 0) + strlen(lines[i]) + 2;
+        if (jw + need >= WEB_SEARCH_SNIPPET_MAX && i > 0) break;
+        int n = snprintf(joined + jw, sizeof(joined) - jw, "%s%s", i > 0 ? "; " : "", lines[i]);
+        if (n <= 0 || (size_t)n >= sizeof(joined) - jw) break;
+        jw += (size_t)n;
+    }
+    if (jw + 2 < sizeof(joined)) { joined[jw++] = '.'; joined[jw] = '\0'; }
+
+    if (out_title && title_cap > 0) {
+        if (first_title[0]) snprintf(out_title, title_cap, "%s", first_title);
+        else snprintf(out_title, title_cap, "%s Scoreboard", league_label && league_label[0] ? league_label : "ESPN");
+    }
+    if (out_snippet && snip_cap > 0) {
+        tool_clean_and_truncate_snippet(joined, out_snippet, snip_cap, WEB_SEARCH_SNIPPET_MAX);
+    }
+    return 0;
+}
+
+/* 5. Live Tech News — Hacker News Algolia */
+int tool_is_hn_query(const char *query) {
+    if (!query || !query[0]) return 0;
+    return (ci_strstr(query, "hacker news") != NULL ||
+            ci_strstr(query, "hackernews") != NULL ||
+            ci_strstr(query, "hn front page") != NULL ||
+            ci_strstr(query, "trending on hn") != NULL ||
+            ci_strstr(query, "top tech news") != NULL ||
+            ci_strstr(query, "hn news") != NULL);
+}
+
+int tool_parse_hn_frontpage(
+    const char *json,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap
+) {
+    if (out_title && title_cap > 0) out_title[0] = '\0';
+    if (out_snippet && snip_cap > 0) out_snippet[0] = '\0';
+    if (!json || !json[0]) return -1;
+
+    const char *end = json + strlen(json);
+    const char *hits = NULL, *hits_end = NULL;
+    if (json_obj_find_member(json, end, "hits", &hits, &hits_end) != 0 || *hits != '[') return -1;
+
+    char joined[768];
+    size_t jw = 0;
+    int count = 0;
+    const char *p = hits + 1;
+    for (int idx = 0; idx < 6 && count < 4; idx++) {
+        skip_ws_end(&p, hits_end);
+        if (p < hits_end && *p == ',') { p++; skip_ws_end(&p, hits_end); }
+        if (p >= hits_end || *p != '{') break;
+        const char *oe = json_skip_value(p, hits_end);
+        if (!oe) break;
+
+        char raw_t[160], clean_t[160];
+        raw_t[0] = '\0';
+        double pts = 0.0;
+        if (json_obj_get_str(p, oe, "title", raw_t, sizeof(raw_t)) == 0 && raw_t[0]) {
+            json_obj_get_num(p, oe, "points", &pts);
+            tool_clean_and_truncate_snippet(raw_t, clean_t, sizeof(clean_t), 120);
+            char item[192];
+            int ilen = snprintf(item, sizeof(item), "%s%d. %s (%.0f pts)",
+                                count > 0 ? "; " : "", count + 1, clean_t, pts > 0 ? pts : 0.0);
+            if (ilen > 0) {
+                if (count > 0 && jw + (size_t)ilen >= WEB_SEARCH_SNIPPET_MAX - 1) break;
+                if (jw + (size_t)ilen < sizeof(joined) - 2) {
+                    memcpy(joined + jw, item, (size_t)ilen);
+                    jw += (size_t)ilen;
+                    joined[jw] = '\0';
+                    count++;
+                }
+            }
+        }
+        p = oe;
+    }
+    if (count == 0) return -1;
+    if (jw + 2 < sizeof(joined)) { joined[jw++] = '.'; joined[jw] = '\0'; }
+    if (out_title && title_cap > 0) snprintf(out_title, title_cap, "Hacker News Front Page");
+    if (out_snippet && snip_cap > 0) {
+        tool_clean_and_truncate_snippet(joined, out_snippet, snip_cap, WEB_SEARCH_SNIPPET_MAX);
+    }
+    return 0;
+}
+
+/* 6. Word Definitions & Slang — Free Dictionary + Urban Dictionary */
+int tool_parse_dict_query(const char *query, char *out_term, size_t term_cap, int *out_slang_only) {
+    if (out_term && term_cap > 0) out_term[0] = '\0';
+    if (out_slang_only) *out_slang_only = 0;
+    if (!query || !query[0] || !out_term || term_cap < 2) return 0;
+
+    char buf[160];
+    if (tool_sanitize_search_query(query, buf, sizeof(buf)) != 0) return 0;
+    size_t len = strlen(buf);
+    while (len > 0 && (buf[len - 1] == '?' || buf[len - 1] == '!' || buf[len - 1] == '.' || buf[len - 1] == ' ')) {
+        buf[--len] = '\0';
+    }
+
+    int slang = (ci_find_word(buf, "slang", 0) != NULL || ci_find_word(buf, "urban", 0) != NULL);
+    const char *p = buf;
+    int matched = 0;
+
+    static const char *kLead[] = {
+        "urban dictionary ", "what is the definition of ", "what's the definition of ",
+        "what is the meaning of ", "what's the meaning of ",
+        "definition of ", "meaning of ", "define ", "what does ", "slang for ", "slang ", NULL
+    };
+    for (int i = 0; kLead[i]; i++) {
+        size_t pl = strlen(kLead[i]);
+        if (strncasecmp(p, kLead[i], pl) == 0 && p[pl] != '\0') {
+            if (strcmp(kLead[i], "what does ") == 0) {
+                if (ci_strstr(p + pl, " mean") == NULL) return 0;
+            }
+            p += pl;
+            matched = 1;
+            break;
+        }
+    }
+    if (!matched) return 0;
+
+    /* Strip filler leading words */
+    static const char *kFiller[] = {"the slang term ", "the slang word ", "the word ", "the term ", "slang ", NULL};
+    for (int i = 0; kFiller[i]; i++) {
+        size_t fl = strlen(kFiller[i]);
+        if (strncasecmp(p, kFiller[i], fl) == 0 && p[fl] != '\0') {
+            p += fl;
+            break;
+        }
+    }
+
+    char term[64];
+    snprintf(term, sizeof(term), "%s", p);
+    static const char *kTrail[] = {
+        " mean in slang", " in slang", " mean today", " mean", " slang", " definition", NULL
+    };
+    for (int pass = 0; pass < 2; pass++) {
+        size_t tl = strlen(term);
+        for (int i = 0; kTrail[i]; i++) {
+            size_t kl = strlen(kTrail[i]);
+            if (tl > kl && strcasecmp(term + tl - kl, kTrail[i]) == 0) {
+                term[tl - kl] = '\0';
+                break;
+            }
+        }
+    }
+    /* Trim surrounding whitespace and quotes */
+    char *s = term;
+    while (*s == ' ' || *s == '"' || *s == '\'') s++;
+    size_t tl = strlen(s);
+    while (tl > 0 && (s[tl - 1] == ' ' || s[tl - 1] == '"' || s[tl - 1] == '\'' || s[tl - 1] == '?')) {
+        s[--tl] = '\0';
+    }
+    if (tl < 1 || tl > 40) return 0;
+
+    int words = 0;
+    for (const char *q = s; *q; ) {
+        while (*q == ' ') q++;
+        if (!*q) break;
+        words++;
+        while (*q && *q != ' ') q++;
+    }
+    if (words == 0 || words > 3) return 0;
+
+    snprintf(out_term, term_cap, "%s", s);
+    if (out_slang_only) *out_slang_only = slang;
+    return 1;
+}
+
+int tool_parse_free_dictionary(
+    const char *json,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap
+) {
+    if (out_title && title_cap > 0) out_title[0] = '\0';
+    if (out_snippet && snip_cap > 0) out_snippet[0] = '\0';
+    if (!json || !json[0]) return -1;
+
+    const char *end = json + strlen(json);
+    const char *p = json;
+    skip_ws_end(&p, end);
+    if (p >= end || *p != '[') return -1;
+    p++;
+    skip_ws_end(&p, end);
+    if (p >= end || *p != '{') return -1;
+    const char *oe = json_skip_value(p, end);
+    if (!oe) return -1;
+
+    char word[64] = "";
+    json_obj_get_str(p, oe, "word", word, sizeof(word));
+    const char *ms = NULL, *me = NULL;
+    if (json_obj_find_member(p, oe, "meanings", &ms, &me) != 0 || *ms != '[') return -1;
+
+    const char *mp = ms + 1;
+    skip_ws_end(&mp, me);
+    if (mp >= me || *mp != '{') return -1;
+    const char *mpe = json_skip_value(mp, me);
+    if (!mpe) return -1;
+
+    char pos[32] = "";
+    json_obj_get_str(mp, mpe, "partOfSpeech", pos, sizeof(pos));
+    const char *ds = NULL, *de = NULL;
+    if (json_obj_find_member(mp, mpe, "definitions", &ds, &de) != 0 || *ds != '[') return -1;
+    const char *dp = ds + 1;
+    skip_ws_end(&dp, de);
+    if (dp >= de || *dp != '{') return -1;
+    const char *dpe = json_skip_value(dp, de);
+    if (!dpe) return -1;
+
+    char def[512] = "";
+    if (json_obj_get_str(dp, dpe, "definition", def, sizeof(def)) != 0 || !def[0]) return -1;
+
+    char combined[640];
+    if (word[0] && pos[0]) snprintf(combined, sizeof(combined), "%s (%s): %s", word, pos, def);
+    else if (word[0]) snprintf(combined, sizeof(combined), "%s: %s", word, def);
+    else snprintf(combined, sizeof(combined), "%s", def);
+
+    if (out_title && title_cap > 0) snprintf(out_title, title_cap, "%s", word[0] ? word : "Definition");
+    if (out_snippet && snip_cap > 0) {
+        size_t n = tool_clean_and_truncate_snippet(combined, out_snippet, snip_cap, WEB_SEARCH_SNIPPET_MAX);
+        if (n < 8) return -1;
+    }
+    return 0;
+}
+
+int tool_parse_urban_dictionary(
+    const char *json,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap
+) {
+    if (out_title && title_cap > 0) out_title[0] = '\0';
+    if (out_snippet && snip_cap > 0) out_snippet[0] = '\0';
+    if (!json || !json[0]) return -1;
+
+    const char *end = json + strlen(json);
+    const char *list = NULL, *list_end = NULL;
+    if (json_obj_find_member(json, end, "list", &list, &list_end) != 0 || *list != '[') return -1;
+
+    const char *p = list + 1;
+    skip_ws_end(&p, list_end);
+    if (p >= list_end || *p != '{') return -1;
+    const char *oe = json_skip_value(p, list_end);
+    if (!oe) return -1;
+
+    char word[64] = "", raw_def[1024] = "";
+    json_obj_get_str(p, oe, "word", word, sizeof(word));
+    if (json_obj_get_str(p, oe, "definition", raw_def, sizeof(raw_def)) != 0 || !raw_def[0]) return -1;
+
+    /* Strip Urban Dictionary [brackets] around cross-linked terms */
+    char nobrack[1024];
+    size_t w = 0;
+    for (const char *q = raw_def; *q && w + 1 < sizeof(nobrack); q++) {
+        if (*q == '[' || *q == ']') continue;
+        nobrack[w++] = *q;
+    }
+    nobrack[w] = '\0';
+
+    char combined[1152];
+    if (word[0]) snprintf(combined, sizeof(combined), "%s (slang): %s", word, nobrack);
+    else snprintf(combined, sizeof(combined), "%s", nobrack);
+
+    if (out_title && title_cap > 0) snprintf(out_title, title_cap, "%s", word[0] ? word : "Slang Definition");
+    if (out_snippet && snip_cap > 0) {
+        size_t n = tool_clean_and_truncate_snippet(combined, out_snippet, snip_cap, WEB_SEARCH_SNIPPET_MAX);
+        if (n < 8) return -1;
+    }
+    return 0;
+}
+
+/* 7. Grokipedia — Markdown link stripping & full-text-search parser */
+size_t tool_strip_markdown_links(const char *src, char *dst, size_t dst_cap) {
+    if (!dst || dst_cap == 0) return 0;
+    dst[0] = '\0';
+    if (!src || !src[0]) return 0;
+
+    /* Drop truncated leading markdown URL / image-caption fragment ending in unmatched ')' within 140 bytes. */
+    const char *start = src;
+    const char *close_p = strchr(src, ')');
+    if (close_p && (size_t)(close_p - src) < 140u) {
+        int has_open = 0;
+        for (const char *q = src; q < close_p; q++) {
+            if (*q == '(') { has_open = 1; break; }
+        }
+        if (!has_open) {
+            start = close_p + 1;
+        }
+    }
+
+    size_t w = 0;
+    for (const char *p = start; *p && w + 1 < dst_cap; ) {
+        if (*p == '[') {
+            const char *rb = strchr(p + 1, ']');
+            if (rb && rb[1] == '(') {
+                const char *rp = strchr(rb + 2, ')');
+                size_t tlen = (size_t)(rb - (p + 1));
+                for (size_t i = 0; i < tlen && w + 1 < dst_cap; i++) {
+                    dst[w++] = p[1 + i];
+                }
+                if (rp) {
+                    p = rp + 1;
+                    continue;
+                }
+                /* Unclosed trailing markdown URL like "[text](https://..." */
+                break;
+            }
+        }
+        dst[w++] = *p++;
+    }
+    dst[w] = '\0';
+
+    /* Trim stray leading punctuation/spaces left behind by highlight slicing (e.g. ", by Elon Musk...") */
+    char *s = dst;
+    while (*s == ' ' || *s == '\t' || *s == ',' || *s == ';' || *s == ':' || *s == '!' || *s == '.') s++;
+    if (s != dst) {
+        size_t nl = strlen(s);
+        memmove(dst, s, nl + 1);
+        w = nl;
+    }
+    return w;
+}
+
+int tool_parse_grokipedia_search(
+    const char *json,
+    const char *query,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap
+) {
+    if (out_title && title_cap > 0) out_title[0] = '\0';
+    if (out_snippet && snip_cap > 0) out_snippet[0] = '\0';
+    if (!json || !json[0]) return -1;
+
+    const char *end = json + strlen(json);
+    const char *arr = NULL, *arr_end = NULL;
+    if (json_obj_find_member(json, end, "results", &arr, &arr_end) != 0 || *arr != '[') return -1;
+
+    int best_score = 0;
+    char best_title[160] = "", best_snip[1024] = "";
+
+    const char *p = arr + 1;
+    for (int idx = 0; idx < 3; idx++) {
+        skip_ws_end(&p, arr_end);
+        if (p < arr_end && *p == ',') { p++; skip_ws_end(&p, arr_end); }
+        if (p >= arr_end || *p != '{') break;
+        const char *oe = json_skip_value(p, arr_end);
+        if (!oe) break;
+
+        char raw_title[160] = "", raw_snip[2048] = "";
+        json_obj_get_str(p, oe, "title", raw_title, sizeof(raw_title));
+        if (json_obj_get_str(p, oe, "snippet", raw_snip, sizeof(raw_snip)) != 0 || !raw_snip[0]) {
+            p = oe;
+            continue;
+        }
+        /* Reject raw markdown table snippets (e.g. "Track | 3:21 | | 4. |") */
+        int pipes = 0;
+        for (const char *q = raw_snip; *q; q++) {
+            if (*q == '|') pipes++;
+        }
+        if (pipes >= 3) { p = oe; continue; }
+
+        char stripped[2048], ctitle[160], csnip[1024];
+        tool_strip_markdown_links(raw_snip, stripped, sizeof(stripped));
+        tool_clean_and_truncate_snippet(raw_title, ctitle, sizeof(ctitle), sizeof(ctitle) - 1);
+        size_t clen = tool_clean_and_truncate_snippet(stripped, csnip, sizeof(csnip), WEB_SEARCH_SNIPPET_MAX);
+        if (clen < 24) { p = oe; continue; }
+
+        int sc = score_wiki_search_hit(query, ctitle, csnip);
+        if (sc > best_score) {
+            best_score = sc;
+            snprintf(best_title, sizeof(best_title), "%s", ctitle);
+            snprintf(best_snip, sizeof(best_snip), "%s", csnip);
+        }
+        p = oe;
+    }
+
+    if (best_score <= 0 || !best_snip[0]) return -1;
+    if (out_title && title_cap > 0) snprintf(out_title, title_cap, "%s", best_title);
+    if (out_snippet && snip_cap > 0) snprintf(out_snippet, snip_cap, "%s", best_snip);
+    return 0;
+}
+
+static int try_espn_scoreboard(
+    const char *sport,
+    const char *league,
+    const char *team_filter,
+    int timeout_ms,
+    char *out_source,
+    size_t src_cap,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap
+) {
+    /* ESPN scoreboard JSON is ~83-230 KiB; allocate a transient buffer and free immediately. */
+    const size_t espn_cap = 524288u;
+    char *ebuf = (char *)malloc(espn_cap);
+    if (!ebuf) return -1;
+
+    char url[256];
+    snprintf(url, sizeof(url), "https://site.api.espn.com/apis/site/v2/sports/%s/%s/scoreboard", sport, league);
+    int status = 0;
+    int rc = https_get_curl_cap(url, timeout_ms, espn_cap - 64u, &status, ebuf, espn_cap);
+    int ret = -1;
+    if (rc == -2) {
+        ret = -2;
+    } else if (rc == 0 && status == 200) {
+        char lbl[16];
+        size_t i = 0;
+        for (; league[i] && i + 1 < sizeof(lbl); i++) lbl[i] = (char)toupper((unsigned char)league[i]);
+        lbl[i] = '\0';
+        if (tool_parse_espn_scoreboard(ebuf, lbl, team_filter, out_title, title_cap, out_snippet, snip_cap) == 0) {
+            if (out_source && src_cap > 0) snprintf(out_source, src_cap, "espn");
+            ret = 0;
+        }
+    }
+    free(ebuf);
+    return ret;
+}
+
+static void maybe_prepend_computed_age(
+    const char *query,
+    const char *today,
+    char *snippet,
+    size_t snip_cap
+) {
+    if (!query || !today || !snippet || !snippet[0] || snip_cap < 64) return;
+    if (!is_age_query(query)) return;
+    if (strncmp(snippet, "Age: ", 5) == 0) return;
+    int ty = 0, tm = 0, td = 0;
+    if (tool_parse_iso_date(today, &ty, &tm, &td) != 0) return;
+    int age = 0;
+    char dob[48];
+    if (tool_compute_age_from_text(snippet, ty, tm, td, &age, dob, sizeof(dob)) != 0) return;
+
+    char prefix[128];
+    int plen = snprintf(prefix, sizeof(prefix), "Age: %d (born %s, as of %s). ", age, dob, today);
+    if (plen <= 0 || (size_t)plen >= sizeof(prefix) || (size_t)plen + 16 >= snip_cap) return;
+
+    char orig[768];
+    snprintf(orig, sizeof(orig), "%s", snippet);
+    size_t avail = WEB_SEARCH_SNIPPET_MAX;
+    if (avail >= snip_cap) avail = snip_cap - 1;
+    if ((size_t)plen >= avail) return;
+    size_t body_budget = avail - (size_t)plen;
+    char trimmed[768];
+    tool_clean_and_truncate_snippet(orig, trimmed, sizeof(trimmed), body_budget);
+    snprintf(snippet, snip_cap, "%s%s", prefix, trimmed);
+}
+
+static int fetch_geocode_city(
+    const char *place,
+    int timeout_ms,
+    char *resp,
+    size_t resp_cap,
+    double *out_lat,
+    double *out_lon,
+    char *out_name,
+    size_t name_cap,
+    char *out_country,
+    size_t country_cap
+) {
+    if (out_name && name_cap > 0) out_name[0] = '\0';
+    if (out_country && country_cap > 0) out_country[0] = '\0';
+    char enc[256], path[384];
+    tool_url_encode(place, enc, sizeof(enc));
+    snprintf(path, sizeof(path), "/v1/search?name=%s&count=1&format=json", enc);
+    int status = 0;
+    if (biscuit_http_request("geocoding-api.open-meteo.com", "80", "GET", path, NULL, NULL,
+                             timeout_ms, &status, resp, resp_cap) != 0 || status != 200) {
+        return -1;
+    }
+    if (biscuit_json_get_num(resp, "latitude", out_lat) != 0 ||
+        biscuit_json_get_num(resp, "longitude", out_lon) != 0) {
+        return -1;
+    }
+    if (biscuit_json_get_str(resp, "name", out_name, name_cap) != 0 || !out_name[0]) {
+        snprintf(out_name, name_cap, "%s", place);
+    }
+    biscuit_json_get_str(resp, "country", out_country, country_cap);
+    return 0;
+}
+
+static int try_distance_haversine(
+    const char *qclean,
+    int64_t deadline,
+    char *resp,
+    size_t resp_cap,
+    char *out_source,
+    size_t src_cap,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap
+) {
+    char place_a[96], place_b[96];
+    if (tool_parse_distance_query(qclean, place_a, sizeof(place_a), place_b, sizeof(place_b)) != 0) {
+        return 0; /* not a distance query */
+    }
+    int64_t rem = deadline - tools_now_ms();
+    if (rem < 300) return -1;
+    int step_ms = (int)(rem < 1400 ? rem : 1400);
+
+    double lat1 = 0.0, lon1 = 0.0, lat2 = 0.0, lon2 = 0.0;
+    char name1[96], ctry1[96], name2[96], ctry2[96];
+    if (fetch_geocode_city(place_a, step_ms, resp, resp_cap, &lat1, &lon1,
+                           name1, sizeof(name1), ctry1, sizeof(ctry1)) != 0) {
+        return -1;
+    }
+    rem = deadline - tools_now_ms();
+    if (rem < 300) return -1;
+    step_ms = (int)(rem < 1400 ? rem : 1400);
+    if (fetch_geocode_city(place_b, step_ms, resp, resp_cap, &lat2, &lon2,
+                           name2, sizeof(name2), ctry2, sizeof(ctry2)) != 0) {
+        return -1;
+    }
+
+    double km = tool_haversine_km(lat1, lon1, lat2, lon2);
+    double miles = km * 0.6213711922;
+    char full1[160], full2[160];
+    if (ctry1[0]) snprintf(full1, sizeof(full1), "%s, %s", name1, ctry1);
+    else snprintf(full1, sizeof(full1), "%s", name1);
+    if (ctry2[0]) snprintf(full2, sizeof(full2), "%s, %s", name2, ctry2);
+    else snprintf(full2, sizeof(full2), "%s", name2);
+
+    if (out_source && src_cap > 0) snprintf(out_source, src_cap, "geocode-haversine");
+    if (out_title && title_cap > 0) snprintf(out_title, title_cap, "%s to %s", name1, name2);
+    if (out_snippet && snip_cap > 0) {
+        snprintf(out_snippet, snip_cap,
+                 "Straight-line distance from %s to %s is approximately %.0f miles (%.0f km).",
+                 full1, full2, round(miles), round(km));
+    }
+    return 1;
+}
+
+static int try_wikidata_lookup(
+    const char *qclean,
+    wd_query_kind_t kind,
+    const char *today,
+    int64_t deadline,
+    char *resp,
+    size_t resp_cap,
+    char *out_source,
+    size_t src_cap,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap
+) {
+    if (kind == WD_KIND_NONE) return 0;
+    char entity[96];
+    if (tool_extract_entity_candidate(qclean, entity, sizeof(entity)) != 0) return 0;
+
+    int64_t rem = deadline - tools_now_ms();
+    if (rem < 400) return 0;
+    int step_ms = (int)(rem < 1100 ? rem : 1100);
+
+    char enc[256], url[640];
+    tool_url_encode(entity, enc, sizeof(enc));
+    snprintf(url, sizeof(url),
+             "https://www.wikidata.org/w/api.php?action=wbsearchentities&search=%s&language=en&limit=5&format=json",
+             enc);
+    int status = 0;
+    int rc = https_get_curl(url, step_ms, &status, resp, resp_cap);
+    if (rc == -2) return -2;
+    if (rc != 0 || status != 200) return 0;
+
+    char qid[24], label[128];
+    if (tool_parse_wikidata_search(resp, qclean, (int)kind, qid, sizeof(qid), label, sizeof(label)) != 0) {
+        return 0;
+    }
+
+    const char *prop = (kind == WD_KIND_CEO) ? "P169" :
+                       (kind == WD_KIND_FOUNDER) ? "P112" :
+                       (kind == WD_KIND_POPULATION) ? "P1082" : "P569";
+    rem = deadline - tools_now_ms();
+    if (rem < 350) return 0;
+    step_ms = (int)(rem < 1100 ? rem : 1100);
+
+    snprintf(url, sizeof(url),
+             "https://www.wikidata.org/w/api.php?action=wbgetclaims&entity=%s&property=%s&format=json",
+             qid, prop);
+    status = 0;
+    rc = https_get_curl(url, step_ms, &status, resp, resp_cap);
+    if (rc == -2) return -2;
+    if (rc != 0 || status != 200) return 0;
+
+    if (kind == WD_KIND_DOB) {
+        char iso_dob[24];
+        if (tool_parse_wikidata_dob(resp, iso_dob, sizeof(iso_dob)) != 0) return 0;
+        int ty = 0, tm = 0, td = 0, age = 0;
+        char dob_pretty[48];
+        if (tool_parse_iso_date(today, &ty, &tm, &td) != 0 ||
+            tool_compute_age_from_text(iso_dob, ty, tm, td, &age, dob_pretty, sizeof(dob_pretty)) != 0) {
+            return 0;
+        }
+        if (out_source && src_cap > 0) snprintf(out_source, src_cap, "wikidata");
+        if (out_title && title_cap > 0) snprintf(out_title, title_cap, "%s", label);
+        if (out_snippet && snip_cap > 0) {
+            snprintf(out_snippet, snip_cap,
+                     "Age: %d (born %s, as of %s). %s (%s) was born on %s.",
+                     age, dob_pretty, today, label, qid, dob_pretty);
+        }
+        return 1;
+    }
+
+    if (kind == WD_KIND_POPULATION) {
+        int64_t pop = 0;
+        int yr = 0;
+        if (tool_parse_wikidata_population(resp, &pop, &yr) != 0) return 0;
+        char pbuf[40];
+        fmt_int_commas(pop, pbuf, sizeof(pbuf));
+        if (out_source && src_cap > 0) snprintf(out_source, src_cap, "wikidata");
+        if (out_title && title_cap > 0) snprintf(out_title, title_cap, "%s", label);
+        if (out_snippet && snip_cap > 0) {
+            if (yr > 0) {
+                snprintf(out_snippet, snip_cap, "%s (%s): Population is %s (as of %d).", label, qid, pbuf, yr);
+            } else {
+                snprintf(out_snippet, snip_cap, "%s (%s): Population is %s.", label, qid, pbuf);
+            }
+        }
+        return 1;
+    }
+
+    /* CEO (P169) or Founder (P112): resolve target Q-ID label(s) via one batched wbgetentities call. */
+    int max_q = (kind == WD_KIND_CEO) ? 1 : 4;
+    char tqids[4][24];
+    int tcnt = 0;
+    if (tool_parse_wikidata_claims_qids(resp, prop, max_q, tqids, &tcnt) != 0 || tcnt <= 0) {
+        return 0;
+    }
+
+    char ids_param[128];
+    size_t iw = 0;
+    for (int i = 0; i < tcnt; i++) {
+        int n = snprintf(ids_param + iw, sizeof(ids_param) - iw, "%s%s", (i > 0) ? "%7C" : "", tqids[i]);
+        if (n <= 0 || (size_t)n >= sizeof(ids_param) - iw) break;
+        iw += (size_t)n;
+    }
+
+    rem = deadline - tools_now_ms();
+    if (rem < 350) return 0;
+    step_ms = (int)(rem < 1100 ? rem : 1100);
+    snprintf(url, sizeof(url),
+             "https://www.wikidata.org/w/api.php?action=wbgetentities&ids=%s&props=labels&languages=en%%7Cmul&format=json",
+             ids_param);
+    status = 0;
+    rc = https_get_curl(url, step_ms, &status, resp, resp_cap);
+    if (rc == -2) return -2;
+    if (rc != 0 || status != 200) return 0;
+
+    char names[4][96];
+    int ncnt = 0;
+    for (int i = 0; i < tcnt; i++) {
+        if (tool_parse_wikidata_label(resp, tqids[i], names[ncnt], sizeof(names[ncnt])) == 0 && names[ncnt][0]) {
+            ncnt++;
+        }
+    }
+    if (ncnt == 0) return 0;
+
+    if (out_source && src_cap > 0) snprintf(out_source, src_cap, "wikidata");
+    if (out_title && title_cap > 0) snprintf(out_title, title_cap, "%s", label);
+    if (out_snippet && snip_cap > 0) {
+        if (kind == WD_KIND_CEO) {
+            snprintf(out_snippet, snip_cap, "%s (%s): Current CEO is %s.", label, qid, names[0]);
+        } else {
+            char listbuf[320];
+            size_t lw = 0;
+            for (int i = 0; i < ncnt; i++) {
+                const char *sep = (i == 0) ? "" : (ncnt == 2 ? " and " : (i == ncnt - 1 ? ", and " : ", "));
+                int n = snprintf(listbuf + lw, sizeof(listbuf) - lw, "%s%s", sep, names[i]);
+                if (n <= 0 || (size_t)n >= sizeof(listbuf) - lw) break;
+                lw += (size_t)n;
+            }
+            snprintf(out_snippet, snip_cap, "%s (%s): Founded by %s.", label, qid, listbuf);
+        }
+    }
+    return 1;
+}
+
+static int ddg_hit_passes_guard(const char *query, const char *raw_json, const char *title, const char *snippet) {
+    int qyears[4];
+    int nyears = extract_query_years(query, qyears);
+    for (int i = 0; i < nyears; i++) {
+        if (!contains_year_token(title, qyears[i]) && !contains_year_token(snippet, qyears[i])) {
+            return 0;
+        }
+    }
+    /* If DDG fell back to RelatedTopics (AbstractText/Answer/Definition empty), apply keyword floor. */
+    char abs_t[16], ans[16], def[16];
+    abs_t[0] = ans[0] = def[0] = '\0';
+    biscuit_json_get_str(raw_json, "AbstractText", abs_t, sizeof(abs_t));
+    biscuit_json_get_str(raw_json, "Answer", ans, sizeof(ans));
+    biscuit_json_get_str(raw_json, "Definition", def, sizeof(def));
+    if (!abs_t[0] && !ans[0] && !def[0]) {
+        return (score_wiki_search_hit(query, title, snippet) > 0);
+    }
+    return 1;
+}
+
 int tool_web_search(
     const char *query,
     int timeout_ms,
@@ -2286,8 +4764,32 @@ int tool_web_search(
         if (err_buf && err_cap) snprintf(err_buf, err_cap, "empty query");
         return -1;
     }
+
+    char today[16];
+    tool_format_today_utc(today);
+    int today_y = 0, today_m = 0, today_d = 0;
+    tool_parse_iso_date(today, &today_y, &today_m, &today_d);
+
+    /* 1. Future-year guard: reject winner/result/outcome queries for years strictly after today_y. */
+    int future_yr = tool_detect_future_year_query(qclean, today_y);
+    if (future_yr > 0) {
+        if (err_buf && err_cap) {
+            snprintf(err_buf, err_cap, "future event (%d has not occurred yet as of %s)", future_yr, today);
+        }
+        return -1;
+    }
+
     if (timeout_ms <= 0 || timeout_ms > 3000) timeout_ms = 3000;
     int64_t deadline = tools_now_ms() + timeout_ms;
+
+    /* Heap-allocate reusable 32 KiB HTTP buffer to stay well inside musl's 128 KiB thread stack. */
+    const size_t resp_cap = 32768;
+    char *resp = (char *)malloc(resp_cap);
+    if (!resp) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "out of memory");
+        return -1;
+    }
+    int ret = -1;
 
     /* Optional loopback HTTP proxy (e.g. BISCUIT_SEARCH_PROXY=127.0.0.1:8081) for Blood TLS offload or tests */
     const char *proxy = getenv("BISCUIT_SEARCH_PROXY");
@@ -2304,76 +4806,341 @@ int tool_web_search(
             snprintf(phost, sizeof(phost), "%s", proxy);
             snprintf(pport, sizeof(pport), "8081");
         }
-        char qenc[384], ppath[448], body[8192];
+        char qenc[384], ppath[448];
         tool_url_encode(qclean, qenc, sizeof(qenc));
         snprintf(ppath, sizeof(ppath), "/search?q=%s", qenc);
         int status = 0;
-        if (biscuit_http_request(phost, pport, "GET", ppath, NULL, NULL, timeout_ms, &status, body, sizeof(body)) == 0 &&
+        if (biscuit_http_request(phost, pport, "GET", ppath, NULL, NULL, timeout_ms, &status, resp, resp_cap) == 0 &&
             status == 200) {
             char raw_src[32], raw_title[160], raw_snip[2048];
             raw_src[0] = raw_title[0] = raw_snip[0] = '\0';
-            biscuit_json_get_str(body, "source", raw_src, sizeof(raw_src));
-            biscuit_json_get_str(body, "title", raw_title, sizeof(raw_title));
-            if (biscuit_json_get_str(body, "snippet", raw_snip, sizeof(raw_snip)) == 0 && raw_snip[0]) {
+            biscuit_json_get_str(resp, "source", raw_src, sizeof(raw_src));
+            biscuit_json_get_str(resp, "title", raw_title, sizeof(raw_title));
+            if (biscuit_json_get_str(resp, "snippet", raw_snip, sizeof(raw_snip)) == 0 && raw_snip[0]) {
                 if (out_source && src_cap) snprintf(out_source, src_cap, "%s", raw_src[0] ? raw_src : "proxy");
                 if (out_title && title_cap) tool_clean_and_truncate_snippet(raw_title, out_title, title_cap, title_cap - 1);
                 if (out_snippet && snip_cap) tool_clean_and_truncate_snippet(raw_snip, out_snippet, snip_cap, WEB_SEARCH_SNIPPET_MAX);
-                return 0;
+                maybe_prepend_computed_age(qclean, today, out_snippet, snip_cap);
+                ret = 0;
+                goto done;
             }
-            if (tool_parse_wikipedia_summary(body, out_title, title_cap, out_snippet, snip_cap) == 0) {
+            if (tool_parse_wikipedia_summary(resp, out_title, title_cap, out_snippet, snip_cap) == 0) {
                 if (out_source && src_cap) snprintf(out_source, src_cap, "wikipedia");
-                return 0;
+                maybe_prepend_computed_age(qclean, today, out_snippet, snip_cap);
+                ret = 0;
+                goto done;
             }
-            if (tool_parse_ddg_instant_answer(body, out_title, title_cap, out_snippet, snip_cap) == 0) {
+            if (tool_parse_ddg_instant_answer(resp, out_title, title_cap, out_snippet, snip_cap) == 0) {
                 if (out_source && src_cap) snprintf(out_source, src_cap, "duckduckgo");
-                return 0;
+                maybe_prepend_computed_age(qclean, today, out_snippet, snip_cap);
+                ret = 0;
+                goto done;
             }
         }
         if (err_buf && err_cap) snprintf(err_buf, err_cap, "no summary found");
-        return -1;
+        goto done;
     }
 
-    char entity[160];
-    char resp[16384];
-    char slug[384], url[640];
+    /* 2. Local deterministic unit converter (0 ms, no network). */
+    if (tool_try_unit_convert(qclean, out_title, title_cap, out_snippet, snip_cap)) {
+        if (out_source && src_cap) snprintf(out_source, src_cap, "unit-convert");
+        ret = 0;
+        goto done;
+    }
+
+    char url[640];
     int status = 0;
     int rc = 0;
 
-    if (tool_extract_entity_candidate(qclean, entity, sizeof(entity)) == 0) {
-        int step_ms = timeout_ms < 1500 ? timeout_ms : 1500;
-        tool_wiki_slug_encode(entity, slug, sizeof(slug));
-        snprintf(
-            url, sizeof(url),
-            "https://en.wikipedia.org/w/api.php?action=query&prop=extracts&exintro=1&explaintext=1&exsentences=3&redirects=1&format=json&formatversion=2&titles=%s",
-            slug
-        );
-        rc = https_get_curl(url, step_ms, &status, resp, sizeof(resp));
-        if (rc == -2) {
-            if (err_buf && err_cap) snprintf(err_buf, err_cap, "https client unavailable");
-            return -1;
+    /* 3. Live crypto spot price — Coinbase. */
+    char crypto_sym[8], crypto_name[24];
+    if (tool_match_crypto_query(qclean, crypto_sym, crypto_name)) {
+        int64_t crem = deadline - tools_now_ms();
+        if (crem >= 300) {
+            snprintf(url, sizeof(url), "https://api.coinbase.com/v2/prices/%s-USD/spot", crypto_sym);
+            rc = https_get_curl(url, (int)(crem < 1800 ? crem : 1800), &status, resp, resp_cap);
+            if (rc == -2) {
+                if (err_buf && err_cap) snprintf(err_buf, err_cap, "https client unavailable");
+                goto done;
+            }
+            if (rc == 0 && status == 200 &&
+                tool_parse_coinbase_spot(resp, crypto_sym, crypto_name, today,
+                                         out_title, title_cap, out_snippet, snip_cap) == 0) {
+                if (out_source && src_cap) snprintf(out_source, src_cap, "coinbase");
+                ret = 0;
+                goto done;
+            }
         }
-        if (rc == 0 && status == 200 &&
-            tool_parse_wikipedia_extract(resp, out_title, title_cap, out_snippet, snip_cap) == 0) {
-            if (out_source && src_cap) snprintf(out_source, src_cap, "wikipedia");
-            return 0;
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "live crypto price unavailable");
+        goto done;
+    }
+
+    /* 4. Live currency / FX conversion — Open ER-API. */
+    double fx_amt = 1.0;
+    char fx_base[4], fx_target[4];
+    if (tool_parse_fx_query(qclean, &fx_amt, fx_base, fx_target)) {
+        int64_t frem = deadline - tools_now_ms();
+        if (frem >= 300) {
+            snprintf(url, sizeof(url), "https://open.er-api.com/v6/latest/%s", fx_base);
+            rc = https_get_curl(url, (int)(frem < 1800 ? frem : 1800), &status, resp, resp_cap);
+            if (rc == -2) {
+                if (err_buf && err_cap) snprintf(err_buf, err_cap, "https client unavailable");
+                goto done;
+            }
+            if (rc == 0 && status == 200 &&
+                tool_parse_erapi_rate(resp, fx_base, fx_target, fx_amt,
+                                      out_title, title_cap, out_snippet, snip_cap) == 0) {
+                if (out_source && src_cap) snprintf(out_source, src_cap, "exchange-rate");
+                ret = 0;
+                goto done;
+            }
+        }
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "live exchange rate unavailable");
+        goto done;
+    }
+
+    /* 5. Live sports scores — ESPN public scoreboard. */
+    char sp_sport[24], sp_league[16], sp_team[32];
+    if (tool_match_sports_query(qclean, sp_sport, sp_league, sp_team)) {
+        int64_t srem = deadline - tools_now_ms();
+        if (srem >= 350) {
+            int erc = try_espn_scoreboard(sp_sport, sp_league, sp_team,
+                                          (int)(srem < 2200 ? srem : 2200),
+                                          out_source, src_cap, out_title, title_cap,
+                                          out_snippet, snip_cap);
+            if (erc == 0) { ret = 0; goto done; }
+            if (erc == -2) {
+                if (err_buf && err_cap) snprintf(err_buf, err_cap, "https client unavailable");
+                goto done;
+            }
+        }
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "no matching live score found");
+        goto done;
+    }
+
+    /* 6. Live tech news — Hacker News Algolia front page. */
+    if (tool_is_hn_query(qclean)) {
+        int64_t hrem = deadline - tools_now_ms();
+        if (hrem >= 300) {
+            rc = https_get_curl("https://hn.algolia.com/api/v1/search?tags=front_page&hitsPerPage=4",
+                                (int)(hrem < 1800 ? hrem : 1800), &status, resp, resp_cap);
+            if (rc == -2) {
+                if (err_buf && err_cap) snprintf(err_buf, err_cap, "https client unavailable");
+                goto done;
+            }
+            if (rc == 0 && status == 200 &&
+                tool_parse_hn_frontpage(resp, out_title, title_cap, out_snippet, snip_cap) == 0) {
+                if (out_source && src_cap) snprintf(out_source, src_cap, "hackernews");
+                ret = 0;
+                goto done;
+            }
+        }
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "hacker news unavailable");
+        goto done;
+    }
+
+    /* 7. Word definitions & slang — Free Dictionary with Urban Dictionary fallback (slang goes direct). */
+    char dict_term[64];
+    int slang_only = 0;
+    if (tool_parse_dict_query(qclean, dict_term, sizeof(dict_term), &slang_only)) {
+        char denc[160];
+        tool_url_encode(dict_term, denc, sizeof(denc));
+        if (!slang_only) {
+            int64_t drem = deadline - tools_now_ms();
+            if (drem >= 300) {
+                snprintf(url, sizeof(url), "https://api.dictionaryapi.dev/api/v2/entries/en/%s", denc);
+                rc = https_get_curl(url, (int)(drem < 1200 ? drem : 1200), &status, resp, resp_cap);
+                if (rc == -2) {
+                    if (err_buf && err_cap) snprintf(err_buf, err_cap, "https client unavailable");
+                    goto done;
+                }
+                if (rc == 0 && status == 200 &&
+                    tool_parse_free_dictionary(resp, out_title, title_cap, out_snippet, snip_cap) == 0) {
+                    if (out_source && src_cap) snprintf(out_source, src_cap, "dictionary");
+                    ret = 0;
+                    goto done;
+                }
+            }
+        }
+        int64_t urem = deadline - tools_now_ms();
+        if (urem >= 300) {
+            snprintf(url, sizeof(url), "https://api.urbandictionary.com/v0/define?term=%s", denc);
+            rc = https_get_curl(url, (int)(urem < 1200 ? urem : 1200), &status, resp, resp_cap);
+            if (rc == -2) {
+                if (err_buf && err_cap) snprintf(err_buf, err_cap, "https client unavailable");
+                goto done;
+            }
+            if (rc == 0 && status == 200 &&
+                tool_parse_urban_dictionary(resp, out_title, title_cap, out_snippet, snip_cap) == 0) {
+                if (out_source && src_cap) snprintf(out_source, src_cap, "urbandictionary");
+                ret = 0;
+                goto done;
+            }
         }
     }
 
+    /* 8. City-to-city Haversine distance via Open-Meteo geocoding (HTTP/80, fast). */
+    int drc = try_distance_haversine(qclean, deadline, resp, resp_cap,
+                                     out_source, src_cap, out_title, title_cap, out_snippet, snip_cap);
+    if (drc == 1) { ret = 0; goto done; }
+    if (drc == -1) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "could not geocode locations for distance");
+        goto done;
+    }
+
+    /* 9. Structured Wikidata lookup first for CEO, Founder, and Population. */
+    wd_query_kind_t wd_kind = classify_wikidata_query(qclean);
+    if (wd_kind == WD_KIND_CEO || wd_kind == WD_KIND_FOUNDER || wd_kind == WD_KIND_POPULATION) {
+        int wrc = try_wikidata_lookup(qclean, wd_kind, today, deadline, resp, resp_cap,
+                                      out_source, src_cap, out_title, title_cap, out_snippet, snip_cap);
+        if (wrc == 1) { ret = 0; goto done; }
+        if (wrc == -2) {
+            if (err_buf && err_cap) snprintf(err_buf, err_cap, "https client unavailable");
+            goto done;
+        }
+    }
+
+    char entity[160];
+    char slug[384];
+    int corp_intent = has_corporate_intent(qclean);
+    int qyears[4];
+    int nyears = extract_query_years(qclean, qyears);
+
+    /* 10. Grokipedia full-text-search — primary general encyclopedia (Wikipedia fallback on miss/fail). */
+    {
+        int64_t grem = deadline - tools_now_ms();
+        if (grem >= 400) {
+            char gquery[192], genc[384];
+            if (tool_extract_search_query(qclean, gquery, sizeof(gquery)) != 0) {
+                snprintf(gquery, sizeof(gquery), "%s", qclean);
+            }
+            tool_url_encode(gquery, genc, sizeof(genc));
+            snprintf(url, sizeof(url), "https://grokipedia.com/api/full-text-search?query=%s&limit=3", genc);
+            status = 0;
+            rc = https_get_curl(url, (int)(grem < 1100 ? grem : 1100), &status, resp, resp_cap);
+            if (rc == -2) {
+                if (err_buf && err_cap) snprintf(err_buf, err_cap, "https client unavailable");
+                goto done;
+            }
+            if (rc == 0 && status == 200 &&
+                tool_parse_grokipedia_search(resp, gquery, out_title, title_cap, out_snippet, snip_cap) == 0) {
+                int reject_g = (corp_intent && looks_non_company_extract(out_snippet));
+                if (!reject_g && wd_kind == WD_KIND_DOB) {
+                    maybe_prepend_computed_age(qclean, today, out_snippet, snip_cap);
+                    if (!out_snippet || strncmp(out_snippet, "Age: ", 5) != 0) reject_g = 1;
+                }
+                if (!reject_g) {
+                    if (out_source && src_cap) snprintf(out_source, src_cap, "grokipedia");
+                    ret = 0;
+                    goto done;
+                }
+            }
+        }
+    }
+
+    /* 11. Direct Wikipedia exintro fallback (fast 1-call path for people/ages & entities, with company disambiguation). */
+    if (tool_extract_entity_candidate(qclean, entity, sizeof(entity)) == 0) {
+        int64_t rem = deadline - tools_now_ms();
+        if (rem >= 350) {
+            int step_ms = (int)(rem < 1500 ? rem : 1500);
+            tool_wiki_slug_encode(entity, slug, sizeof(slug));
+            snprintf(
+                url, sizeof(url),
+                "https://en.wikipedia.org/w/api.php?action=query&prop=extracts&exintro=1&explaintext=1&exsentences=3&redirects=1&format=json&formatversion=2&titles=%s",
+                slug
+            );
+            rc = https_get_curl(url, step_ms, &status, resp, resp_cap);
+            if (rc == -2) {
+                if (err_buf && err_cap) snprintf(err_buf, err_cap, "https client unavailable");
+                goto done;
+            }
+            if (rc == 0 && status == 200 &&
+                tool_parse_wikipedia_extract(resp, out_title, title_cap, out_snippet, snip_cap) == 0) {
+                int reject_extract = 0;
+                for (int i = 0; i < nyears; i++) {
+                    if (!contains_year_token(out_title, qyears[i]) &&
+                        !contains_year_token(out_snippet, qyears[i])) {
+                        reject_extract = 1;
+                        break;
+                    }
+                }
+                if (!reject_extract && corp_intent && looks_non_company_extract(out_snippet)) {
+                    reject_extract = 1;
+                    /* Retry "<Entity> Inc." once when corporate intent hits a fruit/river/prefix article. */
+                    int64_t crem = deadline - tools_now_ms();
+                    if (crem >= 350 && ci_find_word(entity, "inc", 0) == NULL) {
+                        char inc_ent[192];
+                        snprintf(inc_ent, sizeof(inc_ent), "%s Inc.", entity);
+                        tool_wiki_slug_encode(inc_ent, slug, sizeof(slug));
+                        snprintf(
+                            url, sizeof(url),
+                            "https://en.wikipedia.org/w/api.php?action=query&prop=extracts&exintro=1&explaintext=1&exsentences=3&redirects=1&format=json&formatversion=2&titles=%s",
+                            slug
+                        );
+                        int cstatus = 0;
+                        if (https_get_curl(url, (int)(crem < 1200 ? crem : 1200), &cstatus, resp, resp_cap) == 0 &&
+                            cstatus == 200 &&
+                            tool_parse_wikipedia_extract(resp, out_title, title_cap, out_snippet, snip_cap) == 0 &&
+                            !looks_non_company_extract(out_snippet)) {
+                            reject_extract = 0;
+                        }
+                    }
+                }
+                if (!reject_extract) {
+                    if (wd_kind == WD_KIND_DOB) {
+                        maybe_prepend_computed_age(qclean, today, out_snippet, snip_cap);
+                        /* If Wikipedia extract lacked a parseable DOB, try Wikidata P569 if budget permits. */
+                        if (out_snippet && strncmp(out_snippet, "Age: ", 5) != 0) {
+                            char wsrc[32], wtitle[160], wsnip[768];
+                            if (try_wikidata_lookup(qclean, WD_KIND_DOB, today, deadline, resp, resp_cap,
+                                                    wsrc, sizeof(wsrc), wtitle, sizeof(wtitle),
+                                                    wsnip, sizeof(wsnip)) == 1) {
+                                if (out_source && src_cap) snprintf(out_source, src_cap, "%s", wsrc);
+                                if (out_title && title_cap) snprintf(out_title, title_cap, "%s", wtitle);
+                                if (out_snippet && snip_cap) snprintf(out_snippet, snip_cap, "%s", wsnip);
+                                ret = 0;
+                                goto done;
+                            }
+                        }
+                    }
+                    if (out_source && src_cap) snprintf(out_source, src_cap, "wikipedia");
+                    ret = 0;
+                    goto done;
+                }
+            }
+        }
+    }
+
+    /* 5. If this is an age/DOB query and Wikipedia direct lookup missed, try Wikidata P569 before search. */
+    if (wd_kind == WD_KIND_DOB) {
+        int wrc = try_wikidata_lookup(qclean, WD_KIND_DOB, today, deadline, resp, resp_cap,
+                                      out_source, src_cap, out_title, title_cap, out_snippet, snip_cap);
+        if (wrc == 1) { ret = 0; goto done; }
+        if (wrc == -2) {
+            if (err_buf && err_cap) snprintf(err_buf, err_cap, "https client unavailable");
+            goto done;
+        }
+    }
+
+    /* 6. Wikipedia MediaWiki list=search fallback with exact year + strict keyword coverage floor. */
     int64_t rem = deadline - tools_now_ms();
     if (rem >= 400) {
         int step_ms = (int)(rem < 1500 ? rem : 1500);
-        char qsearch[160];
-        if (tool_extract_search_query(qclean, qsearch, sizeof(qsearch)) != 0) {
+        char qsearch[192];
+        if (corp_intent && tool_extract_entity_candidate(qclean, entity, sizeof(entity)) == 0 &&
+            ci_find_word(entity, "company", 0) == NULL && ci_find_word(entity, "inc", 0) == NULL) {
+            snprintf(qsearch, sizeof(qsearch), "%s company", entity);
+        } else if (tool_extract_search_query(qclean, qsearch, sizeof(qsearch)) != 0) {
             snprintf(qsearch, sizeof(qsearch), "%s", qclean);
         }
         char qenc[384];
         tool_url_encode(qsearch, qenc, sizeof(qenc));
         snprintf(url, sizeof(url), "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=%s&srlimit=5&srprop=snippet&format=json", qenc);
         status = 0;
-        rc = https_get_curl(url, step_ms, &status, resp, sizeof(resp));
+        rc = https_get_curl(url, step_ms, &status, resp, resp_cap);
         if (rc == -2) {
             if (err_buf && err_cap) snprintf(err_buf, err_cap, "https client unavailable");
-            return -1;
+            goto done;
         }
         if (rc == 0 && status == 200 &&
             tool_parse_wikipedia_search(resp, qsearch, out_title, title_cap, out_snippet, snip_cap) == 0) {
@@ -2389,7 +5156,7 @@ int tool_web_search(
                     slug
                 );
                 int hstatus = 0;
-                if (https_get_curl(url, hms, &hstatus, resp, sizeof(resp)) == 0 &&
+                if (https_get_curl(url, hms, &hstatus, resp, resp_cap) == 0 &&
                     hstatus == 200 &&
                     tool_parse_wikipedia_extract(resp, htitle, sizeof(htitle), hsnip, sizeof(hsnip)) == 0 &&
                     !tool_should_keep_search_snippet(qsearch, out_snippet, hsnip)) {
@@ -2397,8 +5164,10 @@ int tool_web_search(
                     if (out_snippet && snip_cap > 0) snprintf(out_snippet, snip_cap, "%s", hsnip);
                 }
             }
+            maybe_prepend_computed_age(qclean, today, out_snippet, snip_cap);
             if (out_source && src_cap) snprintf(out_source, src_cap, "wikipedia");
-            return 0;
+            ret = 0;
+            goto done;
         }
     }
 
@@ -2408,16 +5177,22 @@ int tool_web_search(
         tool_url_encode(qclean, qenc, sizeof(qenc));
         snprintf(url, sizeof(url), "https://api.duckduckgo.com/?q=%s&format=json&no_html=1&skip_disambig=1", qenc);
         status = 0;
-        rc = https_get_curl(url, (int)rem, &status, resp, sizeof(resp));
+        rc = https_get_curl(url, (int)rem, &status, resp, resp_cap);
         if (rc == 0 && status == 200 &&
-            tool_parse_ddg_instant_answer(resp, out_title, title_cap, out_snippet, snip_cap) == 0) {
+            tool_parse_ddg_instant_answer(resp, out_title, title_cap, out_snippet, snip_cap) == 0 &&
+            ddg_hit_passes_guard(qclean, resp, out_title, out_snippet)) {
+            maybe_prepend_computed_age(qclean, today, out_snippet, snip_cap);
             if (out_source && src_cap) snprintf(out_source, src_cap, "duckduckgo");
-            return 0;
+            ret = 0;
+            goto done;
         }
     }
 
     if (err_buf && err_cap) snprintf(err_buf, err_cap, "no summary found");
-    return -1;
+
+done:
+    free(resp);
+    return ret;
 }
 
 static const char *wmo_condition(int code) {
@@ -2485,6 +5260,19 @@ static double read_uptime_hours(void) {
     return sec / 3600.0;
 #else
     return 0.0;
+#endif
+}
+
+static double read_load_1m(void) {
+#if defined(__linux__)
+    FILE *f = fopen("/proc/loadavg", "r");
+    if (!f) return -1.0;
+    double l1 = -1.0;
+    if (fscanf(f, "%lf", &l1) != 1) l1 = -1.0;
+    fclose(f);
+    return l1;
+#else
+    return -1.0;
 #endif
 }
 
@@ -2606,44 +5394,42 @@ static int tool_execute_core(
         double ram_free = read_meminfo_kb("MemAvailable") / 1024.0;
         double ram_total = read_meminfo_kb("MemTotal") / 1024.0;
         double uptime_h = read_uptime_hours();
-        double cpu_pct = 0.0, rps = 0.0, active_v = 0.0;
-        char ring_color[32] = "#00e5ff";
-        char ring_pattern[32] = "solid";
-        const char *eng = "blood-biscuit";
+        double load_1m = read_load_1m();
 
         int status = 0;
         char resp[4096];
         if (biscuit_http_request(bhost, bport, "GET", "/api/pulse", NULL, NULL, 1000, &status, resp, sizeof(resp)) == 0 &&
             status >= 200 && status < 300) {
-            biscuit_json_get_num(resp, "overallPercent", &cpu_pct);
-            biscuit_json_get_num(resp, "requestsPerSecond", &rps);
-            biscuit_json_get_num(resp, "activeVisitors", &active_v);
             double avail_kb = 0.0, total_kb = 0.0;
             if (biscuit_json_get_num(resp, "availableKB", &avail_kb) == 0 && avail_kb > 0) ram_free = avail_kb / 1024.0;
             if (biscuit_json_get_num(resp, "totalKB", &total_kb) == 0 && total_kb > 0) ram_total = total_kb / 1024.0;
-            biscuit_json_get_str(resp, "color", ring_color, sizeof(ring_color));
-            biscuit_json_get_str(resp, "pattern", ring_pattern, sizeof(ring_pattern));
             if (cpu_c < 0.0) {
                 double tc = -1.0;
                 if (biscuit_json_get_num(resp, "celsius", &tc) == 0) cpu_c = tc;
             }
         }
-        double temp = (soc_c > 0.0) ? soc_c : ((cpu_c > 0.0) ? cpu_c : 0.0);
+        double cpu_out = (cpu_c > 0.0) ? cpu_c : 0.0;
         int rf = (int)llround(ram_free > 0 ? ram_free : 0);
         int rt = (int)llround(ram_total > 0 ? ram_total : 512);
+        char load_fg[32] = "", soc_fg[32] = "";
+        char load_js[32] = "", soc_js[32] = "";
+        if (load_1m >= 0.0) {
+            snprintf(load_fg, sizeof(load_fg), ",load_1m:%.2f", load_1m);
+            snprintf(load_js, sizeof(load_js), ",\"load_1m\":%.2f", load_1m);
+        }
+        if (soc_c > 0.0) {
+            snprintf(soc_fg, sizeof(soc_fg), ",soc_temp_c:%.1f", soc_c);
+            snprintf(soc_js, sizeof(soc_js), ",\"soc_temp_c\":%.1f", soc_c);
+        }
         snprintf(
             out_fg, out_fg_cap,
-            TOK_SFR "response:get_device_telemetry{active_visitors:%d,cpu_pct:%.1f,engine:" TOK_ESC "%s" TOK_ESC
-            ",ram_free_mib:%d,ram_total_mib:%d,req_per_sec:%.1f,ring_color:" TOK_ESC "%s" TOK_ESC
-            ",ring_pattern:" TOK_ESC "%s" TOK_ESC ",temp_c:%.1f,uptime_hours:%.1f}" TOK_EFR,
-            (int)llround(active_v), cpu_pct, eng, rf, rt, rps, ring_color, ring_pattern, temp, uptime_h
+            TOK_SFR "response:get_device_telemetry{cpu_temp_c:%.1f%s,ok:true,ram_free_mb:%d,ram_total_mb:%d%s,uptime_h:%.1f}" TOK_EFR,
+            cpu_out, load_fg, rf, rt, soc_fg, uptime_h
         );
         if (out_json && out_json_cap) {
             snprintf(out_json, out_json_cap,
-                     "{\"temp_c\":%.1f,\"cpu_pct\":%.1f,\"ram_free_mib\":%d,\"ram_total_mib\":%d,"
-                     "\"active_visitors\":%d,\"req_per_sec\":%.1f,\"uptime_hours\":%.1f,"
-                     "\"engine\":\"%s\",\"ring_color\":\"%s\",\"ring_pattern\":\"%s\"}",
-                     temp, cpu_pct, rf, rt, (int)llround(active_v), rps, uptime_h, eng, ring_color, ring_pattern);
+                     "{\"ok\":true,\"cpu_temp_c\":%.1f%s,\"ram_free_mb\":%d,\"ram_total_mb\":%d,\"uptime_h\":%.1f%s}",
+                     cpu_out, soc_js, rf, rt, uptime_h, load_js);
         }
         return 0;
     }
@@ -2813,32 +5599,55 @@ static int tool_execute_core(
         char source[32], title[160], snippet[768], err[128], today[16];
         tool_format_today_utc(today);
         if (tool_web_search(aq->str_val, 3000, source, sizeof(source), title, sizeof(title), snippet, sizeof(snippet), err, sizeof(err)) != 0) {
-            char esc_q[256], esc_err[192];
-            biscuit_json_escape(aq->str_val, esc_q, sizeof(esc_q));
+            char esc_err[192];
             biscuit_json_escape(err[0] ? err : "no summary found", esc_err, sizeof(esc_err));
             snprintf(out_fg, out_fg_cap, TOK_SFR "response:web_search{error:" TOK_ESC "%s" TOK_ESC ",ok:false}" TOK_EFR, err[0] ? err : "no summary found");
             if (out_json && out_json_cap) {
-                snprintf(out_json, out_json_cap, "{\"ok\":false,\"today\":\"%s\",\"query\":\"%s\",\"error\":\"%s\"}", today, esc_q, esc_err);
+                snprintf(out_json, out_json_cap, "{\"ok\":false,\"today\":\"%s\",\"error\":\"%s\"}", today, esc_err);
             }
             return -1;
         }
-        char esc_q[256], esc_src[48], esc_title[256], esc_snip[960];
-        biscuit_json_escape(aq->str_val, esc_q, sizeof(esc_q));
+        int computed_age = -1;
+        if (is_age_query(aq->str_val)) {
+            int ty = 0, tm = 0, td = 0, age = 0;
+            char dob[48];
+            if (tool_parse_iso_date(today, &ty, &tm, &td) == 0 &&
+                tool_compute_age_from_text(snippet, ty, tm, td, &age, dob, sizeof(dob)) == 0) {
+                computed_age = age;
+            }
+        }
+        char esc_src[48], esc_title[256], esc_snip[960];
         biscuit_json_escape(source, esc_src, sizeof(esc_src));
         biscuit_json_escape(title, esc_title, sizeof(esc_title));
         biscuit_json_escape(snippet, esc_snip, sizeof(esc_snip));
-        snprintf(
-            out_fg, out_fg_cap,
-            TOK_SFR "response:web_search{ok:true,snippet:" TOK_ESC "%s" TOK_ESC
-            ",source:" TOK_ESC "%s" TOK_ESC ",title:" TOK_ESC "%s" TOK_ESC ",today:" TOK_ESC "%s" TOK_ESC "}" TOK_EFR,
-            snippet, source, title, today
-        );
-        if (out_json && out_json_cap) {
+        if (computed_age >= 0) {
             snprintf(
-                out_json, out_json_cap,
-                "{\"ok\":true,\"today\":\"%s\",\"query\":\"%s\",\"source\":\"%s\",\"title\":\"%s\",\"snippet\":\"%s\"}",
-                today, esc_q, esc_src, esc_title, esc_snip
+                out_fg, out_fg_cap,
+                TOK_SFR "response:web_search{computed_age:%d,ok:true,snippet:" TOK_ESC "%s" TOK_ESC
+                ",source:" TOK_ESC "%s" TOK_ESC ",title:" TOK_ESC "%s" TOK_ESC ",today:" TOK_ESC "%s" TOK_ESC "}" TOK_EFR,
+                computed_age, snippet, source, title, today
             );
+            if (out_json && out_json_cap) {
+                snprintf(
+                    out_json, out_json_cap,
+                    "{\"ok\":true,\"today\":\"%s\",\"source\":\"%s\",\"title\":\"%s\",\"computed_age\":%d,\"snippet\":\"%s\"}",
+                    today, esc_src, esc_title, computed_age, esc_snip
+                );
+            }
+        } else {
+            snprintf(
+                out_fg, out_fg_cap,
+                TOK_SFR "response:web_search{ok:true,snippet:" TOK_ESC "%s" TOK_ESC
+                ",source:" TOK_ESC "%s" TOK_ESC ",title:" TOK_ESC "%s" TOK_ESC ",today:" TOK_ESC "%s" TOK_ESC "}" TOK_EFR,
+                snippet, source, title, today
+            );
+            if (out_json && out_json_cap) {
+                snprintf(
+                    out_json, out_json_cap,
+                    "{\"ok\":true,\"today\":\"%s\",\"source\":\"%s\",\"title\":\"%s\",\"snippet\":\"%s\"}",
+                    today, esc_src, esc_title, esc_snip
+                );
+            }
         }
         return 0;
     }

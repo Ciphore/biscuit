@@ -119,6 +119,12 @@ static int64_t now_mono_ms(void) {
     return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000LL);
 }
 
+static double now_mono_ms_d(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+}
+
 static void set_mute_led(int brightness) {
 #if defined(__linux__)
     int fd = open(MUTE_LED_PATH, O_WRONLY);
@@ -421,11 +427,9 @@ static int feed_text_kv(biscuit_engine_t *e, const char *txt) {
     uint32_t ids[64];
     int n = tok_encode(&e->tok, txt, strlen(txt), ids, 64);
     if (n <= 0) return 0;
-    for (int i = 0; i < n; i++) {
-        if (e->cur_pos >= e->model.header.max_seq_len) return -1;
-        if (engine_forward_token(e, ids[i], e->cur_pos, 0, NULL, NULL, NULL) != 0) return -1;
-        e->cur_pos++;
-    }
+    int iids[64];
+    for (int i = 0; i < n; i++) iids[i] = (int)ids[i];
+    if (engine_forward_tokens(e, iids, n, 0) != 0) return -1;
     return n;
 }
 
@@ -653,20 +657,24 @@ static void *gen_thread_entry(void *arg) {
         append_event_locked(d, pev);
         pthread_mutex_unlock(&d->lock);
 
+        int64_t t_start = now_mono_ms();
         const bsct_header_t *h = &e->model.header;
         int is_qwen3 = (h->arch_type == BSCT_ARCH_QWEN3);
-        char turn_str[1024];
+        char user_str[768];
+        const char *asst_str;
         if (is_qwen3) {
-            snprintf(turn_str, sizeof(turn_str),
-                     "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
-                     prompt);
+            snprintf(user_str, sizeof(user_str), "<|im_start|>user\n%s<|im_end|>\n", prompt);
+            asst_str = "<|im_start|>assistant\n<think>\n\n</think>\n\n";
         } else {
-            snprintf(turn_str, sizeof(turn_str),
-                     "<start_of_turn>user\n%s<end_of_turn>\n<start_of_turn>model\n",
-                     prompt);
+            snprintf(user_str, sizeof(user_str), "<start_of_turn>user\n%s<end_of_turn>\n", prompt);
+            asst_str = "<start_of_turn>model\n";
         }
-        int ntok = tok_encode(&e->tok, turn_str, strlen(turn_str), tok_buf, 1024);
-        if (ntok <= 0) ntok = 0;
+        int user_ntok = tok_encode(&e->tok, user_str, strlen(user_str), tok_buf, 1024);
+        if (user_ntok < 0) user_ntok = 0;
+        uint32_t asst_buf[64];
+        int asst_ntok = tok_encode(&e->tok, asst_str, strlen(asst_str), asst_buf, 64);
+        if (asst_ntok < 0) asst_ntok = 0;
+        int ntok = user_ntok + asst_ntok;
 
         int arm_rag = rag_on && biscuit_should_arm_auto_rag(prompt);
         uint32_t reserve = (uint32_t)d->cfg.max_tokens + 64u;
@@ -676,15 +684,22 @@ static void *gen_thread_entry(void *arg) {
         }
         uint32_t pre_turn_pos = e->cur_pos;
 
+        int itok_buf[1024];
         double pre_ms = 0.0;
         uint64_t pre_cyc = 0, pre_ins = 0;
+        double p0 = now_mono_ms_d();
         pool_begin_burst(&e->pool);
-        for (int i = 0; i < ntok; i++) {
-            int want_logits = (i == ntok - 1);
-            if (engine_forward_token(e, tok_buf[i], e->cur_pos, want_logits, &pre_ms, &pre_cyc, &pre_ins) != 0) break;
-            e->cur_pos++;
+        if (user_ntok > 0) {
+            for (int i = 0; i < user_ntok; i++) itok_buf[i] = (int)tok_buf[i];
+            engine_forward_tokens(e, itok_buf, user_ntok, asst_ntok == 0 ? 1 : 0);
+        }
+        uint32_t post_user_pos = e->cur_pos;
+        if (asst_ntok > 0) {
+            for (int i = 0; i < asst_ntok; i++) itok_buf[i] = (int)asst_buf[i];
+            engine_forward_tokens(e, itok_buf, asst_ntok, 1);
         }
         pool_end_burst(&e->pool);
+        if (ntok > 0) pre_ms = (now_mono_ms_d() - p0) / (double)ntok;
 
         biscuit_gen_cfg_t gcfg;
         gcfg.act_mode = act_mode;
@@ -702,7 +717,6 @@ static void *gen_thread_entry(void *arg) {
 
         char gen_text[2048];
         int total_toks = 0;
-        int64_t t_start = now_mono_ms();
 
         for (int round = 0; round < 3; round++) {
             int rtoks = 0;
@@ -721,8 +735,10 @@ static void *gen_thread_entry(void *arg) {
             if (g_stop || cancelled) break;
 
             if (rag_restarted && rag_res.snippet[0]) {
-                char rag_turn_str[2560];
+                uint32_t rag_buf[1024];
+                int rnt = 0;
                 if (is_qwen3) {
+                    char rag_suffix_str[2048];
                     char today_str[16];
                     tool_format_today_utc(today_str);
                     char esc_q[256], esc_src[48], esc_title[256], esc_snip[960];
@@ -731,39 +747,70 @@ static void *gen_thread_entry(void *arg) {
                     biscuit_json_escape(rag_res.title, esc_title, sizeof(esc_title));
                     biscuit_json_escape(rag_res.snippet, esc_snip, sizeof(esc_snip));
                     snprintf(
-                        rag_turn_str, sizeof(rag_turn_str),
-                        "<|im_start|>user\n%s<|im_end|>\n"
+                        rag_suffix_str, sizeof(rag_suffix_str),
                         "<|im_start|>assistant\n<think>\n\n</think>\n\n"
                         "<tool_call>\n{\"name\": \"web_search\", \"arguments\": {\"query\": \"%s\"}}\n</tool_call><|im_end|>\n"
                         "<|im_start|>user\n<tool_response>\n"
                         "{\"ok\": true, \"today\": \"%s\", \"query\": \"%s\", \"source\": \"%s\", \"title\": \"%s\", \"snippet\": \"%s\"}\n"
                         "</tool_response><|im_end|>\n"
                         "<|im_start|>assistant\n<think>\n\n</think>\n\n",
-                        prompt, esc_q, today_str, esc_q, esc_src, esc_title, esc_snip
+                        esc_q, today_str, esc_q, esc_src, esc_title, esc_snip
                     );
+                    rnt = tok_encode(&e->tok, rag_suffix_str, strlen(rag_suffix_str), rag_buf, 1024);
+                    if (rnt > 0) {
+                        double rp0 = now_mono_ms_d();
+                        e->gen_hist_len = 0;
+                        pool_begin_burst(&e->pool);
+                        int fed_cnt = 0;
+                        if (post_user_pos + (uint32_t)rnt + (uint32_t)d->cfg.max_tokens >= e->model.header.max_seq_len) {
+                            engine_reset_to_prefix(e);
+                            if (user_ntok > 0 && e->cur_pos + (uint32_t)user_ntok + (uint32_t)rnt < e->model.header.max_seq_len) {
+                                for (int i = 0; i < user_ntok; i++) itok_buf[i] = (int)tok_buf[i];
+                                engine_forward_tokens(e, itok_buf, user_ntok, 0);
+                                fed_cnt += user_ntok;
+                            }
+                        } else {
+                            e->cur_pos = post_user_pos;
+                        }
+                        int max_fit = (int)(e->model.header.max_seq_len - e->cur_pos);
+                        if (rnt > max_fit) rnt = max_fit;
+                        if (rnt > 0) {
+                            for (int i = 0; i < rnt; i++) itok_buf[i] = (int)rag_buf[i];
+                            engine_forward_tokens(e, itok_buf, rnt, 1);
+                            fed_cnt += rnt;
+                        }
+                        pool_end_burst(&e->pool);
+                        if (fed_cnt > 0) pre_ms = (now_mono_ms_d() - rp0) / (double)fed_cnt;
+                        pre_cyc = 0; pre_ins = 0;
+                        rag_tr.armed = 0;
+                        continue;
+                    }
                 } else {
+                    char rag_turn_str[2560];
                     snprintf(
                         rag_turn_str, sizeof(rag_turn_str),
                         "<start_of_turn>user\n%s\n[Search: %s]<end_of_turn>\n<start_of_turn>model\n",
                         prompt, rag_res.snippet
                     );
-                }
-                int rnt = tok_encode(&e->tok, rag_turn_str, strlen(rag_turn_str), tok_buf, 1024);
-                if (rnt > 0) {
-                    e->cur_pos = pre_turn_pos;
-                    e->gen_hist_len = 0;
-                    if (pre_turn_pos + (uint32_t)rnt + (uint32_t)d->cfg.max_tokens >= e->model.header.max_seq_len) {
-                        engine_reset_to_prefix(e);
+                    rnt = tok_encode(&e->tok, rag_turn_str, strlen(rag_turn_str), rag_buf, 1024);
+                    if (rnt > 0) {
+                        double rp0 = now_mono_ms_d();
+                        e->cur_pos = pre_turn_pos;
+                        e->gen_hist_len = 0;
+                        if (pre_turn_pos + (uint32_t)rnt + (uint32_t)d->cfg.max_tokens >= e->model.header.max_seq_len) {
+                            engine_reset_to_prefix(e);
+                        }
+                        int max_fit = (int)(e->model.header.max_seq_len - e->cur_pos);
+                        if (rnt > max_fit) rnt = max_fit;
+                        if (rnt > 0) {
+                            for (int i = 0; i < rnt; i++) itok_buf[i] = (int)rag_buf[i];
+                            engine_forward_tokens(e, itok_buf, rnt, 1);
+                            pre_ms = (now_mono_ms_d() - rp0) / (double)rnt;
+                        }
+                        pre_cyc = 0; pre_ins = 0;
+                        rag_tr.armed = 0;
+                        continue;
                     }
-                    pool_begin_burst(&e->pool);
-                    for (int i = 0; i < rnt; i++) {
-                        int wl = (i == rnt - 1);
-                        if (engine_forward_token(e, tok_buf[i], e->cur_pos, wl, &pre_ms, &pre_cyc, &pre_ins) != 0) break;
-                        e->cur_pos++;
-                    }
-                    pool_end_burst(&e->pool);
-                    rag_tr.armed = 0;
-                    continue;
                 }
             }
 
@@ -822,13 +869,11 @@ static void *gen_thread_entry(void *arg) {
             /* Prefill tool response */
             int rnt = tok_encode(&e->tok, tool_resp, strlen(tool_resp), tok_buf, 1024);
             if (rnt <= 0 || e->cur_pos + (uint32_t)rnt + 8u >= e->model.header.max_seq_len) break;
-            pool_begin_burst(&e->pool);
-            for (int i = 0; i < rnt; i++) {
-                int wl = (i == rnt - 1);
-                if (engine_forward_token(e, tok_buf[i], e->cur_pos, wl, &pre_ms, &pre_cyc, &pre_ins) != 0) break;
-                e->cur_pos++;
-            }
-            pool_end_burst(&e->pool);
+            double rp0 = now_mono_ms_d();
+            for (int i = 0; i < rnt; i++) itok_buf[i] = (int)tok_buf[i];
+            if (engine_forward_tokens(e, itok_buf, rnt, 1) != 0) break;
+            pre_ms = (now_mono_ms_d() - rp0) / (double)rnt;
+            pre_cyc = 0; pre_ins = 0;
         }
 
         int64_t elapsed = now_mono_ms() - t_start;
