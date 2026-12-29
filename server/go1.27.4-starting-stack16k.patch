@@ -1,0 +1,31 @@
+--- a/src/runtime/stack.go	2026-11-02 12:36:20
++++ b/src/runtime/stack.go	2026-12-06 17:32:52
+@@ -1416,7 +1416,7 @@
+ // It is a power of 2, and between fixedStack and maxstacksize, inclusive.
+ // startingStackSize is updated every GC by tracking the average size of
+ // stacks scanned during the GC.
+-var startingStackSize uint32 = fixedStack
++var startingStackSize uint32 = 16384
+ 
+ func gcComputeStartingStackSize() {
+ 	if debug.adaptivestackstart == 0 {
+@@ -1442,7 +1442,7 @@
+ 		p.scannedStacks = 0
+ 	}
+ 	if scannedStacks == 0 {
+-		startingStackSize = fixedStack
++		startingStackSize = 16384
+ 		return
+ 	}
+ 	avg := scannedStackSize/scannedStacks + stackGuard
+@@ -1451,8 +1451,8 @@
+ 	if avg > uint64(maxstacksize) {
+ 		avg = uint64(maxstacksize)
+ 	}
+-	if avg < fixedStack {
+-		avg = fixedStack
++	if avg < 16384 {
++		avg = 16384
+ 	}
+ 	// Note: maxstacksize fits in 30 bits, so avg also does.
+ 	startingStackSize = uint32(round2(int32(avg)))

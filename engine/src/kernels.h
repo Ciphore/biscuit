@@ -1,0 +1,136 @@
+#ifndef BISCUIT_KERNELS_H
+#define BISCUIT_KERNELS_H
+
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#define BISCUIT_MAX_THREADS 4
+
+#define KERNEL_Q4_TBL_NVZ 0
+#define KERNEL_Q4_TBL_S8  1
+#define KERNEL_I2_TBL_NVZ 2
+#define KERNEL_I2_TBL_S8  3
+#define KERNEL_Q8_SMULL   4
+
+#define Q4_TILE_B 288
+#define I2_TILE_B 544
+
+typedef struct __attribute__((packed)) {
+    uint16_t d;
+    int8_t   qs[32];
+} block_q8_0_t;
+
+typedef struct {
+    float  d;
+    int8_t qs[32];
+} act_q8_0_t;
+
+typedef struct {
+    uint8_t lo[16];
+    uint8_t hi[16];
+} lut16_t;
+
+typedef struct {
+    int8_t v[16];
+} lut8_t;
+
+/* Activation quantization & LUT builders */
+void quant_act_q8(const float *x, act_q8_0_t *q8, int K);
+void quant_act_q5(const float *x, act_q8_0_t *q5, int K);
+void build_lut16(const act_q8_0_t *q8, lut16_t *l16, int32_t *bsum, int nb);
+void build_lut8(const act_q8_0_t *q5, lut8_t *l8, int32_t *bsum5, int nb);
+
+/* All 5 verified ARMv8.0 Cortex-A53 NEON T-MAC / SMULL kernels (with scalar fallback) */
+void gemv_q4_tbl_nvz(const uint8_t *w, const act_q8_0_t *x, const lut16_t *luts, const int32_t *bsum, float *y, int r0, int r1, int K);
+void gemv_q4_tbl_s8(const uint8_t *w, const act_q8_0_t *q5, const lut8_t *l8, const int32_t *bsum5, float *y, int r0, int r1, int K);
+void gemv_i2_tbl_nvz(const uint8_t *w, const act_q8_0_t *x, const lut16_t *luts, float *y, int r0, int r1, int K);
+void gemv_i2_tbl_s8(const uint8_t *w, const act_q8_0_t *q5, const lut8_t *l8, float *y, int r0, int r1, int K);
+void gemv_q8_smull(const block_q8_0_t *w, const act_q8_0_t *x, float *y, int r0, int r1, int K);
+
+/* Vectorized layer helpers (NEON on aarch64, scalar elsewhere) */
+void vec_rms_norm(float *out, const float *x, const float *weight, int n, float eps);
+void vec_add(float *dst, const float *src, int n);
+void vec_scale(float *dst, float s, int n);
+void vec_rope_precompute(const float *inv_freq, int half_dim, int pos, float *cos_out, float *sin_out);
+void vec_rope_apply(float *v, int n_heads, int head_dim, const float *cos_t, const float *sin_t);
+void vec_gelu_tanh_mul(float *out, const float *gate, const float *up, int n);
+void vec_store_kv_f16(uint16_t *dst_f16, const float *src, int n);
+void vec_attn_mqa_layer(
+    float *attn_out,
+    const float *q,
+    const uint16_t *k_cache,
+    const uint16_t *v_cache,
+    int num_heads,
+    int head_dim,
+    int pos,
+    int window,
+    int cache_cap,
+    float attn_scale,
+    float *scores_scratch
+);
+
+/* Pin calling thread to a specific CPU core (no-op on non-Linux). */
+int biscuit_pin_cpu(int cpu);
+
+/* 3-Thread spin-then-park worker pool (pure ARMv8.0 acquire/release, ZERO LSE!). */
+#define POOL_ACTIVE 0
+#define POOL_IDLE   1
+#define POOL_STOP   2
+
+struct biscuit_pool;
+typedef struct {
+    struct biscuit_pool *pool;
+    int tid;
+    int cpu;
+} biscuit_warg_t;
+
+typedef struct {
+    _Alignas(64) atomic_int done_epoch;
+} biscuit_done_slot_t;
+
+typedef struct biscuit_pool {
+    int num_threads;
+    int started;
+    pthread_t threads[BISCUIT_MAX_THREADS];
+    biscuit_warg_t wargs[BISCUIT_MAX_THREADS];
+
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+
+    _Alignas(64) atomic_int state;
+    _Alignas(64) atomic_int epoch;
+    int local_epoch;
+    biscuit_done_slot_t done[BISCUIT_MAX_THREADS];
+
+    /* Current GEMV job descriptor */
+    int kernel;
+    int N;
+    int K;
+    const void        *w;
+    const act_q8_0_t  *x;
+    const lut16_t     *l16;
+    const lut8_t      *l8;
+    const int32_t     *bsum;
+    float             *y;
+} biscuit_pool_t;
+
+int  pool_init(biscuit_pool_t *p, int num_threads);
+void pool_destroy(biscuit_pool_t *p);
+void pool_begin_burst(biscuit_pool_t *p);
+void pool_end_burst(biscuit_pool_t *p);
+void pool_dispatch(
+    biscuit_pool_t *p,
+    int kernel,
+    const void *w,
+    const act_q8_0_t *x,
+    const lut16_t *l16,
+    const lut8_t *l8,
+    const int32_t *bsum,
+    float *y,
+    int N,
+    int K
+);
+
+#endif /* BISCUIT_KERNELS_H */

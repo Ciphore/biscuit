@@ -1,0 +1,42 @@
+namespace biscuit
+
+/// Opt-in hardware watchdog keeper (`/dev/watchdog0`, MT8163 `10007000.watchdog`).
+/// Default timeout is `31s`; `nowayout=0`, so writing magic `'V'` before close disarms cleanly.
+pub const DEFAULT_WATCHDOG_PATH: str = "/dev/watchdog0"
+pub const WATCHDOG_TIMEOUT_SEC: u64 = 31u64
+
+pub struct Watchdog {
+    pub fd: i32,
+    pub enabled: bool,
+    pub disarmed: bool,
+}
+
+pub fn Watchdog.disabled() -> Watchdog {
+    Watchdog { fd: -1i32, enabled: false, disarmed: true }
+}
+
+pub fn Watchdog.open_if_enabled(enabled: bool, path: str) -> Watchdog needs { BiscuitSys } {
+    if !enabled || !std.os.linux() {
+        return Watchdog.disabled()
+    }
+    let fd = sys_open(path, O_WRONLY, 0u32)
+    if fd < 0i32 {
+        return Watchdog.disabled()
+    }
+    Watchdog { fd, enabled: true, disarmed: false }
+}
+
+pub fn Watchdog.pet(w: Watchdog) -> bool needs { BiscuitSys } {
+    if !w.enabled || w.disarmed || w.fd < 0i32 { return false }
+    let b: [u8; 1] = b"1"
+    sys_write(w.fd, b) == 1i64
+}
+
+pub fn Watchdog.disarm(mut w: Watchdog) needs { BiscuitSys } {
+    if w.disarmed || w.fd < 0i32 { return }
+    let magic: [u8; 1] = b"V"
+    let _ = sys_write(w.fd, magic)
+    sys_close(w.fd)
+    w.fd = -1i32
+    w.disarmed = true
+}

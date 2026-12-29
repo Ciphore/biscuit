@@ -1,0 +1,777 @@
+namespace biscuit
+
+/// Site configuration, persistent JSON state stores, atomic counters, and snapshot cache.
+pub const ENGINE_NAME: str = "blood"
+pub const ENGINE_VERSION: str = "0.0.26"
+pub const ENGINE_TRANSPORT: str = "clean-room-h2"
+
+pub struct SiteConfig {
+    pub listen_addr: str,
+    pub unix_socket: str,
+    pub metrics_addr: str,
+    pub visits_path: str,
+    pub ring_state_path: str,
+    pub operator_key_path: str,
+    pub runtime_state_path: str,
+    pub crash_record_path: str,
+    pub restart_cmd: str,
+    pub ring_device: str,
+    pub ring_i2c: str,
+    pub ring_leds: str,
+    pub ring_exclusive: bool,
+    pub als_dir: str,
+    pub alscal_path: str,
+    pub watchdog_enabled: bool,
+    pub watchdog_path: str,
+    pub use_io_uring: bool,
+    pub tcp_quickack: bool,
+    pub coalesce_bytes: u64,
+    pub so_busy_poll_us: i32,
+    pub so_sndbuf: i32,
+    pub so_rcvbuf: i32,
+    pub token_file: str,
+    pub ha_connections: u8,
+    pub ai_addr: str,
+}
+
+priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => if v.len > 0u64 { v } else { fallback },
+        .None => fallback,
+    }
+}
+
+pub fn load_site_config() -> SiteConfig needs { std.sys.Env } {
+    let ha_str = env_or("ECHO_HA_CONNECTIONS", "4")
+    let ha_u64 = try { std.num.parse_u64(ha_str.trim())? } catch { _ => 4u64 }
+    let ha_clamped = if ha_u64 < 1u64 { 1u8 } else if ha_u64 > 16u64 { 16u8 } else { ha_u64.to_u8() }
+    let ring_excl = env_or("ECHO_SITE_RING_EXCLUSIVE", "1") != "0"
+    let wd_enabled = env_or("ECHO_WATCHDOG", "0") == "1"
+    let use_uring = env_or("ECHO_IO_URING", "0") == "1"
+    let tcp_quickack = env_or("ECHO_TCP_QUICKACK", "0") == "1"
+    let coalesce_str = env_or("ECHO_COALESCE_BYTES", "12288")
+    let coalesce_u64 = try { std.num.parse_u64(coalesce_str.trim())? } catch { _ => 12_288u64 }
+    let coalesce_bytes = if coalesce_u64 < 1024u64 { 1024u64 } else { coalesce_u64 }
+    let busy_str = env_or("ECHO_SO_BUSY_POLL", "0")
+    let busy_poll = (try { std.num.parse_i64(busy_str.trim())? } catch { _ => 0i64 }).to_i32()
+    let sndbuf_str = env_or("ECHO_SNDBUF", "0")
+    let so_sndbuf = (try { std.num.parse_i64(sndbuf_str.trim())? } catch { _ => 0i64 }).to_i32()
+    let rcvbuf_str = env_or("ECHO_RCVBUF", "0")
+    let so_rcvbuf = (try { std.num.parse_i64(rcvbuf_str.trim())? } catch { _ => 0i64 }).to_i32()
+    SiteConfig {
+        listen_addr: env_or("ECHO_SITE_ADDR", ":8081"),
+        unix_socket: env_or("ECHO_SITE_UNIX_SOCKET", "/data/local/echo-site.sock"),
+        metrics_addr: env_or("ECHO_METRICS_ADDR", "127.0.0.1:20241"),
+        visits_path: env_or("ECHO_SITE_VISITS", "/data/local/echo-site-visitors.json"),
+        ring_state_path: env_or("ECHO_SITE_RING_STATE", "/data/local/echo-site-ring.json"),
+        operator_key_path: env_or("ECHO_SITE_OPERATOR_KEY", "/data/local/echo-site-operator.key"),
+        runtime_state_path: env_or("ECHO_SITE_RUNTIME_STATE", "/data/local/echo-site-runtime.json"),
+        crash_record_path: env_or("ECHO_SITE_CRASH_RECORD", "/data/local/echo-site-crash.json"),
+        restart_cmd: env_or("ECHO_SITE_RESTART_CMD", "setsid /data/local/start-echo-site.sh"),
+        ring_device: env_or("ECHO_SITE_RING_DEVICE", "/sys/bus/i2c/devices/0-003f/frame"),
+        ring_i2c: env_or("ECHO_SITE_RING_I2C", "/dev/i2c-0"),
+        ring_leds: env_or("ECHO_SITE_RING_LEDS", "/sys/class/leds"),
+        ring_exclusive: ring_excl,
+        als_dir: env_or("ECHO_ALS_DIR", DEFAULT_ALS_DIR),
+        alscal_path: env_or("ECHO_IDME_ALSCAL", DEFAULT_IDME_ALSCAL),
+        watchdog_enabled: wd_enabled,
+        watchdog_path: env_or("ECHO_WATCHDOG_PATH", DEFAULT_WATCHDOG_PATH),
+        use_io_uring: use_uring,
+        tcp_quickack,
+        coalesce_bytes,
+        so_busy_poll_us: busy_poll,
+        so_sndbuf,
+        so_rcvbuf,
+        token_file: "",
+        ha_connections: ha_clamped,
+        ai_addr: env_or("ECHO_AI_ADDR", "127.0.0.1:8082"),
+    }
+}
+
+pub struct StoredVisitor {
+    pub id: str,
+    pub address: str,
+    pub browser: str,
+    pub first_seen_ns: i64,
+    pub last_seen_ns: i64,
+    pub count: u64,
+}
+
+pub struct VisitorStore {
+    pub total_visits: u64,
+    pub unique: Map<str, StoredVisitor>,
+    pub recent: Vec<StoredVisitor>,
+    pub dirty: bool,
+}
+
+pub fn VisitorStore.empty() -> VisitorStore {
+    VisitorStore {
+        total_visits: 0u64,
+        unique: Map.new<str, StoredVisitor>(),
+        recent: [],
+        dirty: false,
+    }
+}
+
+@derive(Copy)
+pub struct RuntimeState {
+    pub server_starts: u64,
+    pub last_started_at_ns: i64,
+    pub clean_shutdown_at_ns: i64,
+    pub last_crash_at_ns: i64,
+    pub last_crash_exit_status: i32,
+    pub crash_count: u64,
+    pub peak_active_visitors: i64,
+    pub peak_active_visitors_at_ns: i64,
+    pub peak_connections: i64,
+    pub peak_connections_at_ns: i64,
+    pub peak_requests_per_second: f64,
+    pub peak_requests_per_second_at_ns: i64,
+    pub dirty: bool,
+}
+
+pub fn RuntimeState.empty() -> RuntimeState {
+    RuntimeState {
+        server_starts: 0u64,
+        last_started_at_ns: 0i64,
+        clean_shutdown_at_ns: 0i64,
+        last_crash_at_ns: 0i64,
+        last_crash_exit_status: 0i32,
+        crash_count: 0u64,
+        peak_active_visitors: 0i64,
+        peak_active_visitors_at_ns: 0i64,
+        peak_connections: 0i64,
+        peak_connections_at_ns: 0i64,
+        peak_requests_per_second: 0.0,
+        peak_requests_per_second_at_ns: 0i64,
+        dirty: false,
+    }
+}
+
+pub struct SnapshotCache {
+    pub pulse_json: Vec<u8>,
+    pub pulse_gz: Vec<u8>,
+    pub stats_json: Vec<u8>,
+    pub stats_gz: Vec<u8>,
+    pub pulse_public_cf_hdrs_gz: str,
+    pub pulse_public_cf_hdrs_raw: str,
+    pub pulse_public_cl_gz: str,
+    pub pulse_public_cl_raw: str,
+    pub pulse_private_cf_hdrs_gz: str,
+    pub pulse_private_cf_hdrs_raw: str,
+    pub stats_cf_hdrs_gz: str,
+    pub stats_cf_hdrs_raw: str,
+    pub stats_cl_gz: str,
+    pub stats_cl_raw: str,
+    pub full_snapshot_at_mono_ns: u64,
+    pub last_full_demand_mono_ns: u64,
+    pub last_ipc: f64,
+    pub last_lux: f64,
+}
+
+pub fn SnapshotCache.empty() -> SnapshotCache {
+    let init_pulse: Vec<u8> = []
+    init_pulse.push_bytes(b"{}")
+    SnapshotCache {
+        pulse_json: init_pulse,
+        pulse_gz: [],
+        stats_json: [],
+        stats_gz: [],
+        pulse_public_cf_hdrs_gz: "",
+        pulse_public_cf_hdrs_raw: encode_snapshot_cf_hdrs("public, max-age=2", false, "2"),
+        pulse_public_cl_gz: "0",
+        pulse_public_cl_raw: "2",
+        pulse_private_cf_hdrs_gz: "",
+        pulse_private_cf_hdrs_raw: encode_snapshot_cf_hdrs("no-store", false, "2"),
+        stats_cf_hdrs_gz: "",
+        stats_cf_hdrs_raw: "",
+        stats_cl_gz: "0",
+        stats_cl_raw: "0",
+        full_snapshot_at_mono_ns: 0u64,
+        last_full_demand_mono_ns: 0u64,
+        last_ipc: 0.0,
+        last_lux: 0.0,
+    }
+}
+
+/// Lock-free atomic counters shared across tunnel, LAN HTTP, metrics, and ring threads.
+pub struct SiteAtomics {
+    pub requests_total: std.sync.Atomic<u64>,
+    pub active_connections: std.sync.Atomic<i64>,
+    pub ha_connections: std.sync.Atomic<u64>,
+    pub tunnel_requests_total: std.sync.Atomic<u64>,
+    pub tunnel_request_errors: std.sync.Atomic<u64>,
+    pub cf_hpack_fast_responses: std.sync.Atomic<u64>,
+    pub cf_hpack_fallback_responses: std.sync.Atomic<u64>,
+    pub ring_pwm_drive_sum: std.sync.Atomic<u64>,
+    pub shutdown: std.sync.Atomic<u32>,
+    pub conn0_registered: std.sync.Atomic<u32>,
+    pub last_rss_kb: std.sync.Atomic<u64>,
+    pub binary_bytes: std.sync.Atomic<u64>,
+    pub io_uring_ok: std.sync.Atomic<u32>,
+    pub target_ha_conns: std.sync.Atomic<u64>,
+    pub watchdog_enabled: std.sync.Atomic<u32>,
+    pub last_config_version: std.sync.Atomic<u64>,
+    pub sse_active_streams: std.sync.Atomic<i64>,
+    pub sse_events_pushed: std.sync.Atomic<u64>,
+    pub ai_stream_connected: std.sync.Atomic<u32>,
+}
+
+pub fn SiteAtomics.new(ha_target: u64, watchdog_on: bool) -> SiteAtomics {
+    SiteAtomics {
+        requests_total: std.sync.Atomic.new<u64>(0u64),
+        active_connections: std.sync.Atomic.new<i64>(0i64),
+        ha_connections: std.sync.Atomic.new<u64>(0u64),
+        tunnel_requests_total: std.sync.Atomic.new<u64>(0u64),
+        tunnel_request_errors: std.sync.Atomic.new<u64>(0u64),
+        cf_hpack_fast_responses: std.sync.Atomic.new<u64>(0u64),
+        cf_hpack_fallback_responses: std.sync.Atomic.new<u64>(0u64),
+        ring_pwm_drive_sum: std.sync.Atomic.new<u64>(0u64),
+        shutdown: std.sync.Atomic.new<u32>(0u32),
+        conn0_registered: std.sync.Atomic.new<u32>(0u32),
+        last_rss_kb: std.sync.Atomic.new<u64>(0u64),
+        binary_bytes: std.sync.Atomic.new<u64>(0u64),
+        io_uring_ok: std.sync.Atomic.new<u32>(0u32),
+        target_ha_conns: std.sync.Atomic.new<u64>(ha_target),
+        watchdog_enabled: std.sync.Atomic.new<u32>(if watchdog_on { 1u32 } else { 0u32 }),
+        last_config_version: std.sync.Atomic.new<u64>(0u64),
+        sse_active_streams: std.sync.Atomic.new<i64>(0i64),
+        sse_events_pushed: std.sync.Atomic.new<u64>(0u64),
+        ai_stream_connected: std.sync.Atomic.new<u32>(0u32),
+    }
+}
+
+pub struct SiteInner {
+    pub visits: VisitorStore,
+    pub active_visitors: Map<str, i64>,
+    pub ring: RingState,
+    pub ring_supported: bool,
+    pub ring_rate: RingRateLimiter,
+    pub ring_dirty_hw: bool,
+    pub ring_cached_json: Vec<u8>,
+    pub ring_cached_cf_hdrs: str,
+    pub ring_cached_cl: str,
+    pub runtime: RuntimeState,
+    pub operator_token: str,
+    pub start_wall_ns: i64,
+    pub start_mono_ns: u64,
+    pub prev_cpu_total: Vec<u64>,
+    pub prev_cpu_idle: Vec<u64>,
+    pub prev_cpu_all_total: u64,
+    pub prev_cpu_all_idle: u64,
+    pub prev_cpu_mono_ns: u64,
+    pub prev_net_rx: u64,
+    pub prev_net_tx: u64,
+    pub prev_net_mono_ns: u64,
+    pub prev_req_total: u64,
+    pub prev_req_mono_ns: u64,
+    pub current_rps: f64,
+    pub cached_storage_mono_ns: u64,
+    pub cached_storage: Vec<MountInfo>,
+    pub last_pulse_stats_ready: bool,
+    pub last_cpu_info: CpuInfo,
+    pub last_mem_info: MemoryInfo,
+    pub last_thermal: Vec<ThermalZone>,
+    pub last_net_rx_sec: f64,
+    pub last_net_tx_sec: f64,
+    pub last_als: AlsReading,
+    pub last_pmu: PmuSample,
+    pub prev_pmu_cycles: u64,
+    pub prev_pmu_req_total: u64,
+    pub last_cycles_per_req: f64,
+    pub last_uptime_sec: f64,
+}
+
+/// Rebuilds the cached `/api/ring` GET JSON bytes and pre-encoded Cloudflare header string.
+pub fn refresh_ring_cache_inner(mut inner: SiteInner) {
+    let raw = encode_ring_state_json(inner.ring, true, inner.ring_supported)
+    let cl = "${raw.len()}"
+    let cf_hdrs = encode_json_cf_hdrs(cl)
+    inner.ring_cached_json = move raw
+    inner.ring_cached_cf_hdrs = move cf_hdrs
+    inner.ring_cached_cl = move cl
+}
+
+@derive(Copy)
+pub struct CpuInfo {
+    pub cores: u64,
+    pub overall_percent: f64,
+    pub max_freq_mhz: u64,
+    pub sampled: bool,
+    pub load_0: f64,
+    pub load_1: f64,
+    pub load_2: f64,
+}
+
+@derive(Copy)
+pub struct MemoryInfo {
+    pub total_kb: u64,
+    pub free_kb: u64,
+    pub available_kb: u64,
+    pub buffers_kb: u64,
+    pub cached_kb: u64,
+    pub used_kb: u64,
+    pub used_percent: f64,
+}
+
+pub struct MountInfo {
+    pub path: str,
+    pub device: str,
+    pub fs_type: str,
+    pub read_only: bool,
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+    pub avail_bytes: u64,
+    pub use_percent: f64,
+}
+
+pub struct ThermalZone {
+    pub name: str,
+    pub kind: str,
+    pub celsius: f64,
+}
+
+pub struct SharedSite {
+    pub cfg: std.sync.Shared<SiteConfig>,
+    pub atomics: std.sync.Shared<SiteAtomics>,
+    pub inner: std.sync.Shared<std.sync.Mutex<SiteInner>>,
+    pub snap: std.sync.Shared<std.sync.Mutex<SnapshotCache>>,
+    pub bus: BroadcastBus,
+}
+
+pub fn SharedSite.share(s: SharedSite) -> SharedSite {
+    SharedSite {
+        cfg: std.sync.Shared.share(s.cfg),
+        atomics: std.sync.Shared.share(s.atomics),
+        inner: std.sync.Shared.share(s.inner),
+        snap: std.sync.Shared.share(s.snap),
+        bus: s.bus.share(),
+    }
+}
+
+pub fn SharedSite.drop(move s: SharedSite) {
+    let SharedSite { cfg, atomics, inner, snap, bus } = move s
+    std.sync.Shared.release(move cfg)
+    std.sync.Shared.release(move atomics)
+    std.sync.Shared.release_mutex(move inner)
+    std.sync.Shared.release_mutex(move snap)
+    bus.drop()
+}
+
+pub fn SharedSite.is_shutdown(s: SharedSite) -> bool {
+    std.sync.Shared.with(s.atomics, { a => std.sync.Atomic.load(a.shutdown, std.sync.Ordering.Acquire) != 0u32 })
+}
+
+pub fn SharedSite.request_shutdown(s: SharedSite) {
+    std.sync.Shared.with(s.atomics, { a => std.sync.Atomic.store(a.shutdown, 1u32, std.sync.Ordering.Release) })
+}
+
+// ---------- Serialization & Deserialization ----------
+
+priv fn parse_stored_visitor(v: view std.json.Value) -> Option<StoredVisitor> {
+    if !v.is_object() { return .None }
+    let id = match v.get_view("id") { .Some(x) => x.as_str().unwrap_or(""), .None => "" }
+    if id.len == 0u64 { return .None }
+    let address = match v.get_view("address") { .Some(x) => x.as_str().unwrap_or(""), .None => "" }
+    let browser = match v.get_view("browser") { .Some(x) => x.as_str().unwrap_or(""), .None => "" }
+    let first_s = match v.get_view("firstSeen") { .Some(x) => x.as_str().unwrap_or(""), .None => "" }
+    let last_s = match v.get_view("lastSeen") { .Some(x) => x.as_str().unwrap_or(""), .None => "" }
+    let count = match v.get_view("count") { .Some(x) => x.as_u64().unwrap_or(0u64), .None => 0u64 }
+    .Some(StoredVisitor {
+        id,
+        address,
+        browser,
+        first_seen_ns: parse_rfc3339_or_zero(first_s),
+        last_seen_ns: parse_rfc3339_or_zero(last_s),
+        count,
+    })
+}
+
+pub fn load_visitors(path: str) -> VisitorStore needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read(path)? } catch { _ => return VisitorStore.empty() }
+    let doc = try { std.json.Value.parse_bytes(raw.view_of())? } catch { _ => return VisitorStore.empty() }
+    let store = VisitorStore.empty()
+    if !doc.is_object() { return store }
+    match doc.get_view("totalVisits") {
+        .Some(tv) => {
+        store.total_visits = tv.as_u64().unwrap_or(0u64)
+    }
+        .None => ()
+    }
+    if doc.get_view("unique") is .Some(_) {
+        let cur = std.json.Cursor.new(raw.view_of())
+        match try cur.opt_field("unique") {
+            .Ok(.Some(u_cur)) => {
+                let uc = u_cur
+                loop {
+                    let f_opt = try { uc.next_field()? } catch { _ => break }
+                    let .Some(f) = f_opt else { break }
+                    if store.unique.len() >= 1000u64 { break }
+                    let key_id = try { f.key_str()? } catch { _ => continue }
+                    let vc = f.value
+                    let id = try { vc.str_or("id", key_id.clone())? } catch { _ => key_id.clone() }
+                    let address = try { vc.str_or("address", "")? } catch { _ => "" }
+                    let browser = try { vc.str_or("browser", "")? } catch { _ => "" }
+                    let first_s = try { vc.str_or("firstSeen", "")? } catch { _ => "" }
+                    let last_s = try { vc.str_or("lastSeen", "")? } catch { _ => "" }
+                    let count = try { vc.u64_or("count", 0u64)? } catch { _ => 0u64 }
+                    if id.len > 0u64 {
+                        store.unique.insert(id.clone(), StoredVisitor {
+                            id,
+                            address,
+                            browser,
+                            first_seen_ns: parse_rfc3339_or_zero(first_s),
+                            last_seen_ns: parse_rfc3339_or_zero(last_s),
+                            count,
+                        })
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    match doc.get_view("recent") {
+        .Some(rec) => {
+        if rec.is_array() {
+            let n = rec.len()
+            let i: u64 = 0u64
+            while i < n && i < 12u64 {
+                match rec.at_view(i) {
+                    .Some(elem) => {
+                    match parse_stored_visitor(elem) {
+                        .Some(sv) => {
+                        let id_copy = sv.id.clone()
+                        if store.unique.len() < 1000u64 {
+                            store.unique.insert(id_copy, StoredVisitor {
+                                id: sv.id.clone(),
+                                address: sv.address.clone(),
+                                browser: sv.browser.clone(),
+                                first_seen_ns: sv.first_seen_ns,
+                                last_seen_ns: sv.last_seen_ns,
+                                count: sv.count,
+                            })
+                        }
+                        store.recent.push(sv)
+                    }
+                        .None => ()
+                    }
+                }
+                    .None => ()
+                }
+                i += 1u64
+            }
+        }
+    }
+        .None => ()
+    }
+    store
+}
+
+pub fn encode_visitors_json(store: VisitorStore) -> Vec<u8> {
+    let w = std.json.Writer.with_capacity(1024u64)
+    w.begin_object()
+    w.field_u64("totalVisits", store.total_visits)
+    w.key("unique")
+    w.begin_object()
+    let keys = store.unique.keys_view()
+    for k in keys {
+        match store.unique.get_view(k) {
+            .Some(sv) => {
+            w.key(k)
+            w.begin_object()
+            w.field_str("id", sv.id)
+            w.field_str("address", sv.address)
+            w.field_str("browser", sv.browser)
+            w.field_str("firstSeen", format_rfc3339(sv.first_seen_ns, false))
+            w.field_str("lastSeen", format_rfc3339(sv.last_seen_ns, false))
+            w.field_u64("count", sv.count)
+            w.end_object()
+        }
+            .None => ()
+        }
+    }
+    w.end_object()
+    w.key("recent")
+    if store.recent.len() == 0u64 {
+        w.null()
+    } else {
+        w.begin_array()
+        for sv in store.recent {
+            w.begin_object()
+            w.field_str("id", sv.id)
+            w.field_str("address", sv.address)
+            w.field_str("browser", sv.browser)
+            w.field_str("firstSeen", format_rfc3339(sv.first_seen_ns, false))
+            w.field_str("lastSeen", format_rfc3339(sv.last_seen_ns, false))
+            w.field_u64("count", sv.count)
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.end_object()
+    std.bytes.Bytes.into_vec(w.finish_bytes())
+}
+
+pub fn load_ring_state(path: str) -> RingState needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read(path)? } catch { _ => return ring_default_state() }
+    let doc = try { std.json.Value.parse_bytes(raw.view_of())? } catch { _ => return ring_default_state() }
+    if !doc.is_object() { return ring_default_state() }
+    let color_raw = match doc.get_view("color") { .Some(x) => x.as_str().unwrap_or(""), .None => "" }
+    let .Some(color) = normalize_hex_color(color_raw) else { return ring_default_state() }
+    let sec_raw = match doc.get_view("secondaryColor") { .Some(x) => x.as_str().unwrap_or(""), .None => "" }
+    let secondary_color = match normalize_hex_color(sec_raw) { .Some(s) => s, .None => "" }
+    let pat_raw = match doc.get_view("pattern") { .Some(x) => x.as_str().unwrap_or("spin"), .None => "spin" }
+    let pat_low = ascii_lower_str(pat_raw.trim())
+    let pattern = if ring_is_valid_pattern(pat_low) { pat_low } else { "spin" }
+    let brightness = match doc.get_view("brightness") {
+        .Some(x) => {
+            let b = x.as_i64().unwrap_or(100i64)
+            if b >= 15i64 && b <= 100i64 { b.to_i32() } else { 100i32 }
+        }
+        .None => 100i32,
+    }
+    let speed = match doc.get_view("speed") {
+        .Some(x) => {
+            let sp = x.as_f64().unwrap_or(1.0)
+            if sp >= 0.35 && sp <= 3.0 { sp } else { 1.0 }
+        }
+        .None => 1.0,
+    }
+    let dir_raw = match doc.get_view("direction") { .Some(x) => x.as_str().unwrap_or("clockwise"), .None => "clockwise" }
+    let direction = if dir_raw == "counterclockwise" { "counterclockwise" } else { "clockwise" }
+    let set_by = match doc.get_view("setBy") { .Some(x) => x.as_str().unwrap_or(""), .None => "" }
+    let updated_s = match doc.get_view("updatedAt") { .Some(x) => x.as_str().unwrap_or(""), .None => "" }
+    let changes = match doc.get_view("changes") { .Some(x) => x.as_u64().unwrap_or(0u64), .None => 0u64 }
+    RingState {
+        color,
+        secondary_color,
+        pattern,
+        brightness,
+        speed,
+        direction,
+        set_by,
+        updated_at_ns: parse_rfc3339_or_zero(updated_s),
+        changes,
+        supported: false,
+    }
+}
+
+pub fn write_ring_state_json(mut w: std.json.Writer, r: RingState, include_set_by: bool, supported_override: bool) {
+    w.begin_object()
+    w.field_str("color", r.color)
+    if r.secondary_color.len > 0u64 {
+        w.field_str("secondaryColor", r.secondary_color)
+    }
+    w.field_str("pattern", r.pattern)
+    if r.brightness > 0i32 {
+        w.field_i64("brightness", r.brightness.to_i64())
+    }
+    if r.speed > 0.0 {
+        json_field_f64(mut w, "speed", r.speed)
+    }
+    if r.direction.len > 0u64 {
+        w.field_str("direction", r.direction)
+    }
+    if include_set_by && r.set_by.len > 0u64 {
+        w.field_str("setBy", r.set_by)
+    }
+    w.field_str("updatedAt", format_rfc3339(r.updated_at_ns, false))
+    w.field_u64("changes", r.changes)
+    w.field_bool("supported", supported_override)
+    w.end_object()
+}
+
+pub fn encode_ring_state_json(r: RingState, include_set_by: bool, supported_override: bool) -> Vec<u8> {
+    let w = std.json.Writer.with_capacity(256u64)
+    write_ring_state_json(mut w, r, include_set_by, supported_override)
+    std.bytes.Bytes.into_vec(w.finish_bytes())
+}
+
+pub fn load_runtime_state(path: str) -> RuntimeState needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read(path)? } catch { _ => return RuntimeState.empty() }
+    let doc = try { std.json.Value.parse_bytes(raw.view_of())? } catch { _ => return RuntimeState.empty() }
+    if !doc.is_object() { return RuntimeState.empty() }
+    let rt = RuntimeState.empty()
+    match doc.get_view("serverStarts") { .Some(x) => { rt.server_starts = x.as_u64().unwrap_or(0u64) }, .None => () }
+    match doc.get_view("lastStartedAt") { .Some(x) => { rt.last_started_at_ns = parse_rfc3339_or_zero(x.as_str().unwrap_or("")) }, .None => () }
+    match doc.get_view("cleanShutdownAt") { .Some(x) => { rt.clean_shutdown_at_ns = parse_rfc3339_or_zero(x.as_str().unwrap_or("")) }, .None => () }
+    match doc.get_view("lastCrashAt") { .Some(x) => { rt.last_crash_at_ns = parse_rfc3339_or_zero(x.as_str().unwrap_or("")) }, .None => () }
+    match doc.get_view("lastCrashExitStatus") { .Some(x) => { rt.last_crash_exit_status = x.as_i64().unwrap_or(0i64).to_i32() }, .None => () }
+    match doc.get_view("crashCount") { .Some(x) => { rt.crash_count = x.as_u64().unwrap_or(0u64) }, .None => () }
+    match doc.get_view("peakActiveVisitors") { .Some(x) => { rt.peak_active_visitors = x.as_i64().unwrap_or(0i64) }, .None => () }
+    match doc.get_view("peakActiveVisitorsAt") { .Some(x) => { rt.peak_active_visitors_at_ns = parse_rfc3339_or_zero(x.as_str().unwrap_or("")) }, .None => () }
+    match doc.get_view("peakConnections") { .Some(x) => { rt.peak_connections = x.as_i64().unwrap_or(0i64) }, .None => () }
+    match doc.get_view("peakConnectionsAt") { .Some(x) => { rt.peak_connections_at_ns = parse_rfc3339_or_zero(x.as_str().unwrap_or("")) }, .None => () }
+    match doc.get_view("peakRequestsPerSecond") { .Some(x) => { rt.peak_requests_per_second = x.as_f64().unwrap_or(0.0) }, .None => () }
+    match doc.get_view("peakRequestsPerSecondAt") { .Some(x) => { rt.peak_requests_per_second_at_ns = parse_rfc3339_or_zero(x.as_str().unwrap_or("")) }, .None => () }
+    rt
+}
+
+pub fn encode_runtime_state_json(rt: RuntimeState) -> Vec<u8> {
+    let w = std.json.Writer.with_capacity(384u64)
+    w.begin_object()
+    w.field_u64("serverStarts", rt.server_starts)
+    w.field_str("lastStartedAt", format_rfc3339(rt.last_started_at_ns, false))
+    w.field_str("cleanShutdownAt", format_rfc3339(rt.clean_shutdown_at_ns, false))
+    w.field_str("lastCrashAt", format_rfc3339(rt.last_crash_at_ns, false))
+    w.field_i64("lastCrashExitStatus", rt.last_crash_exit_status.to_i64())
+    w.field_u64("crashCount", rt.crash_count)
+    w.field_i64("peakActiveVisitors", rt.peak_active_visitors)
+    w.field_str("peakActiveVisitorsAt", format_rfc3339(rt.peak_active_visitors_at_ns, false))
+    w.field_i64("peakConnections", rt.peak_connections)
+    w.field_str("peakConnectionsAt", format_rfc3339(rt.peak_connections_at_ns, false))
+    json_field_f64(mut w, "peakRequestsPerSecond", rt.peak_requests_per_second)
+    w.field_str("peakRequestsPerSecondAt", format_rfc3339(rt.peak_requests_per_second_at_ns, false))
+    w.end_object()
+    std.bytes.Bytes.into_vec(w.finish_bytes())
+}
+
+/// Consumes one-shot crash record file if present, deletes it, and records it in `rt`.
+pub fn consume_crash_record(path: str, mut rt: RuntimeState, now_ns: i64) needs { std.sys.Fs } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
+    if !exists { return }
+    let crash_at_ns: i64 = 0i64
+    let exit_status: i32 = 0i32
+    match try std.sys.Fs.read(path) {
+        .Ok(raw) => {
+        match try std.json.Value.parse_bytes(raw.view_of()) {
+            .Ok(doc) => {
+            if doc.is_object() {
+                match doc.get_view("at") {
+                    .Some(x) => {
+                    crash_at_ns = parse_rfc3339_or_zero(x.as_str().unwrap_or(""))
+                }
+                    .None => ()
+                }
+                match doc.get_view("exitStatus") {
+                    .Some(x) => {
+                    exit_status = x.as_i64().unwrap_or(0i64).to_i32()
+                }
+                    .None => ()
+                }
+            }
+        }
+            .Err(_) => ()
+        }
+    }
+        .Err(_) => ()
+    }
+    if crash_at_ns <= 0i64 {
+        crash_at_ns = match try std.sys.Fs.stat(path) {
+            .Ok(st) => if st.modified.ns > 0i64 { st.modified.ns } else { now_ns },
+            .Err(_) => now_ns,
+        }
+    }
+    rt.last_crash_at_ns = crash_at_ns
+    rt.last_crash_exit_status = exit_status
+    rt.crash_count += 1u64
+    rt.dirty = true
+    let _ = try std.sys.Fs.remove(path)
+}
+
+/// Loads operator Bearer token if len >= 24; else generates 24 random bytes (48 hex chars), mode 0600.
+pub fn load_or_create_operator_token(path: str) -> str needs { std.sys.Fs, std.sys.Random, BiscuitSys } {
+    match read_text_opt(path) {
+        .Some(raw) => {
+            let t = raw.trim()
+            if t.len >= 24u64 { return t.clone() }
+        }
+        .None => ()
+    }
+    let rand_bs = try { std.sys.Random.bytes(24u64)? } catch { _ => return "" }
+    let hex = std.bytes.Bytes.with_capacity(49u64)
+    let i: u64 = 0u64
+    while i < 24u64 {
+        hex.push_hex(rand_bs[i].to_u64(), 2u64, std.enc.Case.Lower)
+        i += 1u64
+    }
+    let token = try { std.bytes.to_str(hex.view_of())? } catch { std.Malformed { .. } => return "" }
+    hex.push_byte(10u8)
+    atomic_write_file(path, hex.view_of(), true)
+    token
+}
+
+pub fn record_presence_inner(mut inner: SiteInner, ip: str, ua: str, now_ns: i64) {
+    if synthetic_visitor_ua(ua) { return }
+    let id = visitor_id_hex(ip, ua)
+    inner.active_visitors.insert(id, now_ns)
+}
+
+pub fn remove_presence_inner(mut inner: SiteInner, ip: str, ua: str) {
+    if synthetic_visitor_ua(ua) { return }
+    let id = visitor_id_hex(ip, ua)
+    let _ = inner.active_visitors.remove(id)
+}
+
+pub fn record_visit_inner(mut inner: SiteInner, ip: str, ua: str, now_ns: i64) {
+    if synthetic_visitor_ua(ua) { return }
+    let id = visitor_id_hex(ip, ua)
+    inner.active_visitors.insert(id.clone(), now_ns)
+    inner.visits.total_visits += 1u64
+    let masked = mask_ip(ip)
+    let browser = browser_name(ua)
+    let updated_sv = match inner.visits.unique.get_view(id) {
+        .Some(existing) => StoredVisitor {
+            id: id.clone(),
+            address: masked.clone(),
+            browser: browser.clone(),
+            first_seen_ns: if existing.first_seen_ns > 0i64 { existing.first_seen_ns } else { now_ns },
+            last_seen_ns: now_ns,
+            count: existing.count + 1u64,
+        },
+        .None => StoredVisitor {
+            id: id.clone(),
+            address: masked.clone(),
+            browser: browser.clone(),
+            first_seen_ns: now_ns,
+            last_seen_ns: now_ns,
+            count: 1u64,
+        },
+    }
+    if inner.visits.unique.contains(id) || inner.visits.unique.len() < 1000u64 {
+        inner.visits.unique.insert(id.clone(), StoredVisitor {
+            id: updated_sv.id.clone(),
+            address: updated_sv.address.clone(),
+            browser: updated_sv.browser.clone(),
+            first_seen_ns: updated_sv.first_seen_ns,
+            last_seen_ns: updated_sv.last_seen_ns,
+            count: updated_sv.count,
+        })
+    }
+    // Prepend newest, deduplicated by id, capped at 12.
+    let next_recent: Vec<StoredVisitor> = [updated_sv]
+    for sv in move std.mem.take(mut inner.visits.recent) {
+        if sv.id != id && next_recent.len() < 12u64 {
+            next_recent.push(move sv)
+        }
+    }
+    inner.visits.recent = next_recent
+    inner.visits.dirty = true
+}
+
+/// Deferred 90s expiry sweep + peak active visitors update (`SITE_CONTRACT.md` §3.4).
+pub fn sweep_active_visitors(mut inner: SiteInner, now_ns: i64) -> i64 {
+    let cutoff = now_ns - PRESENCE_WINDOW_NS
+    let expired: Vec<str> = []
+    let keys = inner.active_visitors.keys_view()
+    for k in keys {
+        match inner.active_visitors.lookup(k) {
+            .Some(seen) => {
+            if seen < cutoff {
+                expired.push(k.clone())
+            }
+        }
+            .None => ()
+        }
+    }
+    for k in expired {
+        let _ = inner.active_visitors.remove(k)
+    }
+    let count = inner.active_visitors.len().to_i64()
+    if count > inner.runtime.peak_active_visitors {
+        inner.runtime.peak_active_visitors = count
+        inner.runtime.peak_active_visitors_at_ns = now_ns
+        inner.runtime.dirty = true
+    }
+    count
+}

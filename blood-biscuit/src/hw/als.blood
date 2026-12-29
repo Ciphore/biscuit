@@ -1,0 +1,178 @@
+namespace biscuit
+
+/// TSL2584TSV ambient light sensor (`/sys/bus/iio/devices/iio:device1`) with
+/// ring self-illumination subtraction and IDME `alscal` calibration.
+pub const DEFAULT_ALS_DIR: str = "/sys/bus/iio/devices/iio:device1"
+pub const DEFAULT_IDME_ALSCAL: str = "/proc/device-tree/idme/alscal/value"
+pub const ALS_TARGET_CALIBSCALE: u32 = 111u32
+pub const ALS_TARGET_ITIME_SYSFS: str = "0.000650"
+pub const RING_LEAK_BOTH_AT_MAX: f64 = 38.0
+pub const RING_LEAK_IR_AT_MAX: f64 = 6.0
+pub const MAX_RING_PWM_DRIVE: f64 = 9180.0
+
+@derive(Copy, Eq, Show)
+pub struct AlsCalibration {
+    pub dark_offset: f64,
+    pub ams_400_coeff: f64,
+}
+
+pub fn als_default_cal() -> AlsCalibration {
+    AlsCalibration {
+        dark_offset: 0.0,
+        ams_400_coeff: 292.333,
+    }
+}
+
+@derive(Copy, Show)
+pub struct AlsReading {
+    pub lux: f64,
+    pub raw_ch0: f64,
+    pub raw_ch1: f64,
+    pub comp_both: f64,
+    pub comp_ir: f64,
+    pub ring_compensated: bool,
+    pub supported: bool,
+}
+
+pub fn als_empty_reading() -> AlsReading {
+    AlsReading {
+        lux: 0.0,
+        raw_ch0: 0.0,
+        raw_ch1: 0.0,
+        comp_both: 0.0,
+        comp_ir: 0.0,
+        ring_compensated: true,
+        supported: false,
+    }
+}
+
+priv fn trim_nul_ws(s: str) -> str {
+    let lo: u64 = 0u64
+    let hi: u64 = s.len
+    while lo < hi {
+        let b = s.byte(lo)
+        if b == 0u8 || b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { lo += 1u64 } else { break }
+    }
+    while hi > lo {
+        let b = s.byte(hi - 1u64)
+        if b == 0u8 || b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { hi -= 1u64 } else { break }
+    }
+    s[lo .. hi].clone()
+}
+
+/// Parses `/proc/device-tree/idme/alscal/value`, e.g.:
+///   `" ams_0_0=0,0.000,0 ams_400_0=255,292.333,36\0"`
+pub fn parse_idme_alscal(raw: str) -> Option<AlsCalibration> {
+    let cleaned = trim_nul_ws(raw)
+    let cal = als_default_cal()
+    let found = false
+    for tok in cleaned.split(" ") {
+        let t = tok.trim()
+        if t.starts_with("ams_400_0=") {
+            let sub = t[10u64 .. t.len].clone()
+            let parts = sub.split(",")
+            if parts.len() >= 2u64 {
+                match try std.num.parse_f64(parts[1].trim()) {
+                    .Ok(c) => {
+                        cal.ams_400_coeff = c
+                        found = true
+                    }
+                    .Err(_) => ()
+                }
+            }
+        } else if t.starts_with("ams_0_0=") {
+            let sub = t[8u64 .. t.len].clone()
+            let parts = sub.split(",")
+            if parts.len() >= 2u64 {
+                match try std.num.parse_f64(parts[1].trim()) {
+                    .Ok(d) => { cal.dark_offset = d }
+                    .Err(_) => ()
+                }
+            }
+        }
+    }
+    if found { .Some(cal) } else { .None }
+}
+
+/// Computes ring-compensated calibrated room lux using TSL2584 dual-channel subtraction
+/// and device-specific IDME `ams_400_0` coefficient.
+pub fn compute_als_reading(
+    raw_both: f64,
+    raw_ir: f64,
+    calibscale: u32,
+    itime_raw: str,
+    ring_pwm_drive_sum: u32,
+    cal: AlsCalibration,
+) -> AlsReading {
+    let clamped_drive = if ring_pwm_drive_sum.to_f64() > MAX_RING_PWM_DRIVE {
+        MAX_RING_PWM_DRIVE
+    } else if ring_pwm_drive_sum.to_f64() < 0.0 {
+        0.0
+    } else {
+        ring_pwm_drive_sum.to_f64()
+    }
+    let frac = clamped_drive / MAX_RING_PWM_DRIVE
+    let cb0 = raw_both - RING_LEAK_BOTH_AT_MAX * frac
+    let comp_both = if cb0 > 0.0 { cb0 } else { 0.0 }
+    let ci0 = raw_ir - RING_LEAK_IR_AT_MAX * frac
+    let comp_ir = if ci0 > 0.0 { ci0 } else { 0.0 }
+    let vis0 = comp_both - comp_ir
+    let visible = if vis0 > 0.0 { vis0 } else { 0.0 }
+
+    let cs_denom = if calibscale < 1u32 { 1.0 } else { calibscale.to_f64() }
+    let gain_scale = ALS_TARGET_CALIBSCALE.to_f64() / cs_denom
+    let itime = try { std.num.parse_f64(itime_raw.trim())? } catch { _ => 0.000650 }
+    let itime_denom = if itime < 0.000010 { 0.000010 } else { itime }
+    let time_scale = 0.000650 / itime_denom
+    let norm0 = visible * gain_scale * time_scale - cal.dark_offset
+    let normalized = if norm0 > 0.0 { norm0 } else { 0.0 }
+    let lux = if cal.ams_400_coeff > 0.0 {
+        normalized * (400.0 / cal.ams_400_coeff)
+    } else {
+        normalized
+    }
+    AlsReading {
+        lux,
+        raw_ch0: raw_both,
+        raw_ch1: raw_ir,
+        comp_both,
+        comp_ir,
+        ring_compensated: true,
+        supported: true,
+    }
+}
+
+pub struct AlsSensor {
+    pub dir: str,
+    pub cal: AlsCalibration,
+    pub supported: bool,
+}
+
+pub fn AlsSensor.open_and_configure(dir: str, alscal_path: str) -> AlsSensor needs { std.sys.Fs } {
+    let cal = match read_text_opt(alscal_path) {
+        .Some(raw) => match parse_idme_alscal(raw) {
+            .Some(c) => c,
+            .None => als_default_cal(),
+        },
+        .None => als_default_cal(),
+    }
+    let ch0_path = "${dir}/in_illuminance_both_raw"
+    let ok = try { std.sys.Fs.exists(ch0_path)? } catch { _ => false }
+    if ok {
+        let _ = try std.sys.write_text("${dir}/in_illuminance_calibscale", "${ALS_TARGET_CALIBSCALE}")
+        let _ = try std.sys.write_text("${dir}/in_illuminance_integration_time", ALS_TARGET_ITIME_SYSFS)
+    }
+    AlsSensor { dir: dir.clone(), cal, supported: ok }
+}
+
+pub fn AlsSensor.read(sensor: AlsSensor, ring_drive_sum: u32) -> AlsReading needs { std.sys.Fs } {
+    if !sensor.supported { return als_empty_reading() }
+    let raw_both_s = try { std.sys.Fs.read_text("${sensor.dir}/in_illuminance_both_raw")? } catch { _ => return als_empty_reading() }
+    let raw_ir_s = try { std.sys.Fs.read_text("${sensor.dir}/in_illuminance_ir_raw")? } catch { _ => return als_empty_reading() }
+    let raw_both = try { std.num.parse_f64(raw_both_s.trim())? } catch { _ => return als_empty_reading() }
+    let raw_ir = try { std.num.parse_f64(raw_ir_s.trim())? } catch { _ => return als_empty_reading() }
+    let cs_s = try { std.sys.Fs.read_text("${sensor.dir}/in_illuminance_calibscale")? } catch { _ => "1" }
+    let cs = try { std.num.parse_u64(cs_s.trim())?.to_u32() } catch { _ => 1u32 }
+    let itime_s = try { std.sys.Fs.read_text("${sensor.dir}/in_illuminance_integration_time")? } catch { _ => ALS_TARGET_ITIME_SYSFS }
+    compute_als_reading(raw_both, raw_ir, cs, itime_s.trim(), ring_drive_sum, sensor.cal)
+}

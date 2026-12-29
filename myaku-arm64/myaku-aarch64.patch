@@ -1,0 +1,789 @@
+diff --git a/compiler/llvm/runtime/export_frame.blood b/compiler/llvm/runtime/export_frame.blood
+index 2cb3ee3..6395e45 100644
+--- a/compiler/llvm/runtime/export_frame.blood
++++ b/compiler/llvm/runtime/export_frame.blood
+@@ -14,7 +14,7 @@ pub fn export_frame_mode(mode: RtMode) -> ExportFrameMode {
+ /// catch point, as a library's do, and its export globals must exist. A host with exports has frames of its own under
+ /// the same names and no catch point for tasks. // fork:fiber
+ pub fn has_task_catch(mode: RtMode, target: LlvmTarget) -> bool {
+-    target is LlvmTarget.X86_64Linux && (mode is RtMode.Program || mode is RtMode.Resident)
++    (target is LlvmTarget.X86_64Linux || target is LlvmTarget.Aarch64Linux) && (mode is RtMode.Program || mode is RtMode.Resident)
+ }
+ 
+ /// Whether a callback that C calls hides the catch point while it runs: C frames lie between the two, and a trap that
+diff --git a/compiler/llvm/runtime/task_words.blood b/compiler/llvm/runtime/task_words.blood
+index 137d960..f9d1dc1 100644
+--- a/compiler/llvm/runtime/task_words.blood
++++ b/compiler/llvm/runtime/task_words.blood
+@@ -10,8 +10,8 @@ namespace compiler;
+ /// Where the root block keeps the address: a word only Darwin uses. `std/rt/fiber.blood` reads it there.
+ pub const TASK_WORDS_ROOT: u64 = std.rt.ROOT_ULOCK_FP
+ 
+-/// Whether a runtime unit for `target` has the function. Stackful tasks run on x86-64 Linux only.
+-pub fn has_task_words(target: LlvmTarget) -> bool { target is LlvmTarget.X86_64Linux }
++/// Whether a runtime unit for `target` has the function. Stackful tasks run on x86-64 and aarch64 Linux.
++pub fn has_task_words(target: LlvmTarget) -> bool { target is LlvmTarget.X86_64Linux || target is LlvmTarget.Aarch64Linux }
+ 
+ /// A heap copy of the trap a task is handling: its code, then the text of [[EXPORT_ERR_BYTES]] at 16.
+ priv const TASK_TRAP_BYTES: u64 = 16 + EXPORT_ERR_BYTES
+diff --git a/compiler/llvm/runtime/tls_addr.blood b/compiler/llvm/runtime/tls_addr.blood
+index 5eca5f5..766dc92 100644
+--- a/compiler/llvm/runtime/tls_addr.blood
++++ b/compiler/llvm/runtime/tls_addr.blood
+@@ -25,19 +25,25 @@ namespace compiler;
+ /// The assembly of [[tls_addr_call]]: the variable's offset from the thread pointer, plus the thread
+ /// pointer. A linker turns the first instruction into a constant load when it links a program.
+ priv const TLS_ADDR_FRESH_X64: str = "call ptr asm \"movq $${1:c}@GOTTPOFF(%rip), $$0\\0Aaddq %fs:0, $$0\", \"=r,s,~{dirflag},~{fpsr},~{flags}\"(ptr "
++/// AArch64 equivalent of [[TLS_ADDR_FRESH_X64]]: initial-exec GOTTPREL offset (relaxed to movz/movk in static links)
++/// added to `tpidr_el0`, using AAPCS64 IP0 (`x16`) as scratch. Operand constraint `S` accepts symbolic globals on AArch64.
++priv const TLS_ADDR_FRESH_AARCH64: str = "call ptr asm \"adrp $$0, :gottprel:$${1:c}\\0Aldr $$0, [$$0, :gottprel_lo12:$${1:c}]\\0Amrs x16, tpidr_el0\\0Aadd $$0, x16, $$0\", \"=r,S,~{x16}\"(ptr "
+ 
+ /// Whether an image of `mode` for `target` reads thread-local addresses in the fresh form.
+-/// Tasks change threads on x86-64 Linux only. An image that is loaded into a running process keeps
++/// Tasks change threads on x86-64 and aarch64 Linux only. An image that is loaded into a running process keeps
+ /// the intrinsic: the fresh form needs space in the static thread-local block, which the loader may
+ /// not have left (see [[rt_tls_model]]).
+ pub fn tls_addr_fresh(mode: RtMode, target: LlvmTarget) -> bool {
+-    target is LlvmTarget.X86_64Linux && (mode is RtMode.Program || mode is RtMode.HostExport)
++    (target is LlvmTarget.X86_64Linux || target is LlvmTarget.Aarch64Linux) && (mode is RtMode.Program || mode is RtMode.HostExport)
+ }
+ 
+ /// The right-hand side of an instruction that yields the address of the thread-local `sym`
+ /// (with its `@`) on the thread that runs the instruction. Use the result before the next call.
+ pub fn tls_addr_call(mode: RtMode, target: LlvmTarget, sym: str) -> str {
+-    if tls_addr_fresh(mode, target) { "$TLS_ADDR_FRESH_X64$sym) nounwind memory(read)" }
++    if tls_addr_fresh(mode, target) {
++        let asm_ir = if target is LlvmTarget.Aarch64Linux { TLS_ADDR_FRESH_AARCH64 } else { TLS_ADDR_FRESH_X64 }
++        "$asm_ir$sym) nounwind memory(read)"
++    }
+     else { "call ptr @llvm.threadlocal.address.p0(ptr $sym)" }
+ }
+ 
+diff --git a/std/rt/fiber.blood b/std/rt/fiber.blood
+index 6ded9f3..084cc6d 100644
+--- a/std/rt/fiber.blood
++++ b/std/rt/fiber.blood
+@@ -268,19 +268,27 @@ pub fn fiber_supported() -> bool {
+     if seen != 0u64 { seen == 1u64 } else { fiber_supported_ask() }
+ }
+ 
++/// Whether the running host is AArch64 (`uname(2)` cached in `TLS_HOST_CPU`).
++@inline
++priv fn fiber_is_aarch64() -> bool { std.os.host_cpu() is std.os.CpuArch.Aarch64 }
++
+ @cold
+ @overflow(wrap)
+ priv fn fiber_supported_ask() -> bool {
+     // Counted and not seen in the answer: a fork that forgets the kept one is right and only slow.
+     let _ = rt_atomic_add_i64(fiber_shared(), FG_ASKED, 1i64)
+-    let machine = match std.os.host_arch_raw() { .Some(a) => a is .X86_64, .None => false }
++    let (machine, cpu_word) = match std.os.host_arch_raw() {
++        .Some(.X86_64) => (true, 1u64),
++        .Some(.Aarch64) => (true, 2u64),
++        _ => (false, 0u64),
++    }
+     let able = machine && fiber_code_make()
+     let (kept, won) = std.rt.atomic_cas_at<u64>(fiber_shared() + FG_SUPPORTED, 0u64, if able { 1u64 } else { 2u64 }, std.sync.Ordering.SeqCst, std.sync.Ordering.Relaxed)
+     if won && !able { if machine { fiber_code_refused_say() } else { fiber_unsupported_say() } }
+     // One answer for all: a thread that asked at the same moment may have been refused for want of memory alone.
+     let yes = if won { able } else { kept == 1u64 }
+     // The answer `std.os.host_cpu` keeps for each thread, so that this one does not ask the kernel again.
+-    if yes { set_host_cpu_word(1u64) }
++    if yes { set_host_cpu_word(cpu_word) }
+     yes
+ }
+ 
+@@ -299,7 +307,7 @@ priv fn fiber_supported_elsewhere() {
+ 
+ @cold
+ priv fn fiber_unsupported_say() {
+-    let (at, len, _) = rt_str_parts("blood: cheap tasks need Linux on x86-64; on this machine every task is a thread\n")
++    let (at, len, _) = rt_str_parts("blood: cheap tasks need Linux on x86-64 or aarch64; on this machine every task is a thread\n")
+     blood_rt_diag_write(at, len)
+ }
+ 
+@@ -414,6 +422,7 @@ priv shareable extern service FiberEndSys {
+ @cold
+ @overflow(wrap)
+ priv fn fiber_end_arm(g: u64, s: u64) {
++    if std.os.target_os() != 0u8 { return }
+     if false { fiber_thread_end(0u64) }
+     let state = g + FG_END_STATE
+     std.rt.mutex_lock_raw(g + FG_SPARE_LOCK)
+@@ -544,7 +553,10 @@ priv fn fiber_end_stack(s: u64, f: u64) {
+     let _ = std.rt.atomic_fetch_sub_at<u64>(g + FG_MAPPED_BY + class * 8u64, 1u64, std.sync.Ordering.Relaxed)
+ }
+ 
+-priv fn fiber_end_unmap(at: u64, bytes: u64) -> bool { provide { FiberStackSys } { FiberStackSys.munmap(at, bytes) } == 0i32 }
++priv fn fiber_end_unmap(at: u64, bytes: u64) -> bool {
++    if std.os.target_os() != 0u8 { return false }
++    provide { FiberStackSys } { FiberStackSys.munmap(at, bytes) } == 0i32
++}
+ 
+ /// A scheduler that a thread left when it ended, ready for another one; `0` if there is none.
+ @cold
+@@ -573,6 +585,7 @@ priv fn fiber_spare_take(g: u64) -> u64 {
+ @cold
+ @overflow(wrap)
+ priv fn fiber_sched_map() -> u64 {
++    if std.os.target_os() != 0u8 { return 0u64 }
+     let s = fiber_map(FS_BYTES)
+     fiber_check(s != 0u64)
+     if false { let _ = fiber_hook_entry(0u64, 0u64, 0u64, 0u64, 0u64); let _ = fiber_main_entry(0u64); let _ = fiber_deadlines_entry(0u64) }
+@@ -599,8 +612,12 @@ priv fn fiber_sched_map() -> u64 {
+ @cold
+ @overflow(wrap)
+ priv fn fiber_sched_adopt(s: u64) {
+-    // What `std.os.host_cpu` answers from: a scheduler's thread is on x86-64 and need not ask the kernel.
+-    set_host_cpu_word(1u64)
++    // What `std.os.host_cpu` answers from: cache `1` (x86-64) or `2` (aarch64) so this thread need not ask again.
++    match std.os.host_arch_raw() {
++        .Some(.Aarch64) => set_host_cpu_word(2u64),
++        .Some(.X86_64) => set_host_cpu_word(1u64),
++        _ => (),
++    }
+     fb_set(s + FS_ROOT, FB_ID, fiber_os_tid())
+     fb_set(s, DET_TLS_TASK_GEN, fiber_os_tid())
+     if fiber_env_has("BLOOD_TASKS_CHECK=1") {
+@@ -657,7 +674,10 @@ pub fn fiber_scope_open() {
+ /// Operation on the [[det_sched_dispatch]] hook: opens the scope of [[fiber_outside_wait]] on the calling thread, answers `1` if it did.
+ pub const FIBER_OP_OUTSIDE: u64 = 146u64;
+ 
+-priv fn fiber_process() -> u32 { provide { FiberEndSys } { FiberEndSys.getpid() }.to_u32() }
++priv fn fiber_process() -> u32 {
++    if std.os.target_os() != 0u8 { return 0u32 }
++    provide { FiberEndSys } { FiberEndSys.getpid() }.to_u32()
++}
+ 
+ /// Opens a scope for one wait of a thread that is in none, until [[fiber_outside_done]]. `false`, and none is open, inside a scope and
+ /// before the process has its first cheap task: then nobody can tell the thread anything. Through the hook, as a layer's
+@@ -807,7 +827,7 @@ priv fn fiber_own_swap(out: u64, next: u64) {
+     tls_set(TLS_PROF_FLUSHED_ALLOCS, tls_get(TLS_PROF_FLUSHED_ALLOCS) + next_allocs - allocs)
+     tls_set(TLS_PROF_FLUSHED_COPIES, tls_get(TLS_PROF_FLUSHED_COPIES) + next_copies - copies)
+     let code = rt_load_u64(root_at(ROOT_TASK_WORDS), 0u64)
+-    if code != 0u64 {
++    if std.os.target_os() == 0u8 && code != 0u64 {
+         let dropping = provide { FiberWordsSys } { FiberWordsSys.swap(code, out + FB_OWN, next + FB_OWN) }
+         if dropping != 0u64 { fb_set(out, FB_COPIES, copies | COPIES_DROPS) }
+     }
+@@ -1386,6 +1406,7 @@ priv fn fiber_deadlines_start(s: u64) { fiber_deadlines_on(s, fiber_stack_take(s
+ @cold
+ @overflow(wrap)
+ priv fn fiber_deadlines_on(s: u64, f: u64) {
++    if std.os.target_os() != 0u8 { return }
+     // It counts as on the list of tasks to look at and never gets a place there ([[fiber_ran_first]]), but its end takes it
+     // off: with the neighbours of the stack's last task, that would write into two stacks of others.
+     fb_set(f, FB_LNEXT, 0u64)
+@@ -1413,6 +1434,7 @@ priv fn fiber_deadlines_on(s: u64, f: u64) {
+ @c_fn("blood_rt_fiber_deadlines")
+ @overflow(wrap)
+ pub fn fiber_deadlines_entry(f: u64) -> u64 {
++    if std.os.target_os() != 0u8 { return 0u64 }
+     if f == 0u64 { return 0u64 }
+     let s = fb_get(f, FB_SCHED)
+     fiber_ended_give(s)
+@@ -1527,6 +1549,7 @@ priv const FG_WATCH_LINE: u64 = 3520u64;
+ @cold
+ @overflow(wrap)
+ priv fn fiber_watch_start(g: u64) {
++    if std.os.target_os() != 0u8 { return }
+     let (_, won) = std.rt.atomic_cas_at<u64>(g + FG_WATCH, 0u64, 1u64, std.sync.Ordering.SeqCst, std.sync.Ordering.Relaxed)
+     if !won { return }
+     if false { let _ = fiber_watch_entry(0u64) }
+@@ -1553,7 +1576,11 @@ priv fn fiber_watch_start(g: u64) {
+ pub fn fiber_watch_entry(g: u64) -> u64 {
+     if g == 0u64 { return 0u64 }
+     provide { ThreadSys } { ThreadSys.thread_init() }
+-    set_host_cpu_word(1u64)
++    match std.os.host_arch_raw() {
++        .Some(.Aarch64) => set_host_cpu_word(2u64),
++        .Some(.X86_64) => set_host_cpu_word(1u64),
++        _ => (),
++    }
+     // A word nobody changes, so nothing ends the loop. Whoever wants a list of tasks written ends a sleep.
+     let wait_ns = FIBER_WATCH_NS
+     while rt_atomic_load_u64(g, FG_WATCH) == 1u64 {
+@@ -1632,6 +1659,7 @@ priv shareable extern service FiberIdleSys {
+ /// `FB_SCHED` names then. No thread-local word is touched here: see the head of this file.
+ @overflow(wrap)
+ priv fn fiber_switch(s: u64, cur: u64) {
++    if std.os.target_os() != 0u8 { return }
+     let delay = fb_get(s, FS_DELAY)
+     if delay != 0u64 { fiber_linger(s, cur, delay) }
+     provide { FiberSys } { FiberSys.switch_to(fb_get(s, FS_CODE), cur + FB_SP, fb_get(fb_get(s, FS_IDLE_TASK), FB_SP)) }
+@@ -1658,6 +1686,7 @@ priv const FIBER_HOLD_MOST: u64 = 2_000u64;
+ @c_fn("blood_rt_fiber_idle")
+ @overflow(wrap)
+ pub fn fiber_idle_entry(own: u64) -> u64 {
++    if std.os.target_os() != 0u8 { return 0u64 }
+     if own == 0u64 { return 0u64 }
+     let s = fb_get(own, FB_SCHED)
+     while fb_get(own, FB_SCHED) == s {
+@@ -1991,6 +2020,7 @@ pub fn fiber_hook_entry(op: u64, s: u64, a0: u64, a1: u64, a2: u64) -> u64 {
+ @c_fn("blood_rt_fiber_main")
+ @overflow(wrap)
+ pub fn fiber_main_entry(f: u64) -> u64 {
++    if std.os.target_os() != 0u8 { return 0u64 }
+     if f == 0u64 { return 0u64 }
+     let s = fb_get(f, FB_SCHED)
+     fiber_ended_give(s)
+@@ -2030,18 +2060,18 @@ priv fn fiber_main_end(f: u64) {
+     fiber_switch(s, f)
+ }
+ 
+-/// The id of the task at `f`: the page its block is on (35 bits, as a process has addresses below 2^47), then `FB_GEN`, 27
+-/// bits of how many tasks ended on that stack. A block ends where its page does, so the page names it. The two bits left
+-/// are the caller's (`TASK_ID_SCHED_MASK`).
++/// The id of the task at `f`: the page its block is on (36 bits, covering both 47-bit x86-64 and 48-bit aarch64 Linux
++/// user addresses below 2^48), then `FB_GEN`, 26 bits of how many tasks ended on that stack. A block ends where its
++/// page does, so the page names it. The top two bits (62..63) are the caller's (`TASK_ID_SCHED_MASK`).
+ @inline
+ @overflow(wrap)
+ priv fn fiber_id(f: u64) -> u64 {
+-    (f >> 12u64) | (std.rt.atomic_load_at<u32>(f + FB_GEN, std.sync.Ordering.Relaxed).to_u64() << 35u64)
++    (f >> 12u64) | (std.rt.atomic_load_at<u32>(f + FB_GEN, std.sync.Ordering.Relaxed).to_u64() << 36u64)
+ }
+ /// The task block an id names.
+ @inline
+ @overflow(wrap)
+-priv fn fiber_id_block(id: u64) -> u64 { ((id & 0x7_FFFF_FFFFu64) << 12u64) + FIBER_PAGE - FIBER_BLOCK }
++priv fn fiber_id_block(id: u64) -> u64 { ((id & 0xF_FFFF_FFFFu64) << 12u64) + FIBER_PAGE - FIBER_BLOCK }
+ /// Whether `at` is where a task's block can start.
+ @inline
+ @overflow(wrap)
+@@ -2049,7 +2079,7 @@ priv fn fiber_block_may_start(at: u64) -> bool { (at & (FIBER_PAGE - 1u64)) == F
+ 
+ /// Tasks a stack has before no id is left for another: the last one an id can have is one less. So an id never comes
+ /// back, and a handle that is kept never waits for a later task.
+-priv const FIBER_GEN_MOST: u64 = 0x7FF_FFFFu64;
++priv const FIBER_GEN_MOST: u64 = 0x3FF_FFFFu64;
+ /// Stacks that were retired, for tests.
+ pub const FG_RETIRED: u64 = 6912u64;
+ 
+@@ -2211,7 +2241,7 @@ priv fn fiber_fork_far_on(job: u64, kib: u64, spread: bool) {
+ @overflow(wrap)
+ pub fn fiber_join_id(id: u64) {
+     let f = fiber_id_block(id)
+-    let want = (id >> 35u64) & FIBER_GEN_MOST
++    let want = (id >> 36u64) & FIBER_GEN_MOST
+     loop {
+         let gen = std.rt.atomic_load_at<u32>(f + FB_GEN, std.sync.Ordering.Acquire)
+         if gen.to_u64() != want { break }
+diff --git a/std/rt/fiber_cancel_tests.blood b/std/rt/fiber_cancel_tests.blood
+index 1a7425a..e98b154 100644
+--- a/std/rt/fiber_cancel_tests.blood
++++ b/std/rt/fiber_cancel_tests.blood
+@@ -254,7 +254,8 @@ priv fn wait_signal(tid: std.sync.Atomic<u64>, limit: Option<u64>) -> (End, Opti
+     try {
+         let w = std.sys.Signals.open([.Usr1])?
+         defer { w.close() catch { _ => () } }
+-        tid.store(provide { ThreadSignal } { ThreadSignal.gettid(186).to_u64() }, .Release)
++        let nr_gettid: i64 = if std.os.host_cpu() is std.os.CpuArch.Aarch64 { 178 } else { 186 }
++        tid.store(provide { ThreadSignal } { ThreadSignal.gettid(nr_gettid).to_u64() }, .Release)
+         let r = try std.sys.Signals.wait(w, limit)
+         match r { .Ok(sig) => (End.Ready, sig), .Err(e) => (ended(e), .None) }
+     } catch { _ => (End.Failed, .None) }
+@@ -276,7 +277,8 @@ test "a wait for a signal parks its task: others run, and a signal, a time limit
+                 let t0 = std.rt.monotonic_ns()
+                 if round == 0 {
+                     let pid = std.sys.Process.pid().to_i64()
+-                    let _ = provide { ThreadSignal } { ThreadSignal.tgkill(234, pid, tid.load(.Acquire).to_i64(), std.os.SIGUSR1.to_i64()) }
++                    let nr_tgkill: i64 = if std.os.host_cpu() is std.os.CpuArch.Aarch64 { 131 } else { 234 }
++                    let _ = provide { ThreadSignal } { ThreadSignal.tgkill(nr_tgkill, pid, tid.load(.Acquire).to_i64(), std.os.SIGUSR1.to_i64()) }
+                 }
+                 if round == 2 { std.tasks.scope_token().cancel() }
+                 (t.join_ok(), ticks, std.rt.monotonic_ns() - t0)
+diff --git a/std/rt/fiber_io.blood b/std/rt/fiber_io.blood
+index 1387dfd..66af0d9 100644
+--- a/std/rt/fiber_io.blood
++++ b/std/rt/fiber_io.blood
+@@ -56,8 +56,17 @@ pub const FIBER_OP_UNLINK_FD: u64 = 47u64;
+ // Scheduler words, 512 to 559.
+ /// The process's epoll set plus one, once this scheduler has the page to use it with: at its first wait on a descriptor.
+ priv const FS_EPOLL: u64 = 512u64;
+-/// A page: a batch of 256 events of 12 bytes, then the words below.
++/// A page: a batch of 256 events of 12 bytes (x86-64) or 192 events of 16 bytes (aarch64), then the words below.
+ priv const FS_EVENTS: u64 = 536u64;
++
++@inline
++priv fn fiber_ev_bytes() -> u64 { if fiber_is_aarch64() { 16u64 } else { 12u64 } }
++
++@inline
++priv fn fiber_ev_data_off() -> u64 { if fiber_is_aarch64() { 8u64 } else { 4u64 } }
++
++@inline
++priv fn fiber_ev_max() -> i32 { if fiber_is_aarch64() { 192i32 } else { 256i32 } }
+ /// Accepts made here, for [[fiber_accept_tick]].
+ priv const FS_ACCEPTS: u64 = 552u64;
+ /// When the sleep of a poller ends at the latest: [[FIBER_FOREVER]] if nothing ends it, or while that is not known yet.
+@@ -220,6 +229,7 @@ priv fn fiber_io_stale(g: u64) -> bool {
+ /// before this, the next poller finds the `eventfd` set and wakes once for nothing.
+ @overflow(wrap)
+ priv fn fiber_io_kick(_s: u64) {
++    if std.os.target_os() != 0u8 { return }
+     let _ = provide { FiberIoSys } { FiberIoSys.write(((rt_atomic_load_u64(fiber_shared(), FG_SET) >> 32u64) - 1u64).to_i32(), root_at(ROOT_FIBER_ONE), 8u64) }
+ }
+ 
+@@ -289,6 +299,7 @@ priv fn fiber_io_watch_page(g: u64) -> u64 {
+ @cold
+ @overflow(wrap)
+ priv fn fiber_io_make(page: u64) -> i32 {
++    if std.os.target_os() != 0u8 { return std.os.ENOSYS }
+     let g = fiber_shared()
+     if rt_atomic_load_u64(g, FG_SET) != 0u64 { return 0i32 }
+     let ep = try { provide { FiberIoSys } { FiberIoSys.epoll_create1(0x80000i32)? } } catch { std.os.Errno { code } => return code }
+@@ -310,17 +321,21 @@ priv fn fiber_io_make(page: u64) -> i32 {
+ }
+ 
+ @cold
+-priv fn fiber_io_close(fd: i32) { let _ = provide { FiberIoSys } { FiberIoSys.close(fd) } }
++priv fn fiber_io_close(fd: i32) {
++    if std.os.target_os() != 0u8 { return }
++    let _ = provide { FiberIoSys } { FiberIoSys.close(fd) }
++}
+ 
+ /// One `epoll_ctl` on the set, with `page` for the call; answers the `errno`.
+ priv fn fiber_io_ctl(page: u64, op: i32, fd: u64, events: u64, data: u64) -> i32 { fiber_io_ctl_on(page, fiber_io_set(), op, fd, events, data) }
+ 
+ @overflow(wrap)
+ priv fn fiber_io_ctl_on(page: u64, ep: i32, op: i32, fd: u64, events: u64, data: u64) -> i32 {
+-    // `struct epoll_event` is packed on x86-64: u32 events, u64 data.
++    if std.os.target_os() != 0u8 { return std.os.ENOSYS }
++    // `struct epoll_event` is packed (12 B, data at +4) on x86-64, and naturally aligned (16 B, data at +8) on aarch64.
+     let at = page + EVENTS_ARM
+     fb_set(at, 0u64, events)
+-    fb_set(at, 4u64, data)
++    fb_set(at, fiber_ev_data_off(), data)
+     let _ = std.rt.atomic_fetch_add_at<u64>(fiber_shared() + FG_FD_CTLS, 1u64, std.sync.Ordering.Relaxed)
+     if data != FIBER_FOREVER && fiber_io_refuses(FIBER_REFUSE_WATCH) { return std.os.ENOSPC }
+     try {
+@@ -366,6 +381,7 @@ priv fn fiber_fd_part(slot: u64, bytes: u64) -> u64 {
+ 
+ @cold
+ priv fn fiber_fd_part_new(slot: u64, bytes: u64) -> u64 {
++    if std.os.target_os() != 0u8 { return 0u64 }
+     let at = fiber_map(bytes)
+     fiber_check(at != 0u64)
+     let (other, won) = std.rt.atomic_cas_at<u64>(slot, 0u64, at, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+@@ -674,6 +690,7 @@ priv fn fiber_fd_prove(page: u64, fd: u64, e: u64) {
+ /// What `fd` is ready for now, of `want`, a failure and "not open".
+ @overflow(wrap)
+ priv fn fiber_fd_peek(s: u64, fd: u64, want: u64) -> u64 {
++    if std.os.target_os() != 0u8 { return 0u64 }
+     // `struct pollfd`: i32 fd, i16 events, i16 revents.
+     let at = fb_get(s, FS_EVENTS) + EVENTS_PEEK
+     fb_set(at, 0u64, fd | (want << 32u64))
+@@ -924,7 +941,8 @@ priv fn fiber_fd_tell(s: u64, at: u64) {
+ /// down, the last part of each one would be spent looking again and again.
+ @overflow(wrap)
+ priv fn fiber_io_collect(at: u64, ep: i32, block: bool, wait_ns: u64) -> i64 {
+-    let max = 256i32
++    if std.os.target_os() != 0u8 { return 0i64 }
++    let max = fiber_ev_max()
+     if !block { return provide { FiberIoSys } { FiberIoSys.epoll_wait(ep, at, max, 0i32).to_i64() } }
+     if wait_ns == 0u64 { return provide { FiberIoSys } { FiberIoSys.epoll_wait(ep, at, max, -1i32).to_i64() } }
+     let g = fiber_shared()
+@@ -954,6 +972,7 @@ priv fn fiber_io_poll(s: u64, block: bool, wait_ns: u64) {
+ /// [[fiber_io_poll]] with the batch in `page`; `s` is `0` on the watch thread.
+ @overflow(wrap)
+ priv fn fiber_io_look(s: u64, page: u64, block: bool, wait_ns: u64) {
++    if std.os.target_os() != 0u8 { return }
+     let g = fiber_shared()
+     // Not known before the look at the list and told after it, for [[fiber_fd_doubts_kept]].
+     let tells = block && s != 0u64
+@@ -964,17 +983,19 @@ priv fn fiber_io_look(s: u64, page: u64, block: bool, wait_ns: u64) {
+     let n = if got < 0i64 { 0u64 } else { got.to_u64() }
+     std.rt.atomic_store_at<u64>(g + FG_POLLED_AT, std.rt.monotonic_ns(), std.sync.Ordering.SeqCst)
+     if s == 0u64 { let _ = std.rt.atomic_fetch_add_at<u64>(g + FG_WATCH_LOOKS, 1u64, std.sync.Ordering.Relaxed) }
++    let ev_bytes = fiber_ev_bytes()
++    let ev_data_off = fiber_ev_data_off()
+     if block {
+         // Before the place is free: a wake that comes after that is meant for the next one.
+         for i in 0u64..n {
+-            if fb_get(page, i * 12u64 + 4u64) == FIBER_FOREVER { let _ = provide { FiberIoSys } { FiberIoSys.read(((rt_atomic_load_u64(g, FG_SET) >> 32u64) - 1u64).to_i32(), page + EVENTS_WAKE, 8u64) } }
++            if fb_get(page, i * ev_bytes + ev_data_off) == FIBER_FOREVER { let _ = provide { FiberIoSys } { FiberIoSys.read(((rt_atomic_load_u64(g, FG_SET) >> 32u64) - 1u64).to_i32(), page + EVENTS_WAKE, 8u64) } }
+         }
+         fiber_poller_leave(g)
+     }
+     let i = 0u64
+     while i < n {
+-        let ev = fb_get(page, i * 12u64) & 0xFFFF_FFFFu64
+-        let data = fb_get(page, i * 12u64 + 4u64)
++        let ev = fb_get(page, i * ev_bytes) & 0xFFFF_FFFFu64
++        let data = fb_get(page, i * ev_bytes + ev_data_off)
+         i += 1u64
+         if data == FIBER_FOREVER { continue }
+         let e = fiber_fd_entry(data & 0xFFFF_FFFFu64)
+diff --git a/std/rt/fiber_layout_tests.blood b/std/rt/fiber_layout_tests.blood
+index 8c44fc0..8864b1b 100644
+--- a/std/rt/fiber_layout_tests.blood
++++ b/std/rt/fiber_layout_tests.blood
+@@ -94,7 +94,7 @@ test "an id names the block and the count of any task a stack can have" {
+         let id = fiber_id(f)
+         // Nothing of it in the two bits `std.tasks` marks a task's kind with.
+         assert (id & TASK_ID_SCHED_MASK) == 0u64
+-        assert fiber_id_block(id) == f && (id >> 35u64) == gen
++        assert fiber_id_block(id) == f && (id >> 36u64) == gen
+     }
+     // The highest address a process has.
+     let top = 0x7FFF_FFFF_F000u64 + FIBER_PAGE - FIBER_BLOCK
+@@ -121,7 +121,7 @@ test "a stack is retired when its last id is used, and a handle that is kept mat
+         fiber_seed_next(1u64)
+         let before = rt_atomic_load_u64(fiber_shared(), FG_RETIRED)
+         let (id, f) = ended_task(FIBER_GEN_MOST - 1u64)
+-        assert fiber_id_block(id) == f && (id >> 35u64) == FIBER_GEN_MOST - 1u64
++        assert fiber_id_block(id) == f && (id >> 36u64) == FIBER_GEN_MOST - 1u64
+         assert rt_atomic_load_u64(fiber_shared(), FG_RETIRED) == before + 1u64
+         scope {
+             // As many as the lists would hand out again.
+@@ -189,7 +189,7 @@ test "a join tells two tasks of a stack apart whose counts differ in one bit, wh
+         std.tasks.fiber_seed(1u64)
+         std.tasks.clock_pause()
+         let (id, f) = ended_task(5u64)
+-        assert (id >> 35u64) == 5u64
++        assert (id >> 36u64) == 5u64
+         let over = std.sync.Atomic.new<u64>(0u64)
+         scope {
+             for bit in 0u64..27u64 {
+diff --git a/std/rt/fiber_room.blood b/std/rt/fiber_room.blood
+index d13fae9..79d785b 100644
+--- a/std/rt/fiber_room.blood
++++ b/std/rt/fiber_room.blood
+@@ -68,6 +68,7 @@ priv fn fiber_room_look(g: u64) {
+ @cold
+ @overflow(wrap)
+ priv fn fiber_room_make(want: u64) {
++    if std.os.target_os() != 0u8 { return }
+     for fd in 0i32..3i32 {
+         let left = loop (to: u64 = want) {
+             if to < FIBER_ROOM_LEAST { return }
+diff --git a/std/rt/fiber_sched.blood b/std/rt/fiber_sched.blood
+index 4b2f7b8..963f1cc 100644
+--- a/std/rt/fiber_sched.blood
++++ b/std/rt/fiber_sched.blood
+@@ -320,6 +320,7 @@ priv fn fiber_workers_unmask() -> Option<std.sys.SigSet> {
+ @cold
+ @overflow(wrap)
+ priv fn fiber_worker_spawn(s: u64) -> bool {
++    if std.os.target_os() != 0u8 { return false }
+     let storage = rt_alloc(THREAD_ATTR_BYTES)
+     if storage == 0u64 { return false }
+     let attr = thread_ptr(storage)
+diff --git a/std/rt/fiber_stack.blood b/std/rt/fiber_stack.blood
+index 3786fa5..77f074a 100644
+--- a/std/rt/fiber_stack.blood
++++ b/std/rt/fiber_stack.blood
+@@ -38,6 +38,7 @@ priv shareable extern service FiberStackSys {
+     fn close(fd: i32) -> i32 = "close";
+     fn say(fd: i32, format: str, ...v: u64) -> i32 = "dprintf";
+     fn sigaction(signal: i32, new: u64, old: u64) -> i32 = "sigaction";
++    fn clear_cache(start: u64, end: u64) = "__clear_cache";
+     @c_symbol("blood_rt_fiber_fault") fn fault() -> std.ffi.CFn<u64>;
+ }
+ 
+@@ -178,27 +179,56 @@ priv const FIBER_RING: u64 = 1_048_576u64;
+ 
+ @overflow(wrap)
+ priv fn fiber_map(bytes: u64) -> u64 {
++    if std.os.target_os() != 0u8 { return 0u64 }
+     // PROT_READ | PROT_WRITE; MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE.
+     let at = provide { FiberStackSys } { FiberStackSys.mmap(0u64, bytes, 3i32, 0x4022i32, -1i32, 0u64) }
+     if at > 0xFFFF_FFFF_FFFF_F000u64 { 0u64 } else { at }
+ }
+ 
+ /// Writes the stack switch and the first-run stub into a page and makes it executable.
+-/// `switch(save_sp, load_sp)`: push rbp rbx r12-r15, save mxcsr and the x87 control word, store
+-/// rsp, load rsp, restore, ret. The stub at +56 is `mov rdi, r12; call r13; ud2`. `0` if the host lets no page that was
+-/// written become machine code.
++/// On x86-64: `switch(save_sp, load_sp)` saves rbp rbx r12-r15, mxcsr, x87 cw; stub at +56 is `mov rdi, r12; call r13; ud2`.
++/// On aarch64 (AAPCS64): `x0 = &save_sp` (pointer), `x1 = load_sp` (value); saves x19-x30, d8-d15, fpcr/fpsr (176-byte frame,
++/// 16-byte aligned; conditionally restores fpcr/fpsr to avoid Cortex-A53 pipeline flushes when unchanged); stub at +152 (0x98)
++/// is `mov x0, x19; blr x20; brk #0`, followed by `__clear_cache` before `mprotect(PROT_READ|PROT_EXEC)`.
++/// Answers `0` if the host denies executable pages.
+ @overflow(wrap)
+ priv fn fiber_code_page() -> u64 {
++    if std.os.target_os() != 0u8 { return 0u64 }
+     let at = fiber_map(FIBER_PAGE)
+     fiber_check(at != 0u64)
+-    fb_set(at, 0u64, 0x5641554154415355u64)
+-    fb_set(at, 8u64, 0xAE0F08EC83485741u64)
+-    fb_set(at, 16u64, 0x894804247CD9241Cu64)
+-    fb_set(at, 24u64, 0x2414AE0FF4894827u64)
+-    fb_set(at, 32u64, 0x08C4834804246CD9u64)
+-    fb_set(at, 40u64, 0x5C415D415E415F41u64)
+-    fb_set(at, 48u64, 0x9090909090C35D5Bu64)
+-    fb_set(at, 56u64, 0x0B0FD5FF41E7894Cu64)
++    if fiber_is_aarch64() {
++        fb_set(at, 0u64, 0xa90053f3d102c3ffu64)
++        fb_set(at, 8u64, 0xa90263f7a9015bf5u64)
++        fb_set(at, 16u64, 0xa90473fba9036bf9u64)
++        fb_set(at, 24u64, 0x6d0627e8a9057bfdu64)
++        fb_set(at, 32u64, 0x6d0837ec6d072feau64)
++        fb_set(at, 40u64, 0xd53b44096d093feeu64)
++        fb_set(at, 48u64, 0xa90a2be9d53b442au64)
++        fb_set(at, 56u64, 0xf9000009910003e9u64)
++        fb_set(at, 64u64, 0xa94a2be99100003fu64)
++        fb_set(at, 72u64, 0xeb0b013fd53b440bu64)
++        fb_set(at, 80u64, 0xd51b440954000040u64)
++        fb_set(at, 88u64, 0xeb0b015fd53b442bu64)
++        fb_set(at, 96u64, 0xd51b442a54000040u64)
++        fb_set(at, 104u64, 0x6d4837ec6d493feeu64)
++        fb_set(at, 112u64, 0x6d4627e86d472feau64)
++        fb_set(at, 120u64, 0xa94473fba9457bfdu64)
++        fb_set(at, 128u64, 0xa94263f7a9436bf9u64)
++        fb_set(at, 136u64, 0xa94053f3a9415bf5u64)
++        fb_set(at, 144u64, 0xd65f03c09102c3ffu64)
++        fb_set(at, 152u64, 0xd63f0280aa1303e0u64)
++        fb_set(at, 160u64, 0x00000000d4200000u64)
++        provide { FiberStackSys } { FiberStackSys.clear_cache(at, at + 164u64) }
++    } else {
++        fb_set(at, 0u64, 0x5641554154415355u64)
++        fb_set(at, 8u64, 0xAE0F08EC83485741u64)
++        fb_set(at, 16u64, 0x894804247CD9241Cu64)
++        fb_set(at, 24u64, 0x2414AE0FF4894827u64)
++        fb_set(at, 32u64, 0x08C4834804246CD9u64)
++        fb_set(at, 40u64, 0x5C415D415E415F41u64)
++        fb_set(at, 48u64, 0x9090909090C35D5Bu64)
++        fb_set(at, 56u64, 0x0B0FD5FF41E7894Cu64)
++    }
+     if provide { FiberStackSys } { FiberStackSys.mprotect(at, FIBER_PAGE, 5i32) } == 0i32 { return at }
+     fiber_end_unmap(at, FIBER_PAGE)
+     0u64
+@@ -221,6 +251,7 @@ priv fn fiber_code_make() -> bool {
+ /// own stack is in use.
+ @overflow(wrap)
+ priv fn fiber_stack_init(s: u64) {
++    if std.os.target_os() != 0u8 { return }
+     // Made already by whoever asked [[fiber_supported]], and all but tests did.
+     fiber_check(fiber_code_make())
+     fb_set(s, FS_CODE, rt_atomic_load_u64(fiber_shared(), FG_CODE))
+@@ -254,6 +285,16 @@ priv fn fiber_switch_code(s: u64) -> u64 {
+ /// return to. Answers the stack pointer to switch to.
+ @overflow(wrap)
+ priv fn fiber_stack_frame(s: u64, top: u64, main: u64, f: u64) -> u64 {
++    if fiber_is_aarch64() {
++        // 176-byte AAPCS64 frame: x19..x30, d8..d15, fpcr, fpsr. After `add sp, sp, #176; ret`,
++        // `sp == top` (16-byte aligned) and `fiber_entry_stub` at +152 calls `main(f)`.
++        let sp = top - 176u64
++        for i in 0u64..22u64 { fb_set(sp, i * 8u64, 0u64) }
++        fb_set(sp, 0u64, f)
++        fb_set(sp, 8u64, main)
++        fb_set(sp, 88u64, fb_get(s, FS_CODE) + 152u64)
++        return sp
++    }
+     // Control words, r15 r14 r13 r12 rbx rbp, return address. After it, rsp is `sp + 64`, which the
+     // stub's `call` needs 16-byte aligned.
+     let sp = top - 80u64
+@@ -528,6 +569,7 @@ priv fn fiber_stack_base(f: u64) -> u64 { f + FIBER_BLOCK - fiber_class_bytes(fi
+ /// Gives the pages of the stack of `f` below the one that holds `from` back to the kernel.
+ @overflow(wrap)
+ priv fn fiber_stack_trim(f: u64, from: u64) {
++    if std.os.target_os() != 0u8 { return }
+     let low = fiber_stack_base(f) + FIBER_PAGE
+     let high = from & ~(FIBER_PAGE - 1u64)
+     // MADV_DONTNEED. Refused for locked memory, which then stays.
+@@ -548,6 +590,7 @@ priv fn fiber_stack_new(s: u64, class: u64) -> u64 {
+ @cold
+ @overflow(wrap)
+ priv fn fiber_stack_map(s: u64, class: u64) -> u64 {
++    if std.os.target_os() != 0u8 { return 0u64 }
+     let g = fiber_shared()
+     if std.rt.atomic_load_at<u32>(g + FG_FAULT, std.sync.Ordering.Relaxed) == 0u32 { fiber_fault_install() }
+     let _ = fiber_stacks_room_most()
+@@ -587,6 +630,7 @@ priv fn fiber_stack_map(s: u64, class: u64) -> u64 {
+ /// `vm.max_map_count` no longer limits how many tasks there are.
+ @overflow(wrap)
+ priv fn fiber_guard_set(at: u64) -> bool {
++    if std.os.target_os() != 0u8 { return false }
+     let how = fiber_shared() + FG_GUARD
+     let known = std.rt.atomic_load_at<u32>(how, std.sync.Ordering.Relaxed)
+     provide { FiberStackSys } {
+@@ -608,6 +652,7 @@ priv fn no_room_for_another_task(ok: bool) requires ok {}
+ @cold
+ @overflow(wrap)
+ priv fn fiber_stack_none_left() {
++    if std.os.target_os() != 0u8 { return }
+     let maps = fiber_map_limit()
+     provide { FiberStackSys } {
+         let _ = FiberStackSys.say(2i32, "blood: no stack for another task: %llu are mapped. ", fiber_stacks_mapped())
+@@ -630,6 +675,7 @@ priv fn fiber_stacks_room_most() -> u64 {
+ @cold
+ @overflow(wrap)
+ priv fn fiber_stacks_room_read() -> u64 {
++    if std.os.target_os() != 0u8 { return 0u64 }
+     let g = fiber_shared()
+     if rt_atomic_load_u64(g, FG_MAPS_TEST) == 0u64 {
+         std.rt.atomic_store_at<u64>(g + FG_MAPS_TEST, fiber_env_number("BLOOD_FIBER_TEST_MAPS="), std.sync.Ordering.SeqCst)
+@@ -724,6 +770,7 @@ priv fn fiber_stacks_room_here(s: u64) -> u64 {
+ @cold
+ @overflow(wrap)
+ pub fn fiber_map_limit() -> u64 {
++    if std.os.target_os() != 0u8 { return 0u64 }
+     let forced = rt_atomic_load_u64(fiber_shared(), FG_MAPS_TEST)
+     if forced != 0u64 { return forced }
+     let word: u64 = 0u64
+@@ -754,6 +801,7 @@ pub fn fiber_stacks_mapped() -> u64 { rt_atomic_load_u64(fiber_shared(), FG_MAPP
+ @cold
+ @overflow(wrap)
+ priv fn fiber_fault_install() {
++    if std.os.target_os() != 0u8 { return }
+     let g = fiber_shared()
+     if std.rt.atomic_swap_at<u32>(g + FG_FAULT, 1u32, std.sync.Ordering.SeqCst) != 0u32 { return }
+     if false { let _ = provide { FiberFaultSys } { fiber_fault_entry(0i32, 0u64) } }
+@@ -770,6 +818,7 @@ priv fn fiber_fault_install() {
+ @c_fn("blood_rt_fiber_fault", signal_safe: true)
+ @overflow(wrap)
+ pub fn fiber_fault_entry(_signal: i32, info: u64) needs { FiberFaultSys } {
++    if std.os.target_os() != 0u8 { return }
+     if info == 0u64 { return }
+     let at = rt_load_u64(info, 16u64)
+     let s = rt_load_u64(rt_tls_addr<RtTls>(), TLS_DET_SCHED)
+@@ -902,6 +951,7 @@ priv fn fiber_pool_cool(class: u64, before: u64) -> (bool, u64) {
+ /// Answers how long until there is more to do, `0` for never.
+ @overflow(wrap)
+ priv fn fiber_pool_shrink(s: u64) -> u64 {
++    if std.os.target_os() != 0u8 { return 0u64 }
+     let unused = fiber_unused_ns()
+     let now = std.rt.monotonic_ns()
+     let before = now.saturating_sub(unused)
+diff --git a/std/rt/fiber_stamp.blood b/std/rt/fiber_stamp.blood
+index 8473cf6..5ae7034 100644
+--- a/std/rt/fiber_stamp.blood
++++ b/std/rt/fiber_stamp.blood
+@@ -19,6 +19,7 @@ priv const STAMP_NAME: u64 = 0x646f_6f6c_42u64;
+ /// program that may have a stamp of its own, so code outside the program's mapping answers `0`.
+ @cold
+ pub fn fiber_reload_stamp() -> u64 {
++    if std.os.target_os() != 0u8 { return 0u64 }
+     let (table, entry, count, shift) = fiber_stamp_headers()
+     fiber_stamp_in(table, entry, count, shift, provide { FiberSys } { FiberSys.hook() }.raw())
+ }
+diff --git a/std/rt/io.blood b/std/rt/io.blood
+index fa12d3d..746cb7b 100644
+--- a/std/rt/io.blood
++++ b/std/rt/io.blood
+@@ -98,9 +98,13 @@ priv struct StreamVec { at: u64, len: u64 } // fork:fiber
+ priv fn stream_vec_addr(v: StreamVec) -> u64 = @intrinsic("atomic_addr"); // fork:fiber
+ priv fn stream_bytes_addr(b: [u8]) -> u64 = @intrinsic("rt_slice_ptr"); // fork:fiber
+ 
+-// Numbers of x86-64, the one architecture that has stackful tasks. // fork:fiber
+-priv const SYS_PREADV2: i64 = 327i64; // fork:fiber
+-priv const SYS_PWRITEV2: i64 = 328i64; // fork:fiber
++// Architecture-specific `preadv2` / `pwritev2` syscall numbers (x86-64: 327/328, aarch64: 286/287). // fork:fiber
++priv const SYS_PREADV2_X64: i64 = 327i64; // fork:fiber
++priv const SYS_PWRITEV2_X64: i64 = 328i64; // fork:fiber
++priv const SYS_PREADV2_AARCH64: i64 = 286i64; // fork:fiber
++priv const SYS_PWRITEV2_AARCH64: i64 = 287i64; // fork:fiber
++priv fn sys_preadv2_nr() -> i64 { if fiber_is_aarch64() { SYS_PREADV2_AARCH64 } else { SYS_PREADV2_X64 } } // fork:fiber
++priv fn sys_pwritev2_nr() -> i64 { if fiber_is_aarch64() { SYS_PWRITEV2_AARCH64 } else { SYS_PWRITEV2_X64 } } // fork:fiber
+ priv const RWF_NOWAIT: i64 = 8i64; // fork:fiber
+ priv const STREAM_CANCELLED: i32 = 125i32; // fork:fiber
+ 
+@@ -161,6 +165,7 @@ priv fn stream_once(nr: i64, fd: i32, at: u64, len: u64) -> i64 { // fork:fiber
+ priv fn stream_write_helped(fd: i32, at: u64, len: u64) -> i64 { // fork:fiber
+     if std.os.target_os() != 0u8 { return -std.os.ENOTSUP.to_i64() } // fork:fiber
+     fiber_blocking_as(BLOCK_LOG, || -> i64 { // fork:fiber
++        if std.os.target_os() != 0u8 { return -std.os.ENOTSUP.to_i64() } // fork:fiber
+         let bytes: [u8] = diag_slice(DiagBytes { addr: at, bytes: len }, at, len) // fork:fiber
+         try { provide { StreamSys } { StreamSys.write(fd, bytes)? } } catch { std.os.Errno { code } => -code.to_i64() } // fork:fiber
+     }) // fork:fiber
+@@ -214,7 +219,7 @@ priv fn stream_lock(fd: i32) -> u64 { fiber_shared() + FG_STREAMS + (if fd == 2i
+ priv fn stream_put(fd: i32, base: u64, len: u64) -> (u64, i32) { // fork:fiber
+     loop (at: u64 = 0u64, waited: bool = false) { // fork:fiber
+         if at >= len { break (at, 0i32) } // fork:fiber
+-        let got = stream_once(SYS_PWRITEV2, fd, base + at, len - at) // fork:fiber
++        let got = stream_once(sys_pwritev2_nr(), fd, base + at, len - at) // fork:fiber
+         if got > 0i64 { continue(at + got.to_u64(), false) } // fork:fiber
+         if got == 0i64 { break (at, std.os.EPIPE) } // fork:fiber
+         let code = (-got).to_i32() // fork:fiber
+@@ -253,7 +258,7 @@ pub fn stream_read(fd: i32, mut buf: [u8]) -> i64 { // fork:fiber
+     let at = stream_bytes_addr(buf) // fork:fiber
+     let len = buf.len // fork:fiber
+     loop (waited: bool = false) { // fork:fiber
+-        let got = stream_once(SYS_PREADV2, fd, at, len) // fork:fiber
++        let got = stream_once(sys_preadv2_nr(), fd, at, len) // fork:fiber
+         if got >= 0i64 { break got } // fork:fiber
+         let code = (-got).to_i32() // fork:fiber
+         if code == std.os.EINTR { continue(waited) } // fork:fiber
+diff --git a/std/sys/poll/backend.blood b/std/sys/poll/backend.blood
+index 20f6a8a..170aed5 100644
+--- a/std/sys/poll/backend.blood
++++ b/std/sys/poll/backend.blood
+@@ -375,6 +375,7 @@ priv const LINUX_POLL_BATCH: u64 = 512;
+ /// [[linux_wait_raw]] on a cheap task. An epoll set is itself a descriptor: collect without waiting, and
+ /// park the task on the set while that finds nothing.
+ priv fn linux_wait_fiber(ep: i32, mut batch: std.os.EpollEvents512, timeout_ns: std.Option<u64>) -> i32 needs { std.os.EpollSys } fails { std.sys.IoError } {
++    if !std.os.linux() { fail std.sys.io_of(std.os.ENOSYS, "") }
+     let end: u64 = if timeout_ns is .Some(ns) { std.rt.monotonic_ns().saturating_add(ns) } else { std.u64.MAX };
+     loop {
+         let n: i32 = try { std.os.EpollSys.epoll_wait_512(ep, mut batch, LINUX_POLL_BATCH.to_i32(), 0i32)? } catch {
+diff --git a/std/tasks/stats.blood b/std/tasks/stats.blood
+index 83412e4..539ea93 100644
+--- a/std/tasks/stats.blood
++++ b/std/tasks/stats.blood
+@@ -587,6 +587,7 @@ priv fn fiber_dump_paid(g: u64) {
+ /// Behind [[std.tasks.dump_on_signal]].
+ @overflow(wrap)
+ pub fn fiber_dump_on_signal() -> bool {
++    if std.os.target_os() != 0u8 { return false }
+     if !fiber_supported() { return false }
+     if false { fiber_quit_entry(0i32) }
+     let g = fiber_shared()
+@@ -842,10 +843,13 @@ priv fn fiber_dump_kind(f: u64) -> (u64, u64) {
+ }
+ 
+ /// Whether the frame at `q` is the outermost of a task: [[fiber_stack_frame]] starts it with no frame pointer, from the
+-/// call that ends at byte 62 of the code page, which all schedulers share.
++/// call that ends at byte 62 (x86-64) or 160 (aarch64, `0xa0`) of the code page, which all schedulers share.
+ @inline
+ @overflow(wrap)
+-priv fn fiber_frame_last(q: u64) -> bool { fb_get(q, 0u64) == 0u64 && (fb_get(q, 8u64) & 0xFFFu64) == 62u64 }
++priv fn fiber_frame_last(q: u64) -> bool {
++    let stub_ret: u64 = if fiber_is_aarch64() { 160u64 } else { 62u64 }
++    fb_get(q, 0u64) == 0u64 && (fb_get(q, 8u64) & 0xFFFu64) == stub_ret
++}
+ 
+ /// Writes the return addresses on the stack of `f`, which nothing runs on, to its record. It follows the frame pointers:
+ /// std and every program are built with them. The first frame is the one the switch left, as [[fiber_stack_frame]] lays
+@@ -854,10 +858,11 @@ priv fn fiber_frame_last(q: u64) -> bool { fb_get(q, 0u64) == 0u64 && (fb_get(q,
+ priv fn fiber_dump_frames(f: u64, r: u64) {
+     let out = r + DR_FRAMES
+     let sp = fb_get(f, FB_SP)
++    let arm = fiber_is_aarch64()
+     fb_set(r, DR_USED, f - sp)
+-    fb_set(out, 0u64, fb_get(sp, 56u64))
++    fb_set(out, 0u64, fb_get(sp, if arm { 88u64 } else { 56u64 }))
+     let n: u64 = 1u64
+-    let frame = fb_get(sp, 48u64)
++    let frame = fb_get(sp, if arm { 80u64 } else { 48u64 })
+     if frame <= sp { return }
+     while frame != 0u64 && (frame & 7u64) == 0u64 && frame + 16u64 <= f && !fiber_frame_last(frame) {
+         let back = fb_get(frame, 8u64)
+@@ -921,6 +926,7 @@ priv fn fiber_dump_out(g: u64, at: u64, bytes: u64) {
+ @cold
+ @overflow(wrap)
+ priv fn fiber_dump_write(g: u64) {
++    if std.os.target_os() != 0u8 { return }
+     let newest = std.rt.atomic_swap_at<u64>(g + FG_DUMP_FILLED, 0u64, std.sync.Ordering.SeqCst)
+     let chunk: u64 = 0u64
+     while newest != 0u64 {
+@@ -1045,6 +1051,7 @@ priv const DUMP_NAMES_BYTES: u64 = 20_480u64;
+ /// The names, read from the program's file at the first call. `0` when the host has no memory.
+ @overflow(wrap)
+ priv fn fiber_names(g: u64) -> u64 {
++    if std.os.target_os() != 0u8 { return 0u64 }
+     let known = fb_get(g, FG_NAMES)
+     if known != 0u64 { return known }
+     let names = fiber_map(DUMP_NAMES_BYTES)
+diff --git a/tools/fork/build.sh b/tools/fork/build.sh
+index 9a2f1f4..259bc19 100755
+--- a/tools/fork/build.sh
++++ b/tools/fork/build.sh
+@@ -39,6 +39,7 @@ if [ "$step" != std ]; then
+     run "$seed" build blood.drive.main -o "$ws/blood.new"
+     # Strip before sealing: a store is tied to the binary that sealed it.
+     strip "$ws/blood.new"
++    [ "$(uname -s)" != Darwin ] || codesign -s - -f "$ws/blood.new"
+     mv -f "$ws/blood.new" "$out/blood"
+ fi
+ if [ "$step" != compiler ]; then

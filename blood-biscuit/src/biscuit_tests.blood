@@ -1,0 +1,1525 @@
+namespace biscuit
+
+priv fn bytes_to_hex_t(data: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(data.len * 2u64)
+    let i: u64 = 0u64
+    while i < data.len {
+        b.push_hex(data[i].to_u64(), 2u64, std.enc.Case.Lower)
+        i += 1u64
+    }
+    try { std.bytes.to_str(b.view_of())? } catch { std.Malformed { .. } => "" }
+}
+
+test "capnp bootstrap, finish wire bit 32, and register/unregister encode" {
+    let bs = std.bytes.Bytes.new()
+    encode_bootstrap(0u32, mut bs)
+    assert bs.len() == 48u64 // 8B frame header + 5 words (40B)
+    let fin_f = std.bytes.Bytes.new()
+    encode_finish(0u32, false, mut fin_f)
+    // Finish struct starts at byte 8 (hdr) + 24 (root+msg) = 32; bit 32 is byte 36 = 1!
+    let fv = fin_f.view_of()
+    assert fv[36] == 1u8
+    let fin_t = std.bytes.Bytes.new()
+    encode_finish(1u32, true, mut fin_t)
+    assert fin_t.view_of()[36] == 0u8
+
+    let tid: [u8; 16] = [1u8; 16]
+    let cid: [u8; 16] = [2u8; 16]
+    let reg = std.bytes.Bytes.new()
+    encode_register_connection(1u32, 0u32, b"acct", b"sec", tid, 0u8, cid, CONNECTOR_VERSION, b"linux_arm64", b"", 0u8, mut reg)
+    assert reg.len() > 100u64
+    assert (reg.len() % 8u64) == 0u64
+
+    let unreg = std.bytes.Bytes.new()
+    encode_unregister_connection(2u32, 0u32, mut unreg)
+    assert (unreg.len() % 8u64) == 0u64
+
+    // Bootstrap Return -> export_id -> unregisterConnection targeting ImportedCap (which == 0).
+    let bs_ret = std.bytes.Bytes.new()
+    encode_test_bootstrap_return(0u32, 42u32, mut bs_ret)
+    let .Ok(.Some(bf)) = try capnp_try_take_frame(mut bs_ret) else { assert false; return }
+    match try decode_rpc_return_any(bf.view_of()) {
+        .Ok(RpcReturn.BootstrapOk { answer_id, export_id }) => {
+            assert answer_id == 0u32
+            assert export_id == 42u32
+        }
+        _ => assert false,
+    }
+    let unreg_imp = std.bytes.Bytes.new()
+    encode_unregister_connection_imported(2u32, 42u32, mut unreg_imp)
+    let uv = unreg_imp.view_of()
+    // Layout: 8B frame hdr + 8B root + 16B Message + 48B Call = offset 80 for MessageTarget
+    assert std.bytes.load_u32_le(uv, 80u64) == 42u32 // importedCap == 42
+    assert std.bytes.load_u16_le(uv, 84u64) == 0u16  // which == 0 (importedCap)
+}
+
+test "capnp decode ConnectionDetails, ConnectionError EDUPCONN, Exception, and stream framing" {
+    let uuid: [u8; 16] = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0xa0, 0xb0, 0xc0, 0xd0, 0xe0, 0xf0, 0x01]
+    let buf = std.bytes.Bytes.new()
+    encode_test_register_ok_return(1u32, uuid, b"LAX", true, mut buf)
+    encode_test_register_err_return(1u32, b"EDUPCONN", true, 5_000_000_000i64, mut buf)
+    encode_test_exception_return(1u32, b"overloaded", 1u16, mut buf)
+
+    let .Ok(.Some(f1)) = try capnp_try_take_frame(mut buf) else { assert false; return }
+    let r1 = try decode_rpc_return_any(f1.view_of())
+    match r1 {
+        .Ok(RpcReturn.RegisterOk { answer_id, uuid: u, location_name, remotely_managed }) => {
+            assert answer_id == 1u32
+            assert location_name == "LAX"
+            assert remotely_managed
+            assert u[0] == 0x10u8 && u[15] == 0x01u8
+        }
+        _ => assert false,
+    }
+
+    let .Ok(.Some(f2)) = try capnp_try_take_frame(mut buf) else { assert false; return }
+    let r2 = try decode_rpc_return_any(f2.view_of())
+    match r2 {
+        .Ok(RpcReturn.RegisterErr { answer_id, cause, should_retry, retry_after_ns }) => {
+            assert answer_id == 1u32
+            assert cause == "EDUPCONN"
+            assert should_retry
+            assert retry_after_ns == 5_000_000_000i64
+        }
+        _ => assert false,
+    }
+
+    let .Ok(.Some(f3)) = try capnp_try_take_frame(mut buf) else { assert false; return }
+    let r3 = try decode_rpc_return_any(f3.view_of())
+    match r3 {
+        .Ok(RpcReturn.Exception { answer_id, reason, kind }) => {
+            assert answer_id == 1u32
+            assert reason == "overloaded"
+            assert kind == 1u16
+        }
+        _ => assert false,
+    }
+    assert buf.len() == 0u64
+}
+
+test "token decode base64 StdEncoding with padding and UUID parsing" {
+    let inner = "{\"a\":\"abcdef123456\",\"t\":\"01234567-89ab-cdef-1032-547698badcfe\",\"s\":\"3q2+7w==\",\"e\":\"us\"}"
+    let b64 = std.enc.base64_str(inner, std.enc.Base64.Standard)
+    let tok = try parse_token_b64("  ${b64}\n")
+    match tok {
+        .Ok(t) => {
+            assert t.account_tag == "abcdef123456"
+            assert t.endpoint == "us"
+            assert t.tunnel_id[0] == 0x01u8 && t.tunnel_id[15] == 0xfeu8
+            assert bytes_to_hex_t(t.tunnel_secret.view_of()) == "deadbeef"
+        }
+        .Err(_) => assert false,
+    }
+    let bad = try parse_token_b64("not-valid-base64!!!")
+    assert bad.is_err()
+}
+
+test "dns SRV query builder, response parser with compression, resolv.conf, and EdgePool rotation" {
+    let ns = parse_resolv_conf("# comment\nnameserver 192.168.1.1\nnameserver 1.1.1.1 # cf\n")
+    assert ns.len() == 2u64
+    assert ns[0] == "192.168.1.1"
+    assert ns[1] == "1.1.1.1"
+    assert srv_name_for("") == "_v2-origintunneld._tcp.argotunnel.com"
+    assert srv_name_for("us") == "_us-v2-origintunneld._tcp.argotunnel.com"
+
+    let q_res = try build_dns_query(0x1234u16, "_v2-origintunneld._tcp.argotunnel.com", DNS_TYPE_SRV)
+    let .Ok(q) = q_res else { assert false; return }
+    assert q[0] == 0x12u8 && q[1] == 0x34u8
+    assert q[q.len() - 4u64] == 0u8 && q[q.len() - 3u64] == 33u8
+
+    // Build synthetic DNS response: header (12B) + question (a.com IN SRV) + answer (ptr 0x0c, SRV port 7844, target r1.com) + A (198.41.192.67)
+    let pkt = std.bytes.Bytes.new()
+    pkt.push_u16_be(0x55aau16) // id
+    pkt.push_u16_be(0x8180u16) // QR=1, RD=1, RA=1, RCODE=0
+    pkt.push_u16_be(1u16)      // QD=1
+    pkt.push_u16_be(2u16)      // AN=2
+    pkt.push_u16_be(0u16)
+    pkt.push_u16_be(0u16)
+    // Question offset 12: \x01a\x03com\x00 SRV IN
+    pkt.push_bytes(b"\x01a\x03com\x00\x00\x21\x00\x01")
+    // Answer 1: name ptr -> 12, SRV, IN, TTL=60, rdlen=14, prio=1, weight=1, port=7844, target="\x02r1\x03com\x00" (8B)
+    pkt.push_bytes(b"\xc0\x0c\x00\x21\x00\x01\x00\x00\x00\x3c\x00\x0e")
+    pkt.push_u16_be(1u16)
+    pkt.push_u16_be(1u16)
+    pkt.push_u16_be(7844u16)
+    pkt.push_bytes(b"\x02r1\x03com\x00")
+    // Answer 2: name ptr -> 12, A, IN, TTL=60, rdlen=4, 198.41.192.67
+    pkt.push_bytes(b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04")
+    pkt.push_bytes(b"\xc6\x29\xc0\x43")
+
+    let parsed = try parse_dns_response(pkt.view_of(), 0x55aau16)
+    let .Ok((tc, srvs, ips)) = parsed else { assert false; return }
+    assert !tc
+    assert srvs.len() == 1u64
+    assert srvs[0].port == 7844u16 && srvs[0].target == "r1.com"
+    assert ips.len() == 1u64 && ips[0] == "198.41.192.67"
+
+    let pool = EdgePool {
+        region1: [EdgeTarget { ip: "198.41.192.67", port: 7844u16, zone: 1u8 }, EdgeTarget { ip: "198.41.192.107", port: 7844u16, zone: 1u8 }],
+        region2: [EdgeTarget { ip: "198.41.200.43", port: 7844u16, zone: 2u8 }],
+    }
+    assert pool.pick(0u8, 0u64).ip == "198.41.192.67"
+    assert pool.pick(0u8, 1u64).ip == "198.41.192.107" // EDUPCONN rotation!
+    assert pool.pick(1u8, 0u64).ip == "198.41.200.43"
+}
+
+test "h2 adapter RawStdEncoding header constants, 101->200, duplicate content-length, no date" {
+    assert b64_raw_header_name("Content-Type") == "Q29udGVudC1UeXBl"
+    assert b64_raw_header_name("Content-Length") == "Q29udGVudC1MZW5ndGg"
+    assert b64_raw_header_name("Cache-Control") == "Q2FjaGUtQ29udHJvbA"
+    assert b64_raw_header_name("X-Content-Type-Options") == "WC1Db250ZW50LVR5cGUtT3B0aW9ucw"
+    assert b64_raw_header_name("Content-Encoding") == "Q29udGVudC1FbmNvZGluZw"
+    assert b64_raw_header_name("Vary") == "VmFyeQ"
+    assert b64_raw_header_name("Etag") == "RXRhZw"
+    assert b64_raw_header_name("Expires") == "RXhwaXJlcw"
+    assert b64_raw_header_name("Last-Modified") == "TGFzdC1Nb2RpZmllZA"
+
+    let hdrs: Vec<(str, str)> = [
+        ("Content-Type", "text/plain"),
+        ("Content-Length", "3"),
+        ("cf-int-secret", "drop-me"),
+    ]
+    let encoded = encode_cf_response_headers(hdrs)
+    assert !encoded.contains("=")
+    assert !encoded.ends_with(";")
+    assert encoded.contains("Q29udGVudC1UeXBl:")
+    assert !encoded.contains(std.enc.base64_str("cf-int-secret", std.enc.Base64.StandardNoPad))
+
+    let h2_head = build_cf_h2_response_head(101u16, hdrs, false, false)
+    let saw_200 = false
+    let saw_meta = false
+    let saw_cl = false
+    let saw_date = false
+    for f in h2_head {
+        let val = try { std.bytes.to_str(f.value.view_of())? } catch { std.Malformed { .. } => "" }
+        if f.named(":status") && val == "200" { saw_200 = true }
+        if f.named("cf-cloudflared-response-meta") && val == "{\"src\":\"origin\"}" { saw_meta = true }
+        if f.named("content-length") && val == "3" { saw_cl = true }
+        if f.named("date") { saw_date = true }
+    }
+    assert saw_200 && saw_meta && saw_cl && !saw_date
+
+    assert should_drop_inbound_header("cf-ray")
+    assert should_drop_inbound_header("sec-fetch-mode")
+    assert !should_drop_inbound_header("cf-connecting-ip")
+    assert !should_drop_inbound_header("user-agent")
+    assert !should_drop_inbound_header("accept-encoding")
+
+    let ver = parse_update_config_version(b"{\"version\":7,\"config\":{}}")
+    assert ver == 7u64
+    assert format_update_config_ack(7u64) == "{\"lastAppliedVersion\":7,\"err\":null}"
+
+    // Verify fast-path pre-encoded headers match encode_cf_response_headers byte-for-byte.
+    let hz_hdrs: Vec<(str, str)> = [("Content-Type", "text/plain; charset=utf-8"), ("Content-Length", "3")]
+    assert encode_cf_response_headers(hz_hdrs) == HEALTHZ_CF_HDRS
+    let pg_hdrs: Vec<(str, str)> = [("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff")]
+    assert encode_cf_response_headers(pg_hdrs) == PING_CF_HDRS
+}
+
+test "visitor bot filter, IP trust, masking, SHA-256 id, accept-encoding, and O(1) presence sweep" {
+    assert synthetic_visitor_ua("")
+    assert synthetic_visitor_ua("curl/8.4.0")
+    assert synthetic_visitor_ua("ApacheBench/2.3")
+    assert synthetic_visitor_ua("Mozilla/5.0 HeadlessChrome")
+    assert synthetic_visitor_ua("wrk/4.1")
+    assert synthetic_visitor_ua("k6/0.46")
+    assert synthetic_visitor_ua("biscuit-bench/1.0")
+    assert !synthetic_visitor_ua("Mozilla/5.0 (Macintosh; Intel Mac OS X) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36")
+
+    assert request_client_ip("@", "203.0.113.5") == "203.0.113.5"
+    assert request_client_ip("127.0.0.1:4444", "203.0.113.5") == "203.0.113.5"
+    assert request_client_ip("192.168.1.10:5555", "203.0.113.5") == "192.168.1.10"
+
+    assert mask_ip("127.0.0.1") == "localhost"
+    assert mask_ip("::1") == "localhost"
+    assert mask_ip("203.0.113.5") == "203.0.×.×"
+    assert mask_ip("2001:db8::1") == "2001:db8::…"
+    assert browser_name("Mozilla/5.0 Edg/120.0 Chrome/120.0 Safari/537.36") == "Edge"
+    assert browser_name("Mozilla/5.0 Firefox/125.0") == "Firefox"
+
+    let vid = visitor_id_hex("203.0.113.5", "Mozilla/5.0")
+    assert vid.len == 16u64
+    assert accepts_encoding("gzip, deflate, br;q=1.0", "br")
+    assert !accepts_encoding("br;q=0.0, gzip", "br")
+    assert accepts_encoding("br;q=0.0, gzip", "gzip")
+    assert !accepts_encoding("*;q=0", "gzip")
+
+    let inner = SiteInner {
+        visits: VisitorStore.empty(),
+        active_visitors: Map.new<str, i64>(),
+        ring: ring_default_state(),
+        ring_supported: false,
+        ring_rate: RingRateLimiter.new(),
+        ring_dirty_hw: false,
+        ring_cached_json: [],
+        ring_cached_cf_hdrs: "",
+        ring_cached_cl: "0",
+        runtime: RuntimeState.empty(),
+        operator_token: "",
+        start_wall_ns: 0i64,
+        start_mono_ns: 0u64,
+        prev_cpu_total: [],
+        prev_cpu_idle: [],
+        prev_cpu_all_total: 0u64,
+        prev_cpu_all_idle: 0u64,
+        prev_cpu_mono_ns: 0u64,
+        prev_net_rx: 0u64,
+        prev_net_tx: 0u64,
+        prev_net_mono_ns: 0u64,
+        prev_req_total: 0u64,
+        prev_req_mono_ns: 0u64,
+        current_rps: 0.0,
+        cached_storage_mono_ns: 0u64,
+        cached_storage: [],
+        last_pulse_stats_ready: false,
+        last_cpu_info: CpuInfo { cores: 0u64, overall_percent: 0.0, max_freq_mhz: 0u64, sampled: false, load_0: 0.0, load_1: 0.0, load_2: 0.0 },
+        last_mem_info: MemoryInfo { total_kb: 0u64, free_kb: 0u64, available_kb: 0u64, buffers_kb: 0u64, cached_kb: 0u64, used_kb: 0u64, used_percent: 0.0 },
+        last_thermal: [],
+        last_net_rx_sec: 0.0,
+        last_net_tx_sec: 0.0,
+        last_als: als_empty_reading(),
+        last_pmu: pmu_empty_sample(),
+        prev_pmu_cycles: 0u64,
+        prev_pmu_req_total: 0u64,
+        last_cycles_per_req: 0.0,
+        last_uptime_sec: 0.0,
+    }
+    record_presence_inner(mut inner, "203.0.113.5", "Mozilla/5.0 Firefox/125.0", 100_000_000_000i64)
+    record_visit_inner(mut inner, "203.0.113.6", "Mozilla/5.0 Firefox/125.0", 200_000_000_000i64)
+    // At t=210s, first visitor (100s) is expired (>90s), second (200s) is active!
+    let active = sweep_active_visitors(mut inner, 210_000_000_000i64)
+    assert active == 1i64
+    assert inner.visits.total_visits == 1u64
+    assert inner.runtime.peak_active_visitors == 1i64
+}
+
+test "ring channel map, gamma-1.6 LUT, 9 patterns, I2C 38B burst, and rate limits" {
+    assert ring_channel_for(0u64, 0u64) == 4u64
+    assert ring_channel_for(10u64, 2u64) == 36u64
+    assert ring_channel_for(11u64, 0u64) == 1u64
+    assert ring_channel_for(11u64, 2u64) == 3u64
+    assert mainline_ring_led_path("/sys/class/leds", 1u64) == "/sys/class/leds/biscuit:ring:segment-11:red/brightness"
+    assert mainline_ring_led_path("/sys/class/leds", 4u64) == "/sys/class/leds/biscuit:ring:segment-00:red/brightness"
+
+    let lut = build_gamma_lut()
+    assert lut[0] == 0u8
+    assert lut[223] == 223u8
+    assert lut[111] < 111u8 // gamma > 1 darkens midtones
+
+    let st = ring_default_state()
+    for pat in ring_pattern_cycle() {
+        st.pattern = pat.clone()
+        let (pwm, sum) = ring_effect_pwm(st, 3i64, lut)
+        let burst = build_i2c_burst(pwm)
+        assert burst[0] == 0x01u8 && burst[37] == 0x00u8
+        assert sum <= 9180u32
+    }
+
+    let rl = RingRateLimiter.new()
+    let (ok1, _, _) = rl.check("1.2.3.4", 1_000_000_000u64)
+    let (ok2, ms2, _) = rl.check("5.6.7.8", 1_050_000_000u64) // global 100ms limit
+    let (ok3, ms3, _) = rl.check("1.2.3.4", 1_200_000_000u64) // per-IP 350ms limit
+    let (ok4, _, _) = rl.check("1.2.3.4", 1_400_000_000u64)
+    assert ok1 && !ok2 && ms2 == 50u64 && !ok3 && ms3 == 150u64 && ok4
+}
+
+test "TSL2584TSV IDME alscal parser, ring self-illumination subtraction, evdev, and formatters" {
+    let .Some(cal) = parse_idme_alscal(" ams_0_0=0,0.000,0 ams_400_0=255,292.333,36\x00") else {
+        assert false
+        return
+    }
+    assert cal.ams_400_coeff > 292.33 && cal.ams_400_coeff < 292.34
+
+    let r = compute_als_reading(138.0, 26.0, 111u32, "0.000650", 9180u32, cal)
+    assert r.comp_both > 99.99 && r.comp_both < 100.01
+    assert r.comp_ir > 19.99 && r.comp_ir < 20.01
+    let expected = 80.0 * (400.0 / 292.333)
+    let diff = if r.lux > expected { r.lux - expected } else { expected - r.lux }
+    assert diff < 0.001
+
+    let dark = compute_als_reading(30.0, 5.0, 111u32, "0.000650", 9180u32, cal)
+    assert dark.comp_both == 0.0 && dark.comp_ir == 0.0 && dark.lux == 0.0
+
+    let ev_up: [u8; 24] = [0u8; 24]
+    std.bytes.store_u16_le_slice(mut ev_up, 16u64, 1u16)
+    std.bytes.store_u16_le_slice(mut ev_up, 18u64, 115u16)
+    std.bytes.store_u32_le_slice(mut ev_up, 20u64, 1u32)
+    assert decode_input_event_64(ev_up) is ButtonAction.CycleColor
+
+    let ev_dn: [u8; 24] = [0u8; 24]
+    std.bytes.store_u16_le_slice(mut ev_dn, 16u64, 1u16)
+    std.bytes.store_u16_le_slice(mut ev_dn, 18u64, 114u16)
+    std.bytes.store_u32_le_slice(mut ev_dn, 20u64, 1u32)
+    assert decode_input_event_64(ev_dn) is ButtonAction.CyclePattern
+
+    assert format_rfc3339(0i64, true) == "0001-01-01T00:00:00Z"
+    assert round_to(12.345, 0.1) == 12.3
+    assert format_f64_2(1.504) == "1.5"
+    assert constant_time_eq("secret-token", "secret-token")
+    assert !constant_time_eq("secret-token", "secret-tokeN")
+}
+
+priv fn push_test_h2_frame(mut dst: std.bytes.Bytes, ftype: u8, flags: u8, stream: u32, payload: [u8]) {
+    let n = payload.len()
+    dst.push_byte(((n >> 16) & 0xffu64).to_u8())
+    dst.push_byte(((n >> 8) & 0xffu64).to_u8())
+    dst.push_byte((n & 0xffu64).to_u8())
+    dst.push_byte(ftype)
+    dst.push_byte(flags)
+    dst.push_u32_be(stream & 0x7fff_ffffu32)
+    if n > 0u64 { dst.push_bytes(payload) }
+}
+
+priv fn push_test_hpack_lit_never(mut dst: std.bytes.Bytes, name: [u8], val: [u8]) {
+    dst.push_byte(0x10u8)
+    dst.push_byte(name.len().to_u8())
+    dst.push_bytes(name)
+    if val.len() < 127u64 {
+        dst.push_byte(val.len().to_u8())
+    } else {
+        dst.push_byte(0x7fu8)
+        dst.push_byte((val.len() - 127u64).to_u8())
+    }
+    dst.push_bytes(val)
+}
+
+priv fn push_test_hpack_lit_inc(mut dst: std.bytes.Bytes, name: [u8], val: [u8]) {
+    dst.push_byte(0x40u8)
+    dst.push_byte(name.len().to_u8())
+    dst.push_bytes(name)
+    if val.len() < 127u64 {
+        dst.push_byte(val.len().to_u8())
+    } else {
+        dst.push_byte(0x7fu8)
+        dst.push_byte((val.len() - 127u64).to_u8())
+    }
+    dst.push_bytes(val)
+}
+
+priv fn decode_next_h2_headers_block(src: [u8], mut at: u64, mut dec: http.Hpack) -> (u32, u8, Vec<http.H2Field>) {
+    let flen: u64 = (src[at].to_u64() << 16) | (src[at + 1u64].to_u64() << 8) | src[at + 2u64].to_u64()
+    let ftype: u8 = src[at + 3u64]
+    let flags: u8 = src[at + 4u64]
+    let sid: u32 = std.bytes.load_u32_be(src, at + 5u64) & 0x7fff_ffffu32
+    assert ftype == 1u8 // HEADERS
+    let block = src[at + 9u64 .. at + 9u64 + flen]
+    at += 9u64 + flen
+    let fields: Vec<http.H2Field> = try { dec.decode(block)? } catch { _ => { assert false; [] } }
+    (sid, flags, fields)
+}
+
+priv fn skip_next_h2_data(src: [u8], mut at: u64) -> [u8] {
+    let flen: u64 = (src[at].to_u64() << 16) | (src[at + 1u64].to_u64() << 8) | src[at + 2u64].to_u64()
+    assert src[at + 3u64] == 0u8 // DATA
+    let body = src[at + 9u64 .. at + 9u64 + flen]
+    at += 9u64 + flen
+    body
+}
+
+priv fn field_val_eq(fields: Vec<http.H2Field>, name: str, expected: str) -> bool {
+    for f in fields {
+        if f.named(name) {
+            let v = try { std.bytes.to_str(f.value.view_of())? } catch { std.Malformed { .. } => "" }
+            return v == expected
+        }
+    }
+    false
+}
+
+priv fn open_cf_req(mut srv: http.H2Conn, sid: u32, method: str, path: str, end_stream: bool, mut srv_out: std.bytes.Bytes) -> http.H2CfHead {
+    let hblk = std.bytes.Bytes.new()
+    hblk.push_byte(if method == "GET" { 0x82u8 } else { 0x83u8 })
+    hblk.push_byte(0x87u8) // :scheme: https
+    push_test_hpack_lit_never(mut hblk, b":authority", b"echo.viewport.cc")
+    if path == "/" {
+        hblk.push_byte(0x84u8)
+    } else {
+        hblk.push_byte(0x14u8) // literal never-indexed :path (static 4)
+        hblk.push_byte(path.len().to_u8())
+        hblk.push_bytes(path)
+    }
+    let wire = std.bytes.Bytes.new()
+    push_test_h2_frame(mut wire, 1u8, if end_stream { 0x05u8 } else { 0x04u8 }, sid, hblk.view_of())
+    let at: u64 = 0u64
+    let ev = try { srv.receive_cf_stream(wire.view_of(), mut at, mut srv_out)? } catch { _ => http.H2CfEvent.None }
+    match ev {
+        http.H2CfEvent.Headers { head } => head,
+        _ => {
+            assert false
+            http.H2CfHead {}
+        }
+    }
+}
+
+test "cf hpack priming round-trip: control, healthz 25B, ping 12B, pulse blob, fallback, settings shrink/grow" {
+    assert http.H2_CF_META_ORIGIN == CF_META_ORIGIN
+    assert http.H2_CF_HEALTHZ_HDRS == HEALTHZ_CF_HDRS
+    assert http.H2_CF_PING_HDRS == PING_CF_HDRS
+
+    let srv_out = std.bytes.Bytes.new()
+    let cfg = http.H2Config { max_streams: 64u32, mode: .Streaming, initial_stream_window: 65_535u32, connection_window: 65_535u32 }
+    let srv = http.H2Conn.open_with_key(.Server, cfg, std.crypto.SipKey.from_bytes([1u8; 16]), mut srv_out)
+    srv.enable_cf_hpack()
+    srv_out.clear()
+
+    // Send client preface + empty SETTINGS
+    let init = std.bytes.Bytes.new()
+    init.push_str(http.H2_PREFACE)
+    push_test_h2_frame(mut init, 4u8, 0u8, 0u32, b"")
+    let iat: u64 = 0u64
+    let _ = try srv.receive_cf_stream(init.view_of(), mut iat, mut srv_out)
+    srv_out.clear()
+
+    let peer_dec = http.Hpack.new()
+
+    // (a) Control stream response `:status: 200` must NOT emit 0x20 reset.
+    let _ = open_cf_req(mut srv, 1u32, "GET", "/", false, mut srv_out)
+    let ctrl_hdrs: Vec<http.H2Field> = [http.H2Field.new(":status", "200")]
+    let _ = try srv.send_headers(1u32, move ctrl_hdrs, false, mut srv_out)
+    assert srv_out.len() == 10u64 // 9B frame header + 1B (0x88), NO 0x20!
+    assert srv_out.view_of()[9] == 0x88u8
+    let dat: u64 = 0u64
+    let (s1, _, f1) = decode_next_h2_headers_block(srv_out.view_of(), mut dat, mut peer_dec)
+    assert s1 == 1u32 && field_val_eq(f1, ":status", "200")
+    srv_out.clear()
+
+    // (b) First /healthz primes dynamic table (meta, healthz_hdrs, cl:3).
+    let _ = open_cf_req(mut srv, 3u32, "GET", "/healthz", true, mut srv_out)
+    let ok_h1 = try { srv.respond_cf_healthz(3u32, false, mut srv_out)? } catch { _ => false }
+    assert ok_h1
+    dat = 0u64
+    let (s3, fl3, f3) = decode_next_h2_headers_block(srv_out.view_of(), mut dat, mut peer_dec)
+    let b3 = skip_next_h2_data(srv_out.view_of(), mut dat)
+    assert s3 == 3u32 && fl3 == 0x04u8 && std.bytes.eq(b3, b"ok\n")
+    assert field_val_eq(f3, ":status", "200")
+    assert field_val_eq(f3, "cf-cloudflared-response-meta", CF_META_ORIGIN)
+    assert field_val_eq(f3, "cf-cloudflared-response-headers", HEALTHZ_CF_HDRS)
+    assert field_val_eq(f3, "content-length", "3")
+    srv_out.clear()
+
+    // (c) Second /healthz MUST be exact 25 bytes total (13B HEADERS w/ 4B block + 12B DATA)!
+    let _ = open_cf_req(mut srv, 5u32, "GET", "/healthz", true, mut srv_out)
+    let ok_h2 = try { srv.respond_cf_healthz(5u32, false, mut srv_out)? } catch { _ => false }
+    assert ok_h2
+    assert srv_out.len() == 25u64
+    assert srv_out.view_of()[9] == 0x88u8
+    dat = 0u64
+    let (s5, _, f5) = decode_next_h2_headers_block(srv_out.view_of(), mut dat, mut peer_dec)
+    let b5 = skip_next_h2_data(srv_out.view_of(), mut dat)
+    assert s5 == 5u32 && std.bytes.eq(b5, b"ok\n")
+    assert field_val_eq(f5, "cf-cloudflared-response-meta", CF_META_ORIGIN)
+    assert field_val_eq(f5, "cf-cloudflared-response-headers", HEALTHZ_CF_HDRS)
+    assert field_val_eq(f5, "content-length", "3")
+    srv_out.clear()
+
+    // (d) /api/ping: first primes PING_CF_HDRS, second MUST be exact 12 bytes total (3B block)!
+    let _ = open_cf_req(mut srv, 7u32, "POST", "/api/ping", true, mut srv_out)
+    let ok_p1 = try { srv.respond_cf_ping(7u32, mut srv_out)? } catch { _ => false }
+    assert ok_p1
+    dat = 0u64
+    let (s7, fl7, f7) = decode_next_h2_headers_block(srv_out.view_of(), mut dat, mut peer_dec)
+    assert s7 == 7u32 && fl7 == 0x05u8 && field_val_eq(f7, ":status", "204")
+    assert field_val_eq(f7, "cf-cloudflared-response-headers", PING_CF_HDRS)
+    srv_out.clear()
+
+    let _ = open_cf_req(mut srv, 9u32, "POST", "/api/ping", true, mut srv_out)
+    let ok_p2 = try { srv.respond_cf_ping(9u32, mut srv_out)? } catch { _ => false }
+    assert ok_p2
+    assert srv_out.len() == 12u64
+    dat = 0u64
+    let (s9, fl9, f9) = decode_next_h2_headers_block(srv_out.view_of(), mut dat, mut peer_dec)
+    assert s9 == 9u32 && fl9 == 0x05u8 && field_val_eq(f9, ":status", "204")
+    assert field_val_eq(f9, "cf-cloudflared-response-meta", CF_META_ORIGIN)
+    assert field_val_eq(f9, "cf-cloudflared-response-headers", PING_CF_HDRS)
+    srv_out.clear()
+
+    // (e) /api/pulse-public via respond_cf_blob (value > 127B exercises multi-byte HPACK string len!).
+    let pulse_body = b"{\"ok\":true}"
+    let pulse_hdrs = encode_snapshot_cf_hdrs("public, max-age=2", true, "11")
+    assert pulse_hdrs.len > 127u64
+    let _ = open_cf_req(mut srv, 11u32, "GET", "/api/pulse-public", true, mut srv_out)
+    let ok_b = try { srv.respond_cf_blob(11u32, 200u16, pulse_hdrs, "11", pulse_body, false, mut srv_out)? } catch { _ => false }
+    assert ok_b
+    dat = 0u64
+    let (s11, _, f11) = decode_next_h2_headers_block(srv_out.view_of(), mut dat, mut peer_dec)
+    let b11 = skip_next_h2_data(srv_out.view_of(), mut dat)
+    assert s11 == 11u32 && std.bytes.eq(b11, pulse_body)
+    assert field_val_eq(f11, ":status", "200")
+    assert field_val_eq(f11, "cf-cloudflared-response-meta", CF_META_ORIGIN)
+    assert field_val_eq(f11, "cf-cloudflared-response-headers", pulse_hdrs)
+    assert field_val_eq(f11, "content-length", "11")
+    srv_out.clear()
+
+    // (f) Fallback send_headers (404) must NOT corrupt primed dynamic table!
+    let _ = open_cf_req(mut srv, 13u32, "GET", "/nope", true, mut srv_out)
+    let nf_hdrs = build_cf_h2_response_head(404u16, [("Content-Type", "text/plain")], false, false)
+    let _ = try srv.send_headers(13u32, move nf_hdrs, true, mut srv_out)
+    dat = 0u64
+    let (s13, _, f13) = decode_next_h2_headers_block(srv_out.view_of(), mut dat, mut peer_dec)
+    assert s13 == 13u32 && field_val_eq(f13, ":status", "404")
+    srv_out.clear()
+
+    // Next /healthz MUST still be 25 bytes!
+    let _ = open_cf_req(mut srv, 15u32, "GET", "/healthz", true, mut srv_out)
+    let ok_h3 = try { srv.respond_cf_healthz(15u32, false, mut srv_out)? } catch { _ => false }
+    assert ok_h3 && srv_out.len() == 25u64
+    dat = 0u64
+    let (_, _, f15) = decode_next_h2_headers_block(srv_out.view_of(), mut dat, mut peer_dec)
+    assert field_val_eq(f15, "cf-cloudflared-response-headers", HEALTHZ_CF_HDRS)
+    srv_out.clear()
+
+    // (g) Peer SETTINGS_HEADER_TABLE_SIZE shrink to 0 -> emits 0x20, then grow to 4096 -> emits 0x3f 0xe1 0x1f and re-primes!
+    let s_shrink = std.bytes.Bytes.new()
+    s_shrink.push_u16_be(1u16)
+    s_shrink.push_u32_be(0u32)
+    let set_frame = std.bytes.Bytes.new()
+    push_test_h2_frame(mut set_frame, 4u8, 0u8, 0u32, s_shrink.view_of())
+    iat = 0u64
+    let _ = try srv.receive_cf_stream(set_frame.view_of(), mut iat, mut srv_out)
+    srv_out.clear()
+
+    let _ = open_cf_req(mut srv, 17u32, "GET", "/healthz", true, mut srv_out)
+    let ok_h4 = try { srv.respond_cf_healthz(17u32, false, mut srv_out)? } catch { _ => false }
+    assert ok_h4 && srv_out.view_of()[9] == 0x20u8
+    dat = 0u64
+    let (_, _, f17) = decode_next_h2_headers_block(srv_out.view_of(), mut dat, mut peer_dec)
+    assert field_val_eq(f17, "cf-cloudflared-response-headers", HEALTHZ_CF_HDRS)
+    srv_out.clear()
+
+    let s_grow = std.bytes.Bytes.new()
+    s_grow.push_u16_be(1u16)
+    s_grow.push_u32_be(4096u32)
+    let grow_frame = std.bytes.Bytes.new()
+    push_test_h2_frame(mut grow_frame, 4u8, 0u8, 0u32, s_grow.view_of())
+    iat = 0u64
+    let _ = try srv.receive_cf_stream(grow_frame.view_of(), mut iat, mut srv_out)
+    srv_out.clear()
+
+    let _ = open_cf_req(mut srv, 19u32, "GET", "/healthz", true, mut srv_out)
+    let ok_h5 = try { srv.respond_cf_healthz(19u32, false, mut srv_out)? } catch { _ => false }
+    assert ok_h5 && srv_out.view_of()[9] == 0x3fu8 && srv_out.view_of()[10] == 0xe1u8 && srv_out.view_of()[11] == 0x1fu8
+    dat = 0u64
+    let (_, _, f19) = decode_next_h2_headers_block(srv_out.view_of(), mut dat, mut peer_dec)
+    assert field_val_eq(f19, "cf-cloudflared-response-headers", HEALTHZ_CF_HDRS)
+    srv_out.clear()
+
+    // Now re-primed: next /healthz is 25 bytes again!
+    let _ = open_cf_req(mut srv, 21u32, "GET", "/healthz", true, mut srv_out)
+    let ok_h6 = try { srv.respond_cf_healthz(21u32, false, mut srv_out)? } catch { _ => false }
+    assert ok_h6 && srv_out.len() == 25u64
+    srv_out.clear()
+
+    // (h) Shrink-to-0 and grow-to-4096 back-to-back with no response in between -> emits 0x20 0x3f 0xe1 0x1f!
+    iat = 0u64
+    let _ = try srv.receive_cf_stream(set_frame.view_of(), mut iat, mut srv_out)
+    iat = 0u64
+    let _ = try srv.receive_cf_stream(grow_frame.view_of(), mut iat, mut srv_out)
+    srv_out.clear()
+    let _ = open_cf_req(mut srv, 23u32, "GET", "/healthz", true, mut srv_out)
+    let ok_h7 = try { srv.respond_cf_healthz(23u32, false, mut srv_out)? } catch { _ => false }
+    assert ok_h7 && srv_out.view_of()[9] == 0x20u8 && srv_out.view_of()[10] == 0x3fu8 && srv_out.view_of()[11] == 0xe1u8 && srv_out.view_of()[12] == 0x1fu8
+    dat = 0u64
+    let (_, _, f23) = decode_next_h2_headers_block(srv_out.view_of(), mut dat, mut peer_dec)
+    assert field_val_eq(f23, "content-length", "3")
+    srv_out.clear()
+
+    // (i) respond_cf_raw with explicit stateless block.
+    let _ = open_cf_req(mut srv, 25u32, "GET", "/healthz", true, mut srv_out)
+    let raw_blk = std.bytes.Bytes.new()
+    raw_blk.push_byte(0x88u8)
+    let ok_raw = try { srv.respond_cf_raw(25u32, raw_blk.view_of(), b"ok\n", false, mut srv_out)? } catch { _ => false }
+    assert ok_raw && srv_out.len() == 22u64 // 10B HEADERS + 12B DATA
+}
+
+test "receive_cf_stream: control-stream upgrade len 39, dynamic table, memo cache, SEO 404 routes" {
+    let srv_out = std.bytes.Bytes.new()
+    let cfg = http.H2Config { max_streams: 64u32, mode: .Streaming, initial_stream_window: 65_535u32, connection_window: 65_535u32 }
+    let srv = http.H2Conn.open_with_key(.Server, cfg, std.crypto.SipKey.from_bytes([2u8; 16]), mut srv_out)
+    srv.enable_cf_hpack()
+    srv_out.clear()
+
+    let init = std.bytes.Bytes.new()
+    init.push_str(http.H2_PREFACE)
+    push_test_h2_frame(mut init, 4u8, 0u8, 0u32, b"")
+    let at: u64 = 0u64
+    let _ = try srv.receive_cf_stream(init.view_of(), mut at, mut srv_out)
+    srv_out.clear()
+
+    // Control stream with exact 39-char `cf-cloudflared-proxy-connection-upgrade` header!
+    let cblk = std.bytes.Bytes.new()
+    cblk.push_byte(0x82u8) // GET
+    cblk.push_byte(0x87u8) // https
+    cblk.push_byte(0x84u8) // /
+    push_test_hpack_lit_never(mut cblk, b":authority", b"h2.cftunnel.com")
+    push_test_hpack_lit_never(mut cblk, b"cf-cloudflared-proxy-connection-upgrade", b"control-stream")
+    let cwire = std.bytes.Bytes.new()
+    push_test_h2_frame(mut cwire, 1u8, 0x04u8, 1u32, cblk.view_of())
+    at = 0u64
+    match try srv.receive_cf_stream(cwire.view_of(), mut at, mut srv_out) {
+        .Ok(http.H2CfEvent.Headers { head }) => {
+            assert classify_cf_stream_parts(head.cf_upgrade, head.cf_proxy_src) is CfStreamKind.ControlStream
+        }
+        _ => assert false,
+    }
+
+    // Request inserting dynamic entries + discarded cf-ray + needed headers (pseudo-headers first per RFC 9113 §8.3).
+    let rblk = std.bytes.Bytes.new()
+    rblk.push_byte(0x82u8) // GET
+    rblk.push_byte(0x87u8) // https
+    push_test_hpack_lit_never(mut rblk, b":path", b"/api/pulse-public")
+    push_test_hpack_lit_inc(mut rblk, b":authority", b"biscuit.ciphore.com") // dyn 62
+    push_test_hpack_lit_inc(mut rblk, b"user-agent", b"Mozilla/5.0 Firefox/130.0") // dyn 62, auth->63
+    push_test_hpack_lit_inc(mut rblk, b"cf-ray", b"abc123-SJC") // discarded! dyn 62, ua->63, auth->64
+    push_test_hpack_lit_never(mut rblk, b"cf-connecting-ip", b"203.0.113.9")
+    push_test_hpack_lit_never(mut rblk, b"accept-encoding", b"gzip")
+    let rwire = std.bytes.Bytes.new()
+    push_test_h2_frame(mut rwire, 1u8, 0x05u8, 3u32, rblk.view_of())
+    at = 0u64
+    match try srv.receive_cf_stream(rwire.view_of(), mut at, mut srv_out) {
+        .Ok(http.H2CfEvent.Headers { head }) => {
+            assert head.method == "GET"
+            assert head.raw_path == "/api/pulse-public"
+            assert head.user_agent == "Mozilla/5.0 Firefox/130.0"
+            assert head.cf_connecting_ip == "203.0.113.9"
+            assert head.accept_encoding == "gzip"
+        }
+        _ => assert false,
+    }
+
+    // Read-only block referencing dynamic table entries (populates 4-slot memo cache on 1st, hits on 2nd!).
+    let mblk = std.bytes.Bytes.new()
+    mblk.push_byte(0x82u8) // GET
+    mblk.push_byte(0x87u8) // https
+    mblk.push_byte(0xc0u8) // dyn 64 = :authority
+    push_test_hpack_lit_never(mut mblk, b":path", b"/healthz")
+    mblk.push_byte(0xbfu8) // dyn 63 = user-agent
+    mblk.push_byte(0xbeu8) // dyn 62 = cf-ray (discarded)
+    for sid in [5u32, 7u32] {
+        let mwire = std.bytes.Bytes.new()
+        push_test_h2_frame(mut mwire, 1u8, 0x05u8, sid, mblk.view_of())
+        at = 0u64
+        match try srv.receive_cf_stream(mwire.view_of(), mut at, mut srv_out) {
+            .Ok(http.H2CfEvent.Headers { head }) => {
+                assert head.stream == sid
+                assert head.raw_path == "/healthz"
+                assert head.user_agent == "Mozilla/5.0 Firefox/130.0"
+            }
+            _ => assert false,
+        }
+    }
+
+    // Verify authorization header extraction and non-caching.
+    let ablk = std.bytes.Bytes.new()
+    ablk.push_byte(0x83u8) // POST
+    ablk.push_byte(0x87u8) // https
+    ablk.push_byte(0xc0u8) // dyn 64 = :authority
+    push_test_hpack_lit_never(mut ablk, b":path", b"/api/operator/ping")
+    push_test_hpack_lit_never(mut ablk, b"authorization", b"Bearer testtoken123")
+    let awire = std.bytes.Bytes.new()
+    push_test_h2_frame(mut awire, 1u8, 0x05u8, 9u32, ablk.view_of())
+    at = 0u64
+    match try srv.receive_cf_stream(awire.view_of(), mut at, mut srv_out) {
+        .Ok(http.H2CfEvent.Headers { head }) => {
+            assert head.authorization == "Bearer testtoken123"
+        }
+        _ => assert false,
+    }
+
+    // Verify SEO static asset routes exist and return 404 cleanly when absent from ../server/static/.
+    provide { std.sys.Host, BiscuitSys } {
+        let site = SharedSite {
+            cfg: std.sync.Shared.new(load_site_config()),
+            atomics: std.sync.Shared.new(SiteAtomics.new(4u64, false)),
+            inner: std.sync.Shared.new(std.sync.Mutex.new(SiteInner {
+                visits: VisitorStore.empty(),
+                active_visitors: Map.new<str, i64>(),
+                ring: ring_default_state(),
+                ring_supported: false,
+                ring_rate: RingRateLimiter.new(),
+                ring_dirty_hw: false,
+                ring_cached_json: [],
+                ring_cached_cf_hdrs: "",
+                ring_cached_cl: "0",
+                runtime: RuntimeState.empty(),
+                operator_token: "",
+                start_wall_ns: 0i64,
+                start_mono_ns: 0u64,
+                prev_cpu_total: [],
+                prev_cpu_idle: [],
+                prev_cpu_all_total: 0u64,
+                prev_cpu_all_idle: 0u64,
+                prev_cpu_mono_ns: 0u64,
+                prev_net_rx: 0u64,
+                prev_net_tx: 0u64,
+                prev_net_mono_ns: 0u64,
+                prev_req_total: 0u64,
+                prev_req_mono_ns: 0u64,
+                current_rps: 0.0,
+                cached_storage_mono_ns: 0u64,
+                cached_storage: [],
+                last_pulse_stats_ready: false,
+                last_cpu_info: CpuInfo { cores: 0u64, overall_percent: 0.0, max_freq_mhz: 0u64, sampled: false, load_0: 0.0, load_1: 0.0, load_2: 0.0 },
+                last_mem_info: MemoryInfo { total_kb: 0u64, free_kb: 0u64, available_kb: 0u64, buffers_kb: 0u64, cached_kb: 0u64, used_kb: 0u64, used_percent: 0.0 },
+                last_thermal: [],
+                last_net_rx_sec: 0.0,
+                last_net_tx_sec: 0.0,
+                last_als: als_empty_reading(),
+                last_pmu: pmu_empty_sample(),
+                prev_pmu_cycles: 0u64,
+                prev_pmu_req_total: 0u64,
+                last_cycles_per_req: 0.0,
+                last_uptime_sec: 0.0,
+            })),
+            snap: std.sync.Shared.new(std.sync.Mutex.new(SnapshotCache.empty())),
+            bus: BroadcastBus.new(),
+        }
+        for seo_path in ["/robots.txt", "/sitemap.xml", "/favicon.svg", "/og.png"] {
+            let sp = seo_path.clone()
+            let r = dispatch_request(site, HttpRequest { method: "GET", path: sp.clone(), query: "", headers: [], body: [], remote_addr: "@" })
+            assert r.status == 404u16 || r.status == 200u16
+            if r.status == 200u16 {
+                let etag = header_get(r.headers, "etag")
+                assert etag.len > 0u64
+                assert header_get(r.headers, "x-content-type-options") == "nosniff"
+                let r_head = dispatch_request(site, HttpRequest { method: "HEAD", path: sp.clone(), query: "", headers: [], body: [], remote_addr: "@" })
+                assert r_head.status == 200u16 && r_head.body.len() == 0u64
+                let r304 = dispatch_request(site, HttpRequest { method: "GET", path: sp, query: "", headers: [("If-None-Match", etag)], body: [], remote_addr: "@" })
+                assert r304.status == 304u16 && r304.body.len() == 0u64
+            }
+        }
+        site.drop()
+    }
+}
+
+test "cf hpack end_stream=false inline fast paths, trailing empty DATA retire, 100 streams, and peer_table=1024" {
+    let srv_out = std.bytes.Bytes.new()
+    let cfg = http.H2Config { max_streams: 64u32, mode: .Streaming, initial_stream_window: 65_535u32, connection_window: 65_535u32 }
+    let srv = http.H2Conn.open_with_key(.Server, cfg, std.crypto.SipKey.from_bytes([3u8; 16]), mut srv_out)
+    srv.enable_cf_hpack()
+    srv_out.clear()
+
+    let init = std.bytes.Bytes.new()
+    init.push_str(http.H2_PREFACE)
+    push_test_h2_frame(mut init, 4u8, 0u8, 0u32, b"")
+    let iat: u64 = 0u64
+    let _ = try srv.receive_cf_stream(init.view_of(), mut iat, mut srv_out)
+    srv_out.clear()
+
+    let peer_dec = http.Hpack.new()
+
+    // (a) HEADERS(end_stream=false) -> immediate respond_cf_healthz/ping/blob -> trailing empty DATA(end_stream=true)
+    //     Repeated across 100 back-to-back streams verifying 25B/12B wire lengths, RFC 7541 decode, and active() == 0!
+    let pulse_body = b"{\"ok\":true}"
+    let pulse_hdrs = encode_snapshot_cf_hdrs("public, max-age=2", true, "11")
+    let sid: u32 = 1u32
+    for i in 0u64..100u64 {
+        let mode = i % 3u64
+        if mode == 0u64 {
+            let h = open_cf_req(mut srv, sid, "GET", "/healthz", false, mut srv_out)
+            assert !h.end_stream
+            let ok = try { srv.respond_cf_healthz(sid, false, mut srv_out)? } catch { _ => false }
+            assert ok
+            if i >= 3u64 { assert srv_out.len() == 25u64 }
+            let dat: u64 = 0u64
+            let flen0: u64 = (srv_out.view_of()[dat].to_u64() << 16) | (srv_out.view_of()[dat + 1u64].to_u64() << 8) | srv_out.view_of()[dat + 2u64].to_u64()
+            let blk0 = srv_out.view_of()[dat + 9u64 .. dat + 9u64 + flen0]
+            let df = match try peer_dec.decode(blk0) {
+                .Ok(fs) => fs,
+                .Err(e) => { std.test.assert_eq("m0", "${i}:${sid}:${e}", "ok"); [] }
+            }
+            let ds = sid
+            dat = 9u64 + flen0
+            let db = skip_next_h2_data(srv_out.view_of(), mut dat)
+            assert ds == sid && std.bytes.eq(db, b"ok\n")
+            assert field_val_eq(df, ":status", "200")
+            assert field_val_eq(df, "cf-cloudflared-response-meta", CF_META_ORIGIN)
+            assert field_val_eq(df, "cf-cloudflared-response-headers", HEALTHZ_CF_HDRS)
+            assert field_val_eq(df, "content-length", "3")
+        } else if mode == 1u64 {
+            let h = open_cf_req(mut srv, sid, "POST", "/api/ping", false, mut srv_out)
+            assert !h.end_stream
+            let ok = try { srv.respond_cf_ping(sid, mut srv_out)? } catch { _ => false }
+            assert ok
+            if i >= 3u64 { assert srv_out.len() == 12u64 }
+            let dat: u64 = 0u64
+            let flen1: u64 = (srv_out.view_of()[dat].to_u64() << 16) | (srv_out.view_of()[dat + 1u64].to_u64() << 8) | srv_out.view_of()[dat + 2u64].to_u64()
+            let fl = srv_out.view_of()[dat + 4u64]
+            let blk1 = srv_out.view_of()[dat + 9u64 .. dat + 9u64 + flen1]
+            let df = match try peer_dec.decode(blk1) {
+                .Ok(fs) => fs,
+                .Err(e) => { std.test.assert_eq("m1", "${i}:${sid}:${e}", "ok"); [] }
+            }
+            let ds = sid
+            assert ds == sid && fl == 0x05u8
+            assert field_val_eq(df, ":status", "204")
+            assert field_val_eq(df, "cf-cloudflared-response-meta", CF_META_ORIGIN)
+            assert field_val_eq(df, "cf-cloudflared-response-headers", PING_CF_HDRS)
+        } else {
+            let h = open_cf_req(mut srv, sid, "GET", "/api/pulse-public", false, mut srv_out)
+            assert !h.end_stream
+            let ok = try { srv.respond_cf_blob(sid, 200u16, pulse_hdrs, "11", pulse_body, false, mut srv_out)? } catch { _ => false }
+            assert ok
+            let dat: u64 = 0u64
+            let flen2: u64 = (srv_out.view_of()[dat].to_u64() << 16) | (srv_out.view_of()[dat + 1u64].to_u64() << 8) | srv_out.view_of()[dat + 2u64].to_u64()
+            let blk2 = srv_out.view_of()[dat + 9u64 .. dat + 9u64 + flen2]
+            let df = match try peer_dec.decode(blk2) {
+                .Ok(fs) => fs,
+                .Err(e) => { std.test.assert_eq("m2", "${i}:${sid}:${e}", "ok"); [] }
+            }
+            let ds = sid
+            dat = 9u64 + flen2
+            let db = skip_next_h2_data(srv_out.view_of(), mut dat)
+            assert ds == sid && std.bytes.eq(db, pulse_body)
+            assert field_val_eq(df, ":status", "200")
+            assert field_val_eq(df, "cf-cloudflared-response-headers", pulse_hdrs)
+            assert field_val_eq(df, "content-length", "11")
+        }
+        srv_out.clear()
+        // Stream stays open for incoming empty DATA(END_STREAM)
+        assert srv.active() == 1u64
+        let end_data = std.bytes.Bytes.new()
+        push_test_h2_frame(mut end_data, 0u8, 0x01u8, sid, b"")
+        let eat: u64 = 0u64
+        match try srv.receive_cf_stream(end_data.view_of(), mut eat, mut srv_out) {
+            .Ok(http.H2CfEvent.Data { stream: es, bytes: eb, end_stream: eend }) => {
+                assert es == sid && eb.len() == 0u64 && eend
+            }
+            _ => assert false,
+        }
+        assert srv_out.len() == 0u64 // NO RST_STREAM or error!
+        assert srv.active() == 0u64
+        sid += 2u32
+    }
+
+    // (b) Peer advertises SETTINGS_HEADER_TABLE_SIZE = 1024 (< 4096, >= 512): MUST reset to 0,
+    //     restore to 1024 (0x3f 0xe1 0x07), re-prime, and emit 25B /healthz + 12B /api/ping!
+    let s1024 = std.bytes.Bytes.new()
+    s1024.push_u16_be(1u16)
+    s1024.push_u32_be(1024u32)
+    let f1024 = std.bytes.Bytes.new()
+    push_test_h2_frame(mut f1024, 4u8, 0u8, 0u32, s1024.view_of())
+    iat = 0u64
+    let _ = try srv.receive_cf_stream(f1024.view_of(), mut iat, mut srv_out)
+    assert srv.peer_table() == 1024u64
+    srv_out.clear()
+
+    let _ = open_cf_req(mut srv, sid, "GET", "/healthz", false, mut srv_out)
+    assert try { srv.respond_cf_healthz(sid, false, mut srv_out)? } catch { _ => false }
+    assert srv_out.view_of()[9] == 0x20u8
+    assert srv_out.view_of()[10] == 0x3fu8 && srv_out.view_of()[11] == 0xe1u8 && srv_out.view_of()[12] == 0x07u8
+    let dat: u64 = 0u64
+    let flb1: u64 = (srv_out.view_of()[dat].to_u64() << 16) | (srv_out.view_of()[dat + 1u64].to_u64() << 8) | srv_out.view_of()[dat + 2u64].to_u64()
+    let df1 = match try peer_dec.decode(srv_out.view_of()[9u64 .. 9u64 + flb1]) {
+        .Ok(fs) => fs,
+        .Err(e) => { std.test.assert_eq("df1", "${e}", "ok"); [] }
+    }
+    assert field_val_eq(df1, "cf-cloudflared-response-headers", HEALTHZ_CF_HDRS)
+    srv_out.clear()
+    let end1 = std.bytes.Bytes.new()
+    push_test_h2_frame(mut end1, 0u8, 0x01u8, sid, b"")
+    iat = 0u64
+    let _ = try srv.receive_cf_stream(end1.view_of(), mut iat, mut srv_out)
+    assert srv.active() == 0u64 && srv_out.len() == 0u64
+    sid += 2u32
+
+    let _ = open_cf_req(mut srv, sid, "GET", "/healthz", false, mut srv_out)
+    assert try { srv.respond_cf_healthz(sid, false, mut srv_out)? } catch { _ => false }
+    assert srv_out.len() == 25u64
+    dat = 0u64
+    let flb2: u64 = (srv_out.view_of()[dat].to_u64() << 16) | (srv_out.view_of()[dat + 1u64].to_u64() << 8) | srv_out.view_of()[dat + 2u64].to_u64()
+    let df2 = match try peer_dec.decode(srv_out.view_of()[9u64 .. 9u64 + flb2]) {
+        .Ok(fs) => fs,
+        .Err(e) => { std.test.assert_eq("df2", "${e}", "ok"); [] }
+    }
+    assert field_val_eq(df2, "content-length", "3")
+    srv_out.clear()
+    let end2 = std.bytes.Bytes.new()
+    push_test_h2_frame(mut end2, 0u8, 0x01u8, sid, b"")
+    iat = 0u64
+    let _ = try srv.receive_cf_stream(end2.view_of(), mut iat, mut srv_out)
+    assert srv.active() == 0u64
+    sid += 2u32
+
+    // Also test /api/ping priming at peer_table = 1024
+    let _ = open_cf_req(mut srv, sid, "POST", "/api/ping", false, mut srv_out)
+    assert try { srv.respond_cf_ping(sid, mut srv_out)? } catch { _ => false }
+    let flb3a: u64 = (srv_out.view_of()[0].to_u64() << 16) | (srv_out.view_of()[1].to_u64() << 8) | srv_out.view_of()[2].to_u64()
+    let _df3a: Vec<http.H2Field> = match try peer_dec.decode(srv_out.view_of()[9u64 .. 9u64 + flb3a]) {
+        .Ok(fs) => fs,
+        .Err(e) => { std.test.assert_eq("df3a", "${e}", "ok"); [] }
+    }
+    srv_out.clear()
+    let end3 = std.bytes.Bytes.new()
+    push_test_h2_frame(mut end3, 0u8, 0x01u8, sid, b"")
+    iat = 0u64
+    let _ = try srv.receive_cf_stream(end3.view_of(), mut iat, mut srv_out)
+    sid += 2u32
+    let _ = open_cf_req(mut srv, sid, "POST", "/api/ping", false, mut srv_out)
+    assert try { srv.respond_cf_ping(sid, mut srv_out)? } catch { _ => false }
+    assert srv_out.len() == 12u64
+    dat = 0u64
+    let flb3: u64 = (srv_out.view_of()[dat].to_u64() << 16) | (srv_out.view_of()[dat + 1u64].to_u64() << 8) | srv_out.view_of()[dat + 2u64].to_u64()
+    let df3 = match try peer_dec.decode(srv_out.view_of()[9u64 .. 9u64 + flb3]) {
+        .Ok(fs) => fs,
+        .Err(e) => { std.test.assert_eq("df3", "${e}", "ok"); [] }
+    }
+    assert field_val_eq(df3, "cf-cloudflared-response-headers", PING_CF_HDRS)
+    srv_out.clear()
+    let end4 = std.bytes.Bytes.new()
+    push_test_h2_frame(mut end4, 0u8, 0x01u8, sid, b"")
+    iat = 0u64
+    let _ = try srv.receive_cf_stream(end4.view_of(), mut iat, mut srv_out)
+    assert srv.active() == 0u64
+}
+
+priv fn make_test_site(ai_addr: str) -> SharedSite needs { std.sys.Env, std.sys.Fs } {
+    let cfg = load_site_config()
+    cfg.ai_addr = ai_addr.clone()
+    cfg.ring_state_path = "/tmp/biscuit_test_ring_ai.json"
+    let inner = SiteInner {
+        visits: VisitorStore.empty(),
+        active_visitors: Map.new<str, i64>(),
+        ring: ring_default_state(),
+        ring_supported: true,
+        ring_rate: RingRateLimiter.new(),
+        ring_dirty_hw: false,
+        ring_cached_json: [],
+        ring_cached_cf_hdrs: "",
+        ring_cached_cl: "0",
+        runtime: RuntimeState.empty(),
+        operator_token: "",
+        start_wall_ns: 0i64,
+        start_mono_ns: 0u64,
+        prev_cpu_total: [],
+        prev_cpu_idle: [],
+        prev_cpu_all_total: 0u64,
+        prev_cpu_all_idle: 0u64,
+        prev_cpu_mono_ns: 0u64,
+        prev_net_rx: 0u64,
+        prev_net_tx: 0u64,
+        prev_net_mono_ns: 0u64,
+        prev_req_total: 0u64,
+        prev_req_mono_ns: 0u64,
+        current_rps: 0.0,
+        cached_storage_mono_ns: 0u64,
+        cached_storage: [],
+        last_pulse_stats_ready: false,
+        last_cpu_info: CpuInfo { cores: 0u64, overall_percent: 0.0, max_freq_mhz: 0u64, sampled: false, load_0: 0.0, load_1: 0.0, load_2: 0.0 },
+        last_mem_info: MemoryInfo { total_kb: 0u64, free_kb: 0u64, available_kb: 0u64, buffers_kb: 0u64, cached_kb: 0u64, used_kb: 0u64, used_percent: 0.0 },
+        last_thermal: [],
+        last_net_rx_sec: 0.0,
+        last_net_tx_sec: 0.0,
+        last_als: als_empty_reading(),
+        last_pmu: pmu_empty_sample(),
+        prev_pmu_cycles: 0u64,
+        prev_pmu_req_total: 0u64,
+        last_cycles_per_req: 0.0,
+        last_uptime_sec: 0.0,
+    }
+    refresh_ring_cache_inner(mut inner)
+    SharedSite {
+        cfg: std.sync.Shared.new(move cfg),
+        atomics: std.sync.Shared.new(SiteAtomics.new(4u64, false)),
+        inner: std.sync.Shared.new(std.sync.Mutex.new(move inner)),
+        snap: std.sync.Shared.new(std.sync.Mutex.new(SnapshotCache.empty())),
+        bus: BroadcastBus.new(),
+    }
+}
+
+priv struct MockAiResult {
+    pub seen_req: str,
+}
+
+test "ai routes serve /ai HTML with ETag/304/br/gzip, proxy /api/ai/* offline 503 and live 200" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, BiscuitSys } {
+        // 1. Offline AI daemon returns clean 503 JSON.
+        let site_off = make_test_site("127.0.0.1:19899")
+        for ai_p in ["/ai", "/ai/"] {
+            let p = ai_p.clone()
+            let r_raw = dispatch_request(site_off, HttpRequest { method: "GET", path: p.clone(), query: "", headers: [], body: [], remote_addr: "@" })
+            assert r_raw.status == 200u16
+            let etag = header_get(r_raw.headers, "etag")
+            assert etag.len > 0u64
+            assert header_get(r_raw.headers, "cache-control") == "public, max-age=60"
+            assert header_get(r_raw.headers, "content-type") == "text/html; charset=utf-8"
+
+            let r_br = dispatch_request(site_off, HttpRequest { method: "GET", path: p.clone(), query: "", headers: [("Accept-Encoding", "br, gzip")], body: [], remote_addr: "@" })
+            assert r_br.status == 200u16 && header_get(r_br.headers, "content-encoding") == "br"
+            assert r_br.body.len() == AI_BR_LEN
+
+            let r_gz = dispatch_request(site_off, HttpRequest { method: "GET", path: p.clone(), query: "", headers: [("Accept-Encoding", "gzip")], body: [], remote_addr: "@" })
+            assert r_gz.status == 200u16 && header_get(r_gz.headers, "content-encoding") == "gzip"
+            assert r_gz.body.len() == AI_GZ_LEN
+
+            let r_head = dispatch_request(site_off, HttpRequest { method: "HEAD", path: p.clone(), query: "", headers: [], body: [], remote_addr: "@" })
+            assert r_head.status == 200u16 && r_head.body.len() == 0u64
+
+            let r_304 = dispatch_request(site_off, HttpRequest { method: "GET", path: p.clone(), query: "", headers: [("If-None-Match", etag)], body: [], remote_addr: "@" })
+            assert r_304.status == 304u16 && r_304.body.len() == 0u64
+
+            let r_405 = dispatch_request(site_off, HttpRequest { method: "POST", path: p, query: "", headers: [], body: [], remote_addr: "@" })
+            assert r_405.status == 405u16
+        }
+
+        let r_off = dispatch_request(site_off, HttpRequest { method: "GET", path: "/api/ai/status", query: "", headers: [], body: [], remote_addr: "@" })
+        assert r_off.status == 503u16
+        assert header_get(r_off.headers, "cache-control") == "no-store"
+        let off_txt = try { std.bytes.to_str(r_off.body.view_of())? } catch { std.Malformed { .. } => "" }
+        assert off_txt.contains("ai_offline")
+        site_off.drop()
+
+        // 2. Live loopback mock AI responder verifies path rewrite, query preservation, and trusted X-Client-IP.
+        let .Ok(listener) = try std.os.tcp_listen(0x7F00_0001u32, 0u16, 4i32) else { assert false; return }
+        let .Ok(port) = try std.os.port_of(listener) else { assert false; return }
+        let srv_res = std.sys.Thread.spawn(move listener, std.sys.Thread.Options { name: .Some("mock-ai") }, { move lfd =>
+            defer std.sys.Net.close_quiet(move lfd)
+            let cfd = try { std.os.accept(lfd)? } catch { _ => return "" }
+            defer std.sys.Net.close_quiet(move cfd)
+            let rx = std.bytes.Bytes.with_capacity(2048u64)
+            let _ = try std.sys.Net.recv_upto(cfd, mut rx, 2048u64)
+            let seen = try { std.bytes.to_str(rx.view_of())? } catch { std.Malformed { .. } => "" }
+            let body = "{\"ok\":true,\"mock\":true}"
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n${body}"
+            let rb: [u8] = resp
+            let _ = try std.sys.Net.send(cfd, rb)
+            seen
+        })
+        let srv_thread = match srv_res {
+            .Ok(t) => move t,
+            .Err(e) => {
+                std.sys.Net.close_quiet(move e.arg)
+                assert false
+                return
+            }
+        }
+
+        let site_live = make_test_site("127.0.0.1:${port}")
+        let r_live = dispatch_request(site_live, HttpRequest {
+            method: "GET",
+            path: "/api/ai/status",
+            query: "since=7&client_id=abc123",
+            headers: [
+                ("CF-Connecting-IP", "203.0.113.7"),
+                ("X-Client-IP", "1.2.3.4"),
+            ],
+            body: [],
+            remote_addr: "@",
+        })
+        let seen_req = std.sys.Thread.join(move srv_thread)
+        assert r_live.status == 200u16
+        assert header_get(r_live.headers, "cache-control") == "no-store"
+        assert header_get(r_live.headers, "x-content-type-options") == "nosniff"
+        let live_txt = try { std.bytes.to_str(r_live.body.view_of())? } catch { std.Malformed { .. } => "" }
+        assert live_txt == "{\"ok\":true,\"mock\":true}"
+        assert seen_req.starts_with("GET /ai/status?since=7&client_id=abc123 HTTP/1.1\r\n")
+        assert seen_req.contains("X-Client-IP: 203.0.113.7\r\n")
+        assert !seen_req.contains("1.2.3.4")
+        site_live.drop()
+    }
+}
+
+test "ring POST honors X-Biscuit-AI: 1 strictly on direct loopback and ignores spoofing" {
+    provide { std.sys.Host, BiscuitSys } {
+        let site = make_test_site("127.0.0.1:19899")
+        let body1: Vec<u8> = []
+        body1.push_bytes(b"{\"color\":\"#ff00aa\",\"pattern\":\"aurora\"}")
+        let body2: Vec<u8> = []
+        body2.push_bytes(b"{\"color\":\"#00e5ff\",\"pattern\":\"comet\"}")
+
+        // Direct loopback with X-Biscuit-AI: 1 succeeds twice back-to-back (bypass rate limit) and sets "biscuit ai".
+        let r1 = dispatch_request(site, HttpRequest {
+            method: "POST",
+            path: "/api/ring",
+            query: "",
+            headers: [("X-Biscuit-AI", "1")],
+            body: body1.clone(),
+            remote_addr: "127.0.0.1:54321",
+        })
+        assert r1.status == 200u16
+        let t1 = try { std.bytes.to_str(r1.body.view_of())? } catch { std.Malformed { .. } => "" }
+        assert t1.contains("\"setBy\":\"biscuit ai\"")
+
+        let r2 = dispatch_request(site, HttpRequest {
+            method: "POST",
+            path: "/api/ring",
+            query: "",
+            headers: [("x-biscuit-ai", "1")],
+            body: body2,
+            remote_addr: "127.0.0.1:54322",
+        })
+        assert r2.status == 200u16
+        let t2 = try { std.bytes.to_str(r2.body.view_of())? } catch { std.Malformed { .. } => "" }
+        assert t2.contains("\"setBy\":\"biscuit ai\"")
+
+        // Cloudflare tunnel ("@") with spoofed CF-Connecting-IP: 127.0.0.1 + X-Biscuit-AI: 1 MUST NOT bypass or attribute.
+        let r3 = dispatch_request(site, HttpRequest {
+            method: "POST",
+            path: "/api/ring",
+            query: "",
+            headers: [("X-Biscuit-AI", "1"), ("CF-Connecting-IP", "127.0.0.1")],
+            body: body1.clone(),
+            remote_addr: "@",
+        })
+        assert r3.status == 200u16
+        let t3 = try { std.bytes.to_str(r3.body.view_of())? } catch { std.Malformed { .. } => "" }
+        assert !t3.contains("biscuit ai")
+
+        // Immediate second spoofed call IS rate limited (429)!
+        let r4 = dispatch_request(site, HttpRequest {
+            method: "POST",
+            path: "/api/ring",
+            query: "",
+            headers: [("X-Biscuit-AI", "1"), ("CF-Connecting-IP", "127.0.0.1")],
+            body: body1.clone(),
+            remote_addr: "@",
+        })
+        assert r4.status == 429u16
+
+        // Direct LAN peer with X-Biscuit-AI: 1 MUST NOT bypass or attribute either.
+        let r5 = dispatch_request(site, HttpRequest {
+            method: "POST",
+            path: "/api/ring",
+            query: "",
+            headers: [("X-Biscuit-AI", "1")],
+            body: body1,
+            remote_addr: "192.168.1.50:12345",
+        })
+        assert r5.status == 429u16
+        site.drop()
+    }
+}
+
+test "BroadcastBus ring wraparound, catch-up since, SSE framing, and query parsing" {
+    provide { std.sys.Host, BiscuitSys } {
+        let bus = BroadcastBus.new()
+        assert bus.live_latest_seq() == 0u64
+        assert bus.ai_latest_seq() == 0u64
+
+        // Push 70 live events (> LIVE_RING_CAP=64) to exercise wraparound.
+        for i in 1u64..71u64 {
+            let ev = if (i % 5u64) == 0u64 { "ring" } else { "pulse" }
+            let seq = bus.publish_live(ev, "{\"n\":${i}}")
+            assert seq == i
+        }
+        assert bus.live_latest_seq() == 70u64
+
+        // Catch-up from stale since=0 returns exact retained tail [7..70] (64 items).
+        let (all_live, lat_l) = bus.live_events_since(0u64)
+        assert lat_l == 70u64
+        assert all_live.len() == LIVE_RING_CAP
+        assert all_live[0].seq == 7u64
+        assert all_live[63].seq == 70u64
+
+        // Catch-up from mid-stream since=67 returns [68, 69, 70].
+        let (tail_l, _) = bus.live_events_since(67u64)
+        assert tail_l.len() == 3u64
+        assert tail_l[0].seq == 68u64 && tail_l[2].seq == 70u64
+
+        // Catch-up from latest returns empty.
+        let (none_l, _) = bus.live_events_since(70u64)
+        assert none_l.len() == 0u64
+
+        // Push 260 AI events (> AI_RING_CAP=256) to exercise wraparound & daemon_seq tracking.
+        for i in 1u64..261u64 {
+            let seq = bus.publish_ai(i * 10u64, "token", "{\"t\":${i}}")
+            assert seq == i
+        }
+        assert bus.ai_latest_seq() == 260u64
+        assert bus.ai_last_daemon_seq() == 2600u64
+        let (all_ai, lat_a) = bus.ai_events_since(0u64)
+        assert lat_a == 260u64
+        assert all_ai.len() == AI_RING_CAP
+        assert all_ai[0].seq == 5u64 && all_ai[255].seq == 260u64
+        let (mid_ai, _) = bus.ai_events_since(258u64)
+        assert mid_ai.len() == 2u64 && mid_ai[0].daemon_seq == 2590u64 && mid_ai[1].daemon_seq == 2600u64
+
+        // Latest live pulse snapshot skips trailing ring event #70 (last pulse was #69).
+        let (lp_json, lp_seq) = bus.live_snapshot()
+        assert lp_seq == 70u64
+        assert lp_json == "{\"n\":69}"
+
+        // Initial chunks include retry directive and status/pulse payloads.
+        let (live_init, live_init_seq) = build_live_initial_chunk(bus)
+        let live_init_s = try { std.bytes.to_str(live_init.view_of())? } catch { std.Malformed { .. } => "" }
+        assert live_init_seq == 70u64
+        assert live_init_s.starts_with("retry: 1500\n\n")
+        assert live_init_s.contains("event: pulse\ndata: {\"n\":69}\n\n")
+
+        let (ai_off, _) = build_ai_initial_chunk(bus, false, 260u64)
+        let ai_off_s = try { std.bytes.to_str(ai_off.view_of())? } catch { std.Malformed { .. } => "" }
+        assert ai_off_s.contains("event: status\ndata: {\"connected\":false,\"offline\":true}\n\n")
+
+        let (ai_on, ai_on_seq) = build_ai_initial_chunk(bus, true, 258u64)
+        let ai_on_s = try { std.bytes.to_str(ai_on.view_of())? } catch { std.Malformed { .. } => "" }
+        assert ai_on_seq == 260u64
+        assert ai_on_s.contains("event: status\ndata: {\"connected\":true,\"offline\":false}\n\n")
+        assert ai_on_s.contains("id: 259\nevent: token\ndata: {\"t\":259}\n\n")
+        assert ai_on_s.contains("id: 260\nevent: token\ndata: {\"t\":260}\n\n")
+
+        // SSE framing: single-line, multi-line (\n and \r\n), zero id omits id: line.
+        let f1 = format_sse_frame(42u64, "ring", "{\"ok\":true}")
+        let f1_s = try { std.bytes.to_str(f1.view_of())? } catch { std.Malformed { .. } => "" }
+        assert f1_s == "id: 42\nevent: ring\ndata: {\"ok\":true}\n\n"
+        let f2 = format_sse_frame(0u64, "status", "line1\r\nline2\nline3")
+        let f2_s = try { std.bytes.to_str(f2.view_of())? } catch { std.Malformed { .. } => "" }
+        assert f2_s == "event: status\ndata: line1\ndata: line2\ndata: line3\n\n"
+
+        // Query parsing edge cases.
+        assert parse_since_query("") == 0u64
+        assert parse_since_query("foo=bar") == 0u64
+        assert parse_since_query("since=123") == 123u64
+        assert parse_since_query("a=1&since=999&b=2") == 999u64
+        assert parse_since_query("since=bad") == 0u64
+
+        bus.drop()
+    }
+}
+
+test "SSE metrics exposition and live H2 /api/live + /api/ai/stream path parsing" {
+    provide { std.sys.Host, BiscuitSys } {
+        let site = make_test_site("127.0.0.1:19899")
+        std.sync.Shared.with(site.atomics, { a =>
+            std.sync.Atomic.store(a.sse_active_streams, 7i64, std.sync.Ordering.Relaxed)
+            std.sync.Atomic.store(a.sse_events_pushed, 42u64, std.sync.Ordering.Relaxed)
+            std.sync.Atomic.store(a.ai_stream_connected, 1u32, std.sync.Ordering.Relaxed)
+        })
+        let mr = handle_metrics_request(site, HttpRequest { method: "GET", path: "/metrics", query: "", headers: [], body: [], remote_addr: "127.0.0.1:1234" })
+        assert mr.status == 200u16
+        let mtxt = try { std.bytes.to_str(mr.body.view_of())? } catch { std.Malformed { .. } => "" }
+        assert mtxt.contains("biscuit_sse_active_streams 7\n")
+        assert mtxt.contains("biscuit_sse_events_pushed_total 42\n")
+        assert mtxt.contains("biscuit_ai_stream_connected 1\n")
+
+        // Verify H2 receive_cf_stream parses GET /api/live and GET /api/ai/stream?since=5 cleanly.
+        let srv_out = std.bytes.Bytes.new()
+        let cfg = http.H2Config { max_streams: 64u32, mode: .Streaming, initial_stream_window: 65_535u32, connection_window: 65_535u32 }
+        let srv = http.H2Conn.open_with_key(.Server, cfg, std.crypto.SipKey.from_bytes([9u8; 16]), mut srv_out)
+        srv.enable_cf_hpack()
+        srv_out.clear()
+        let init = std.bytes.Bytes.new()
+        init.push_str(http.H2_PREFACE)
+        push_test_h2_frame(mut init, 4u8, 0u8, 0u32, b"")
+        let iat: u64 = 0u64
+        let _ = try srv.receive_cf_stream(init.view_of(), mut iat, mut srv_out)
+        srv_out.clear()
+
+        let h_live = open_cf_req(mut srv, 1u32, "GET", "/api/live", false, mut srv_out)
+        assert h_live.method == "GET" && h_live.raw_path == "/api/live" && !h_live.end_stream
+        let h_ai = open_cf_req(mut srv, 3u32, "GET", "/api/ai/stream?since=5", false, mut srv_out)
+        assert h_ai.method == "GET" && h_ai.raw_path == "/api/ai/stream?since=5" && !h_ai.end_stream
+        let (ai_p, ai_q) = split_path_query(h_ai.raw_path)
+        assert ai_p == "/api/ai/stream" && parse_since_query(ai_q) == 5u64
+
+        // Verify initial catch-up burst cap stays bounded under 1 H2 frame window.
+        for i in 1u64..121u64 {
+            let big = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            let _ = site.bus.publish_ai(i, "delta", "{\"d\":\"${big}\"}")
+        }
+        let (capped, cap_seq) = build_ai_initial_chunk(site.bus, true, 0u64)
+        assert cap_seq == 120u64
+        assert capped.len() <= SSE_INIT_AI_MAX_BYTES + 512u64
+        let capped_s = try { std.bytes.to_str(capped.view_of())? } catch { std.Malformed { .. } => "" }
+        assert capped_s.contains("id: 120\n")
+
+        // Verify ring POST publishes to BroadcastBus live channel.
+        let rbody: Vec<u8> = []
+        rbody.push_bytes(b"{\"color\":\"#112233\",\"pattern\":\"wave\"}")
+        let rr = dispatch_request(site, HttpRequest {
+            method: "POST",
+            path: "/api/ring",
+            query: "",
+            headers: [("X-Biscuit-AI", "1")],
+            body: rbody,
+            remote_addr: "127.0.0.1:50000",
+        })
+        assert rr.status == 200u16
+        let (revs, rlat) = site.bus.live_events_since(0u64)
+        assert rlat == 1u64 && revs.len() == 1u64
+        assert revs[0].event_name == "ring"
+        assert revs[0].json_payload.contains("#112233")
+
+        site.drop()
+    }
+}
+
+test "LAN HTTP/1.1 multiplexed SSE server streams live + AI events and cleans up on close" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, BiscuitSys } {
+        let site = make_test_site("127.0.0.1:19899")
+        let _ = site.bus.publish_live("pulse", "{\"boot\":1}")
+        let .Ok(probe_l) = try std.os.tcp_listen(0x7F00_0001u32, 0u16, 4i32) else { assert false; return }
+        let .Ok(port) = try std.os.port_of(probe_l) else { assert false; return }
+        std.sys.Net.close_quiet(move probe_l)
+
+        let args = HttpListenerArgs { site: site.share(), addr: "127.0.0.1:${port}", is_metrics: false }
+        let srv_res = std.sys.Thread.spawn(move args, std.sys.Thread.Options { name: .Some("lan-sse-test") }, { move a =>
+            run_http_listener(move a)
+        })
+        let srv_t = match srv_res {
+            .Ok(t) => move t,
+            .Err(e) => { e.arg.site.drop(); assert false; return }
+        }
+        std.time.sleep(std.time.millis(80i64))
+
+        let sa = try { std.sys.SocketAddr.parse("127.0.0.1:${port}")? } catch { _ => { site.request_shutdown(); std.sys.Thread.join(move srv_t); site.drop(); assert false; return } }
+        let cfd = try { std.sys.Net.connect(sa, .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }))? } catch { _ => { site.request_shutdown(); std.sys.Thread.join(move srv_t); site.drop(); assert false; return } }
+        let _ = try std.sys.Net.send(cfd, b"GET /api/live HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        std.time.sleep(std.time.millis(120i64))
+
+        let rx = std.bytes.Bytes.with_capacity(1024u64)
+        let _ = try std.sys.Net.recv_upto(cfd, mut rx, 1024u64)
+        let first = try { std.bytes.to_str(rx.view_of())? } catch { std.Malformed { .. } => "" }
+        assert first.contains("HTTP/1.1 200 OK\r\n")
+        assert first.contains("Content-Type: text/event-stream; charset=utf-8\r\n")
+        assert first.contains("event: pulse\ndata: {\"boot\":1}\n\n")
+
+        // Push a live ring event and verify subscriber receives it cleanly.
+        let _ = site.bus.publish_live("ring", "{\"color\":\"#ff00ff\"}")
+        std.time.sleep(std.time.millis(120i64))
+        rx.clear()
+        let _ = try std.sys.Net.recv_upto(cfd, mut rx, 1024u64)
+        let second = try { std.bytes.to_str(rx.view_of())? } catch { std.Malformed { .. } => "" }
+        assert second.contains("event: ring\ndata: {\"color\":\"#ff00ff\"}\n\n")
+
+        std.sys.Net.close_quiet(move cfd)
+        std.time.sleep(std.time.millis(120i64))
+        let active_after = std.sync.Shared.with(site.atomics, { a =>
+            std.sync.Atomic.load(a.sse_active_streams, std.sync.Ordering.Relaxed)
+        })
+        assert active_after == 0i64
+
+        site.request_shutdown()
+        std.sys.Thread.join(move srv_t)
+        site.drop()
+    }
+}
+
+test "AI SSE bridge thread parses chunked SSE events, updates connected gauge, and clears on EOF" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, BiscuitSys } {
+        let .Ok(listener) = try std.os.tcp_listen(0x7F00_0001u32, 0u16, 4i32) else { assert false; return }
+        let .Ok(port) = try std.os.port_of(listener) else { assert false; return }
+        let site = make_test_site("127.0.0.1:${port}")
+
+        let mock_res = std.sys.Thread.spawn(move listener, std.sys.Thread.Options { name: .Some("mock-ai-sse") }, { move lfd =>
+            defer std.sys.Net.close_quiet(move lfd)
+            let cfd = try { std.os.accept(lfd)? } catch { _ => return "" }
+            defer std.sys.Net.close_quiet(move cfd)
+            let rx = std.bytes.Bytes.with_capacity(1024u64)
+            let _ = try std.sys.Net.recv_upto(cfd, mut rx, 1024u64)
+            let req = try { std.bytes.to_str(rx.view_of())? } catch { std.Malformed { .. } => "" }
+            let ev1 = "id: 7\nevent: token\ndata: {\"w\":\"hello\"}\n\n"
+            let ev2 = "id: 8\nevent: done\ndata: {\"ok\":true}\n\n"
+            let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+            let hb: [u8] = hdr
+            let _ = try std.sys.Net.send(cfd, hb)
+            let c1 = "${ev1.len}\r\n" // wait: hex length!
+            let _ = c1
+            let c1b = std.bytes.Bytes.new()
+            c1b.push_hex(ev1.len, 0u64, std.enc.Case.Lower)
+            c1b.push_str("\r\n${ev1}\r\n")
+            let _ = try std.sys.Net.send(cfd, c1b.view_of())
+            std.time.sleep(std.time.millis(60i64))
+            let c2b = std.bytes.Bytes.new()
+            c2b.push_hex(ev2.len, 0u64, std.enc.Case.Lower)
+            c2b.push_str("\r\n${ev2}\r\n0\r\n\r\n")
+            let _ = try std.sys.Net.send(cfd, c2b.view_of())
+            req
+        })
+        let mock_t = match mock_res {
+            .Ok(t) => move t,
+            .Err(e) => { std.sys.Net.close_quiet(move e.arg); site.drop(); assert false; return }
+        }
+
+        let br_res = std.sys.Thread.spawn(site.share(), std.sys.Thread.Options { name: .Some("ai-bridge-test") }, { move s =>
+            run_ai_stream_bridge(move s)
+        })
+        let br_t = match br_res {
+            .Ok(t) => move t,
+            .Err(e) => { e.arg.drop(); let _ = std.sys.Thread.join(move mock_t); site.drop(); assert false; return }
+        }
+
+        // Wait until both events arrive.
+        let waited: u64 = 0u64
+        while waited < 2000u64 {
+            if site.bus.ai_last_daemon_seq() >= 8u64 { break }
+            std.time.sleep(std.time.millis(20i64))
+            waited += 20u64
+        }
+        let req_seen = std.sys.Thread.join(move mock_t)
+        assert req_seen.starts_with("GET /ai/stream?since=0 HTTP/1.1\r\n")
+        assert site.bus.ai_last_daemon_seq() == 8u64
+        let (evs, _) = site.bus.ai_events_since(0u64)
+        let saw_tok = false
+        let saw_done = false
+        for ev in evs {
+            if ev.event_name == "token" && ev.daemon_seq == 7u64 && ev.data_json == "{\"w\":\"hello\"}" { saw_tok = true }
+            if ev.event_name == "done" && ev.daemon_seq == 8u64 && ev.data_json == "{\"ok\":true}" { saw_done = true }
+        }
+        assert saw_tok && saw_done
+
+        site.request_shutdown()
+        std.sys.Thread.join(move br_t)
+        let conn_after = std.sync.Shared.with(site.atomics, { a =>
+            std.sync.Atomic.load(a.ai_stream_connected, std.sync.Ordering.Relaxed)
+        })
+        assert conn_after == 0u32
+        site.drop()
+    }
+}
+
+test "H2 SSE stream stays open after peer empty DATA(END_STREAM) and drops on RST_STREAM" {
+    let srv_out = std.bytes.Bytes.new()
+    let cfg = http.H2Config { max_streams: 64u32, mode: .Streaming, initial_stream_window: 65_535u32, connection_window: 65_535u32 }
+    let srv = http.H2Conn.open_with_key(.Server, cfg, std.crypto.SipKey.from_bytes([7u8; 16]), mut srv_out)
+    srv.enable_cf_hpack()
+    srv_out.clear()
+
+    let init = std.bytes.Bytes.new()
+    init.push_str(http.H2_PREFACE)
+    push_test_h2_frame(mut init, 4u8, 0u8, 0u32, b"")
+    let iat: u64 = 0u64
+    let _ = try srv.receive_cf_stream(init.view_of(), mut iat, mut srv_out)
+    srv_out.clear()
+
+    let _ = open_cf_req(mut srv, 1u32, "GET", "/api/live", false, mut srv_out)
+    let sse_hdrs = build_cf_h2_response_head(
+        200u16,
+        [
+            ("Content-Type", "text/event-stream; charset=utf-8"),
+            ("Cache-Control", "no-cache, no-store"),
+            ("X-Accel-Buffering", "no"),
+            ("X-Content-Type-Options", "nosniff"),
+        ],
+        false,
+        false,
+    )
+    let _ = try srv.send_headers(1u32, move sse_hdrs, false, mut srv_out)
+    let f_init = format_sse_frame(1u64, "pulse", "{\"ok\":true}")
+    let _ = try srv.send_data(1u32, f_init.view_of(), false, mut srv_out)
+    srv_out.clear()
+
+    // Incoming empty DATA(END_STREAM) from Cloudflare origintunneld must NOT close server->client SSE half!
+    let end_in = std.bytes.Bytes.new()
+    push_test_h2_frame(mut end_in, 0u8, 0x01u8, 1u32, b"")
+    let eat: u64 = 0u64
+    let _ = try srv.receive_cf_stream(end_in.view_of(), mut eat, mut srv_out)
+    assert srv.active() == 1u64
+    assert srv.send_credit(1u32) > 0i64
+
+    // Subsequent SSE push succeeds with non-empty DATA frame.
+    let f_next = format_sse_frame(2u64, "ring", "{\"color\":\"#00ff00\"}")
+    let _ = try srv.send_data(1u32, f_next.view_of(), false, mut srv_out)
+    assert srv_out.len() == 9u64 + f_next.len()
+    srv_out.clear()
+
+    // Peer RST_STREAM retires the stream cleanly.
+    let rst = std.bytes.Bytes.new()
+    push_test_h2_frame(mut rst, 3u8, 0u8, 1u32, b"\x00\x00\x00\x08")
+    let rat: u64 = 0u64
+    match try srv.receive_cf_stream(rst.view_of(), mut rat, mut srv_out) {
+        .Ok(http.H2CfEvent.Reset { stream, code }) => {
+            assert stream == 1u32 && code == 8u32
+        }
+        _ => assert false,
+    }
+    assert srv.active() == 0u64
+}

@@ -1,0 +1,384 @@
+namespace biscuit
+
+/// Utility helpers for exact `SITE_CONTRACT.md` parity.
+pub const VISITOR_NOTICE: str = "Yes — the operator can see that you visited. Human visits are counted with time, browser family, and a masked network address. Automated probes and load-test clients are ignored; no cookies or third-party analytics are used."
+pub const PRESENCE_WINDOW_NS: i64 = 90_000_000_000i64
+pub const ZERO_RFC3339: str = "0001-01-01T00:00:00Z"
+
+/// Rounds `value` to nearest multiple of `quantum`, cleaning IEEE-754 `-0.0` noise.
+pub fn round_to(value: f64, quantum: f64) -> f64 {
+    if quantum <= 0.0 { return value }
+    let r = std.f64.round(value / quantum) * quantum
+    let out = if quantum == 0.1 {
+        std.f64.round(r * 10.0) / 10.0
+    } else if quantum == 0.01 {
+        std.f64.round(r * 100.0) / 100.0
+    } else if quantum == 0.001 {
+        std.f64.round(r * 1000.0) / 1000.0
+    } else if quantum == 1.0 {
+        std.f64.round(r)
+    } else {
+        r
+    }
+    if out == 0.0 { 0.0 } else { out }
+}
+
+priv fn push_2d(mut b: std.bytes.Bytes, v: u64) {
+    let d1 = (v / 10u64) % 10u64
+    let d0 = v % 10u64
+    b.push_byte((48u64 + d1).to_u8())
+    b.push_byte((48u64 + d0).to_u8())
+}
+
+priv fn push_4d(mut b: std.bytes.Bytes, v: i64) {
+    let u = if v < 0i64 { 0u64 } else { v.to_u64() }
+    push_2d(mut b, u / 100u64)
+    push_2d(mut b, u % 100u64)
+}
+
+/// Formats UTC epoch nanoseconds as RFC 3339 (`"0001-01-01T00:00:00Z"` when `ns == 0`).
+pub fn format_rfc3339(ns: i64, truncate_sec: bool) -> str {
+    if ns <= 0i64 { return ZERO_RFC3339 }
+    let secs = ns / 1_000_000_000i64
+    let sub_ns = (ns % 1_000_000_000i64).to_u64()
+    let days = secs / 86_400i64
+    let sod = (secs % 86_400i64).to_u64()
+    let date = std.time.civil_from_days(days)
+    let hour = sod / 3600u64
+    let min = (sod % 3600u64) / 60u64
+    let sec = sod % 60u64
+    let b = std.bytes.Bytes.with_capacity(32u64)
+    push_4d(mut b, date.year.to_i64())
+    b.push_byte(45u8)
+    push_2d(mut b, date.month.to_u64())
+    b.push_byte(45u8)
+    push_2d(mut b, date.day.to_u64())
+    b.push_byte(84u8) // 'T'
+    push_2d(mut b, hour)
+    b.push_byte(58u8)
+    push_2d(mut b, min)
+    b.push_byte(58u8)
+    push_2d(mut b, sec)
+    if !truncate_sec && sub_ns > 0u64 {
+        b.push_byte(46u8) // '.'
+        // Trim trailing zeros for Go RFC3339Nano style.
+        let frac = std.bytes.Bytes.with_capacity(9u64)
+        let div: u64 = 100_000_000u64
+        let rem = sub_ns
+        while div > 0u64 {
+            let d = rem / div
+            frac.push_byte((48u64 + d).to_u8())
+            rem = rem % div
+            div = div / 10u64
+        }
+        let end = frac.len()
+        let fv = frac.view_of()
+        while end > 0u64 && fv[end - 1u64] == 48u8 {
+            end -= 1u64
+        }
+        b.push_bytes(fv[0u64 .. end])
+    }
+    b.push_byte(90u8) // 'Z'
+    try { std.bytes.to_str(b.view_of())? } catch { std.Malformed { .. } => ZERO_RFC3339 }
+}
+
+pub fn parse_rfc3339_or_zero(s: str) -> i64 {
+    let t = s.trim()
+    if t.len == 0u64 || t == ZERO_RFC3339 { return 0i64 }
+    let ts = try { std.time.parse_rfc3339(t)? } catch { _ => return 0i64 }
+    if ts.ns < 0i64 { 0i64 } else { ts.ns }
+}
+
+/// Exact `Accept-Encoding` negotiation per `SITE_CONTRACT.md` §1.4.
+pub fn accepts_encoding(header_val: str, target: str) -> bool {
+    if header_val.len == 0u64 { return false }
+    if header_val == target { return true }
+    for part in header_val.split(",") {
+        let fields = part.split(";")
+        if fields.len() == 0u64 { continue }
+        let name = fields[0].trim()
+        if name != target && name != "*" { continue }
+        let rejected = false
+        let i: u64 = 1u64
+        while i < fields.len() {
+            let p = fields[i].trim()
+            if p == "q=0" || p == "q=0.0" || p == "q=0.00" || p == "q=0.000" {
+                rejected = true
+                break
+            }
+            i += 1u64
+        }
+        if !rejected { return true }
+    }
+    false
+}
+
+/// Exact 21-marker synthetic / bot user-agent filter (`SITE_CONTRACT.md` §3.1).
+pub fn synthetic_visitor_ua(ua: str) -> bool {
+    if ua.len == 0u64 { return true }
+    let low = ascii_lower_str(ua.trim())
+    if low.len == 0u64 { return true }
+    low.contains("apachebench")
+        || low.contains("curl")
+        || low.contains("wget")
+        || low.contains("httpie")
+        || low.contains("python-requests")
+        || low.contains("go-http-client")
+        || low.contains("postman")
+        || low.contains("insomnia")
+        || low.contains("headless")
+        || low.contains("bot")
+        || low.contains("spider")
+        || low.contains("crawler")
+        || low.contains("crawling")
+        || low.contains("wrk")
+        || low.contains("vegeta")
+        || low.contains("k6")
+        || low.contains("hey")
+        || low.contains("ab/")
+        || low.contains("artillery")
+        || low.contains("siege")
+        || low.contains("httperf")
+        || low.contains("biscuit-bench")
+}
+
+/// Splits `host:port` or `[ipv6]:port` returning just the host (without brackets).
+pub fn split_remote_host(remote_addr: str) -> str {
+    let t = remote_addr.trim()
+    if t.starts_with("[") {
+        let i: u64 = 1u64
+        while i < t.len {
+            if t.byte(i) == 93u8 { // ']'
+                return t[1u64 .. i].clone()
+            }
+            i += 1u64
+        }
+        return t.clone()
+    }
+    // Count colons: if exactly 1, split off port; otherwise raw IPv6 or literal.
+    let colons: u64 = 0u64
+    let last_colon: u64 = 0u64
+    let i: u64 = 0u64
+    while i < t.len {
+        if t.byte(i) == 58u8 {
+            colons += 1u64
+            last_colon = i
+        }
+        i += 1u64
+    }
+    if colons == 1u64 {
+        return t[0u64 .. last_colon].clone()
+    }
+    t.clone()
+}
+
+pub fn is_loopback_ip(host: str) -> bool {
+    if host == "::1" || host == "127.0.0.1" { return true }
+    match try std.sys.IpAddr.parse(host) {
+        .Ok(std.sys.IpAddr.V4(v4)) => v4.octets()[0] == 127u8,
+        .Ok(std.sys.IpAddr.V6(v6)) => {
+            let b = v6.octets()
+            let i: u64 = 0u64
+            while i < 15u64 {
+                if b[i] != 0u8 { return false }
+                i += 1u64
+            }
+            b[15] == 1u8
+        }
+        .Err(_) => false,
+    }
+}
+
+/// Exact `CF-Connecting-IP` trust rule (`SITE_CONTRACT.md` §3.2):
+/// Trust header ONLY when direct peer is `""`, `"@"`, or loopback.
+pub fn request_client_ip(remote_addr: str, cf_connecting_ip: str) -> str {
+    let remote = split_remote_host(remote_addr)
+    let trusted = remote.len == 0u64 || remote == "@" || is_loopback_ip(remote)
+    if trusted {
+        let cand = cf_connecting_ip.trim()
+        if cand.len > 0u64 {
+            match try std.sys.IpAddr.parse(cand) {
+                .Ok(ip) => {
+                return ip.text()
+            }
+                .Err(_) => ()
+            }
+        }
+    }
+    remote
+}
+
+/// First 16 lowercase hex characters of `SHA-256(ip + "\x00" + ua)`.
+pub fn visitor_id_hex(ip: str, ua: str) -> str {
+    let h = std.crypto.Sha256.new()
+    let ip_b: [u8] = ip
+    let nul: [u8; 1] = b"\x00"
+    let ua_b: [u8] = ua
+    h.update(ip_b)
+    h.update(nul)
+    h.update(ua_b)
+    let dig: [u8; 32] = [0u8; 32]
+    h.finish_into_wipe(mut dig)
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    let i: u64 = 0u64
+    while i < 8u64 {
+        out.push_hex(dig[i].to_u64(), 2u64, std.enc.Case.Lower)
+        i += 1u64
+    }
+    try { std.bytes.to_str(out.view_of())? } catch { std.Malformed { .. } => "0000000000000000" }
+}
+
+/// Masks IP address per `SITE_CONTRACT.md` §3.3 using `×` (U+00D7) and `…` (U+2026).
+pub fn mask_ip(host_in: str) -> str {
+    let host = host_in.trim()
+    if host.len == 0u64 { return "unknown" }
+    let low = ascii_lower_str(host)
+    if host == "127.0.0.1" || host == "::1" || low == "localhost" {
+        return "localhost"
+    }
+    match try std.sys.IpAddr.parse(host) {
+        .Ok(std.sys.IpAddr.V4(v4)) => {
+            let o = v4.octets()
+            "${o[0]}.${o[1]}.×.×"
+        }
+        .Ok(std.sys.IpAddr.V6(v6)) => {
+            let b = v6.octets()
+            // IPv4-mapped IPv6 ::ffff:a.b.c.d
+            let is_v4_mapped = b[10] == 0xffu8 && b[11] == 0xffu8
+            let k: u64 = 0u64
+            while k < 10u64 && is_v4_mapped {
+                if b[k] != 0u8 { is_v4_mapped = false }
+                k += 1u64
+            }
+            if is_v4_mapped {
+                return "${b[12]}.${b[13]}.×.×"
+            }
+            let canon = v6.text()
+            let parts = canon.split(":")
+            if parts.len() >= 2u64 {
+                "${parts[0]}:${parts[1]}::…"
+            } else {
+                "ipv6…"
+            }
+        }
+        .Err(_) => {
+            if host.len > 8u64 {
+                "${host[0u64 .. 4u64]}…"
+            } else {
+                host.clone()
+            }
+        }
+    }
+}
+
+/// Exact case-sensitive browser classification (`SITE_CONTRACT.md` §3.3).
+pub fn browser_name(ua: str) -> str {
+    if ua.len == 0u64 { return "unknown client" }
+    if ua.contains("Firefox/") { return "Firefox" }
+    if ua.contains("Edg/") { return "Edge" }
+    if ua.contains("Chrome/") || ua.contains("Chromium/") { return "Chrome/Chromium" }
+    if ua.contains("Safari/") { return "Safari" }
+    if ua.contains("curl/") { return "curl" }
+    if ua.contains("Wget/") { return "wget" }
+    "other client"
+}
+
+/// Constant-time string comparison for operator Bearer tokens.
+pub fn constant_time_eq(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len != bb.len { return false }
+    let diff: u8 = 0u8
+    let i: u64 = 0u64
+    while i < ab.len {
+        diff = diff | (ab[i] ^ bb[i])
+        i += 1u64
+    }
+    diff == 0u8
+}
+
+/// Case-insensitive header lookup across `(name, value)` pairs.
+pub fn header_get(headers: Vec<(str, str)>, name_low: str) -> str {
+    for pair in headers {
+        let (k, v) = pair
+        if ascii_lower_str(k) == name_low {
+            return v.clone()
+        }
+    }
+    ""
+}
+
+/// Formats a float to at most 2 decimal places (trimmed for Prometheus text metrics).
+pub fn format_f64_2(v: f64) -> str {
+    if v != v { return "0" }
+    let neg = v < 0.0
+    let a = if neg { -v } else { v }
+    let scaled = std.f64.round(a * 100.0).to_u64()
+    let whole = scaled / 100u64
+    let frac = scaled % 100u64
+    let sign = if neg && scaled > 0u64 { "-" } else { "" }
+    if frac == 0u64 {
+        "${sign}${whole}"
+    } else if (frac % 10u64) == 0u64 {
+        "${sign}${whole}.${frac / 10u64}"
+    } else if frac < 10u64 {
+        "${sign}${whole}.0${frac}"
+    } else {
+        "${sign}${whole}.${frac}"
+    }
+}
+
+/// Writes an `f64` cleanly into a `std.json.Writer`, normalizing `-0.0` to `0`.
+pub fn json_field_f64(mut w: std.json.Writer, key: str, v: f64) {
+    let clean = if v == 0.0 || v != v { 0.0 } else { v }
+    w.field_f64(key, clean)
+}
+
+pub fn json_push_f64(mut w: std.json.Writer, v: f64) {
+    let clean = if v == 0.0 || v != v { 0.0 } else { v }
+    w.f64(clean)
+}
+
+/// Safe helper wrapping `std.sys.Fs.read_text` (which has 2 failure types: IoError, Malformed).
+pub fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        _ => .None,
+    }
+}
+
+pub fn atomic_write_file(path: str, data: [u8], mkdir_parent: bool) needs { std.sys.Fs, BiscuitSys } {
+    if mkdir_parent {
+        match try std.path.parent(path) {
+            .Ok(parent) => {
+            if parent.len > 0u64 {
+                let _ = try std.sys.Fs.make_dir_all(parent)
+            }
+        }
+            .Err(_) => ()
+        }
+    }
+    let tmp = "${path}.tmp"
+    let fd = sys_open(tmp, O_WRONLY | 0x0240i32, 0o600u32)
+    // Fallback to std.sys.Fs.write if platform O_CREAT|O_TRUNC bits differ!
+    // Wait: O_CREAT=0x40/O_TRUNC=0x200 on Linux, 0x200/0x400 on macOS.
+    // Let's use std.sys.Fs.write + fchmod? Wait: std.sys.Fs.write handles flags cross-platform!
+    if fd >= 0i32 { sys_close(fd) }
+    let vec: Vec<u8> = Vec.with_capacity(data.len)
+    vec.push_bytes(data)
+    let ok = try {
+        std.sys.Fs.write(tmp, vec)?
+        true
+    } catch {
+        _ => false,
+    }
+    if ok {
+        let rfd = sys_open(tmp, O_RDONLY, 0u32)
+        if rfd >= 0i32 {
+            let _ = sys_fchmod(rfd, 0o600u32)
+            sys_close(rfd)
+        }
+        let _ = try std.sys.Fs.rename(tmp, path)
+    }
+}

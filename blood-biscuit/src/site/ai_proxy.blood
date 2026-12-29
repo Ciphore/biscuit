@@ -1,0 +1,396 @@
+namespace biscuit
+
+/// Non-blocking loopback HTTP/1.1 proxy forwarding `/api/ai/*` to `ECHO_AI_ADDR` (default `127.0.0.1:8082`).
+/// Uses a strict 350ms total deadline so Blood worker threads never stall when `biscuit-llm` is busy or offline.
+priv const AI_PROXY_TIMEOUT_NS: u64 = 350_000_000u64
+priv const AI_PROXY_MAX_REQ_BODY: u64 = 4096u64
+priv const AI_PROXY_MAX_RESP_BODY: u64 = 262_144u64
+priv const AI_PROXY_MAX_RESP_HEADER: u64 = 16_384u64
+
+priv fn ai_offline_response() -> HttpResponse {
+    resp_json_str(
+        503u16,
+        "{\"error\":\"ai_offline\",\"message\":\"Biscuit AI daemon is starting or offline\"}",
+        [],
+    )
+}
+
+priv fn sanitize_hdr_value(v: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(v.len)
+    let i: u64 = 0u64
+    while i < v.len {
+        let b = v.byte(i)
+        if b != 13u8 && b != 10u8 && b != 0u8 {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    try { std.bytes.to_str(out.view_of())? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn is_safe_ai_target_part(s: str, allow_empty: bool) -> bool {
+    if s.len == 0u64 { return allow_empty }
+    let i: u64 = 0u64
+    while i < s.len {
+        let b = s.byte(i)
+        if b <= 32u8 || b == 127u8 || b == 92u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_safe_ai_subpath(rest: str) -> bool {
+    if !is_safe_ai_target_part(rest, false) { return false }
+    if rest.contains("..") { return false }
+    true
+}
+
+priv fn parse_ai_addr(addr: str) -> Option<(std.sys.SocketAddr, str)> {
+    let t = addr.trim()
+    let normalized = if t.starts_with("localhost:") {
+        "127.0.0.1:${t[10u64 .. t.len]}"
+    } else {
+        t.clone()
+    }
+    let .Some(sa) = parse_listen_addr(normalized) else { return .None }
+    .Some((sa, normalized))
+}
+
+priv fn find_crlf_crlf(buf: [u8]) -> Option<u64> {
+    if buf.len < 4u64 { return .None }
+    let i: u64 = 0u64
+    while i + 3u64 < buf.len {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn remaining_deadline_ns(deadline_ns: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns { 0u64 } else { deadline_ns - now }
+}
+
+priv fn decode_chunked_body(raw: [u8], max_out: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let pos: u64 = 0u64
+    while pos < raw.len && out.len() < max_out {
+        let crlf_opt: Option<u64> = .None
+        let i = pos
+        while i + 1u64 < raw.len {
+            if raw[i] == 13u8 && raw[i + 1u64] == 10u8 {
+                crlf_opt = .Some(i)
+                break
+            }
+            i += 1u64
+        }
+        let .Some(crlf) = crlf_opt else { break }
+        let chunk_sz: u64 = 0u64
+        let saw_hex = false
+        let hi = pos
+        while hi < crlf {
+            let b = raw[hi]
+            if b == 59u8 || b == 32u8 || b == 9u8 { break } // ';' chunk extension or OWS
+            let nib_opt = std.enc.hex_nibble(b)
+            let .Some(nib) = nib_opt else { return out }
+            chunk_sz = (chunk_sz << 4) | nib.to_u64()
+            saw_hex = true
+            hi += 1u64
+        }
+        if !saw_hex { break }
+        pos = crlf + 2u64
+        if chunk_sz == 0u64 { break }
+        if pos + chunk_sz > raw.len {
+            let avail = raw.len - pos
+            let cap_rem = max_out - out.len()
+            let take = if avail < cap_rem { avail } else { cap_rem }
+            out.push_bytes(raw[pos .. pos + take])
+            break
+        }
+        let cap_rem = max_out - out.len()
+        let take = if chunk_sz < cap_rem { chunk_sz } else { cap_rem }
+        out.push_bytes(raw[pos .. pos + take])
+        pos += chunk_sz
+        if pos + 2u64 <= raw.len && raw[pos] == 13u8 && raw[pos + 1u64] == 10u8 {
+            pos += 2u64
+        }
+    }
+    out
+}
+
+priv fn parse_status_code(status_line: str) -> Option<u16> {
+    if !status_line.starts_with("HTTP/") { return .None }
+    let sp: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < status_line.len {
+        if status_line.byte(i) == 32u8 {
+            sp = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    let .Some(p) = sp else { return .None }
+    let start = p + 1u64
+    while start < status_line.len && status_line.byte(start) == 32u8 { start += 1u64 }
+    if start + 3u64 > status_line.len { return .None }
+    let d0 = status_line.byte(start)
+    let d1 = status_line.byte(start + 1u64)
+    let d2 = status_line.byte(start + 2u64)
+    if d0 < 48u8 || d0 > 57u8 || d1 < 48u8 || d1 > 57u8 || d2 < 48u8 || d2 > 57u8 {
+        return .None
+    }
+    let code = (d0 - 48u8).to_u16() * 100u16 + (d1 - 48u8).to_u16() * 10u16 + (d2 - 48u8).to_u16()
+    if code < 100u16 || code > 599u16 { return .None }
+    .Some(code)
+}
+
+priv fn parse_upstream_response(raw: [u8], method: str) -> HttpResponse {
+    let .Some(hdr_end) = find_crlf_crlf(raw) else {
+        return ai_offline_response()
+    }
+    let hdr_bytes = raw[0u64 .. hdr_end]
+    let hdr_str = try { std.bytes.to_str(hdr_bytes)? } catch { std.Malformed { .. } => return ai_offline_response() }
+    let lines = hdr_str.split("\r\n")
+    if lines.len() == 0u64 {
+        return ai_offline_response()
+    }
+    let .Some(status) = parse_status_code(lines[0]) else {
+        return ai_offline_response()
+    }
+    let content_type = "application/json; charset=utf-8"
+    let is_chunked = false
+    let content_len_opt: Option<u64> = .None
+    let li: u64 = 1u64
+    while li < lines.len() {
+        let ln = lines[li]
+        li += 1u64
+        let colon_opt: Option<u64> = .None
+        let ci: u64 = 0u64
+        while ci < ln.len {
+            if ln.byte(ci) == 58u8 { colon_opt = .Some(ci); break }
+            ci += 1u64
+        }
+        let .Some(colon) = colon_opt else { continue }
+        let name = ascii_lower_str(ln[0u64 .. colon].trim())
+        let val = sanitize_hdr_value(ln[colon + 1u64 .. ln.len].trim())
+        if name == "content-type" && val.len > 0u64 {
+            content_type = val
+        } else if name == "content-length" {
+            let parsed_cl: Option<u64> = try { .Some(std.num.parse_u64(val)?) } catch { _ => .None }
+            if parsed_cl is .Some(n) { content_len_opt = .Some(n) }
+        } else if name == "transfer-encoding" {
+            if ascii_lower_str(val).contains("chunked") {
+                is_chunked = true
+            }
+        }
+    }
+
+    let body_start = hdr_end + 4u64
+    let raw_body = raw[body_start .. raw.len]
+    let no_body = method == "HEAD" || status == 204u16 || status == 304u16
+    let body: Vec<u8> = []
+    if !no_body {
+        if is_chunked {
+            body = decode_chunked_body(raw_body, AI_PROXY_MAX_RESP_BODY)
+        } else {
+            let want = match content_len_opt {
+                .Some(cl) => if cl < raw_body.len { cl } else { raw_body.len },
+                .None => raw_body.len,
+            }
+            let take = if want < AI_PROXY_MAX_RESP_BODY { want } else { AI_PROXY_MAX_RESP_BODY }
+            body.push_bytes(raw_body[0u64 .. take])
+        }
+    }
+    let hdrs: Vec<(str, str)> = [
+        ("Content-Type", content_type),
+        ("Cache-Control", "no-store"),
+        ("X-Content-Type-Options", "nosniff"),
+        ("Content-Length", "${body.len()}"),
+    ]
+    HttpResponse { status, headers: hdrs, body }
+}
+
+priv fn upstream_response_complete(raw: [u8]) -> bool {
+    let .Some(hdr_end) = find_crlf_crlf(raw) else { return false }
+    let hdr_str = try { std.bytes.to_str(raw[0u64 .. hdr_end])? } catch { std.Malformed { .. } => return true }
+    let lines = hdr_str.split("\r\n")
+    let li: u64 = 1u64
+    while li < lines.len() {
+        let ln = lines[li]
+        li += 1u64
+        let colon_opt: Option<u64> = .None
+        let ci: u64 = 0u64
+        while ci < ln.len {
+            if ln.byte(ci) == 58u8 { colon_opt = .Some(ci); break }
+            ci += 1u64
+        }
+        let .Some(colon) = colon_opt else { continue }
+        let name = ascii_lower_str(ln[0u64 .. colon].trim())
+        if name == "content-length" {
+            let val = ln[colon + 1u64 .. ln.len].trim()
+            let parsed_cl: Option<u64> = try { .Some(std.num.parse_u64(val)?) } catch { _ => .None }
+            match parsed_cl {
+                .Some(cl) => {
+                    return raw.len >= hdr_end + 4u64 + cl
+                }
+                .None => ()
+            }
+        }
+    }
+    false
+}
+
+/// Forwards `GET`/`POST`/`HEAD /api/ai/<rest>[?<query>]` to the local `biscuit-llm` HTTP daemon.
+pub fn proxy_ai_request(
+    site: SharedSite,
+    req: HttpRequest,
+    client_ip: str,
+) -> HttpResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if req.method != "GET" && req.method != "POST" && req.method != "HEAD" {
+        return resp_405("GET, HEAD, POST")
+    }
+    if req.body.len() > AI_PROXY_MAX_REQ_BODY {
+        return resp_json_str(413u16, "{\"error\":\"request body too large\"}", [])
+    }
+    let rest = if req.path.starts_with("/api/ai/") {
+        req.path[8u64 .. req.path.len]
+    } else {
+        return ai_offline_response()
+    }
+    if !is_safe_ai_subpath(rest) || !is_safe_ai_target_part(req.query, true) {
+        return resp_json_str(400u16, "{\"error\":\"invalid ai path\"}", [])
+    }
+
+    let ai_addr_raw = std.sync.Shared.with(site.cfg, { c => c.ai_addr.clone() })
+    let .Some((sock_addr, host_hdr)) = parse_ai_addr(ai_addr_raw) else {
+        return ai_offline_response()
+    }
+
+    let target = if req.query.len > 0u64 {
+        "/ai/${rest}?${req.query}"
+    } else {
+        "/ai/${rest}"
+    }
+    let safe_ip = sanitize_hdr_value(client_ip)
+    let auth = sanitize_hdr_value(header_get(req.headers, "authorization"))
+    let op_tok = sanitize_hdr_value(header_get(req.headers, "x-operator-token"))
+    let ctype = sanitize_hdr_value(header_get(req.headers, "content-type"))
+
+    let wire = std.bytes.Bytes.with_capacity(384u64 + req.body.len())
+    wire.push_str("${req.method} ${target} HTTP/1.1\r\n")
+    wire.push_str("Host: ${host_hdr}\r\n")
+    wire.push_str("Connection: close\r\n")
+    if safe_ip.len > 0u64 {
+        wire.push_str("X-Client-IP: ${safe_ip}\r\n")
+    }
+    if auth.len > 0u64 {
+        wire.push_str("Authorization: ${auth}\r\n")
+    }
+    if op_tok.len > 0u64 {
+        wire.push_str("X-Operator-Token: ${op_tok}\r\n")
+    }
+    if req.body.len() > 0u64 {
+        if ctype.len > 0u64 {
+            wire.push_str("Content-Type: ${ctype}\r\n")
+        } else {
+            wire.push_str("Content-Type: application/json\r\n")
+        }
+        wire.push_str("Content-Length: ${req.body.len()}\r\n")
+    } else if ctype.len > 0u64 {
+        wire.push_str("Content-Type: ${ctype}\r\n")
+    }
+    wire.push_str("\r\n")
+    if req.body.len() > 0u64 {
+        wire.push_bytes(req.body.view_of())
+    }
+
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = start_ns + AI_PROXY_TIMEOUT_NS
+    let fd = try {
+        std.sys.Net.connect(sock_addr, .Some(std.os.Timespec { sec: 0i64, nsec: 350_000_000i64 }))?
+    } catch {
+        _ => return ai_offline_response(),
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+
+    let poller = try { std.sys.Poll.open()? } catch {
+        _ => return ai_offline_response(),
+    }
+    defer try { std.sys.Poll.close(mut poller)? } catch { _ => () }
+    let tok = std.sys.Token { raw: 1u64 }
+    let reg_ok = try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), tok, std.sys.Interest.of(.Writable))?
+        true
+    } catch {
+        _ => false,
+    }
+    if !reg_ok {
+        return ai_offline_response()
+    }
+
+    // 1. Non-blocking write loop under strict 350ms total deadline.
+    let sent: u64 = 0u64
+    let total_tx = wire.len()
+    while sent < total_tx {
+        let rem = remaining_deadline_ns(deadline_ns)
+        if rem == 0u64 { return ai_offline_response() }
+        let evs: Vec<std.sys.PollEvent> = []
+        let n_ev = try { std.sys.Poll.wait(mut poller, mut evs, .Some(rem))? } catch {
+            _ => return ai_offline_response(),
+        }
+        if n_ev == 0u64 { return ai_offline_response() }
+        match try std.sys.Net.send_from(fd, wire, sent) {
+            .Ok(n) => {
+                if n == 0u64 { return ai_offline_response() }
+                sent += n
+            }
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is std.sys.IoKind.WouldBlock { continue }
+                return ai_offline_response()
+            }
+        }
+    }
+
+    // 2. Switch poll interest to Readable and read up to 256 KiB + 16 KiB header room.
+    let mod_ok = try {
+        std.sys.Poll.modify_fd(mut poller, fd.borrow(), tok, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        _ => false,
+    }
+    if !mod_ok {
+        return ai_offline_response()
+    }
+
+    let rx = std.bytes.Bytes.with_capacity(8192u64)
+    let max_total = AI_PROXY_MAX_RESP_BODY + AI_PROXY_MAX_RESP_HEADER
+    while rx.len() < max_total {
+        let rem = remaining_deadline_ns(deadline_ns)
+        if rem == 0u64 { return ai_offline_response() }
+        let evs: Vec<std.sys.PollEvent> = []
+        let n_ev = try { std.sys.Poll.wait(mut poller, mut evs, .Some(rem))? } catch {
+            _ => return ai_offline_response(),
+        }
+        if n_ev == 0u64 { return ai_offline_response() }
+        match try std.sys.Net.recv_upto(fd, mut rx, 16_384u64) {
+            .Ok(n) => {
+                if n == 0u64 { break }
+                if upstream_response_complete(rx.view_of()) { break }
+            }
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is std.sys.IoKind.WouldBlock { continue }
+                break
+            }
+        }
+    }
+
+    if rx.len() == 0u64 {
+        return ai_offline_response()
+    }
+    parse_upstream_response(rx.view_of(), req.method)
+}

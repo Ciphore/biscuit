@@ -1,0 +1,192 @@
+namespace biscuit
+
+/// Centralized POSIX / Linux `extern service` wrappers for hardware I/O
+/// (IS31FL3236A I²C, evdev buttons, PMUv3 `perf_event_open`, `/dev/watchdog0`,
+/// `statfs`, `getpid`/`getuid`, and `fchmod`).
+pub shareable extern service BiscuitSys {
+    fn open_raw(path: std.ffi.CStr, flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open";
+    fn read_raw(fd: i32, @ptr mut buf: [u8], count: u64) -> i64 fails { std.os.Errno } = "read";
+    fn write_raw(fd: i32, @ptr buf: [u8], count: u64) -> i64 fails { std.os.Errno } = "write";
+    fn close_raw(fd: i32) -> i32 fails { std.os.Errno } = "close";
+    fn ioctl_val(fd: i32, req: u64, ...arg: u64) -> i32 fails { std.os.Errno } = "ioctl";
+    fn getpid_raw() -> i32 = "getpid";
+    fn getuid_raw() -> u32 = "getuid";
+    fn fchmod_raw(fd: i32, mode: u32) -> i32 fails { std.os.Errno } = "fchmod";
+    fn setsockopt_int(fd: i32, level: i32, optname: i32, @ptr val: [i32], optlen: u32) -> i32 fails { std.os.Errno } = "setsockopt";
+    fn perf_open_sys(
+        nr: i64,
+        ...@ptr attr: [u8],
+        pid: i64,
+        cpu: i64,
+        group_fd: i64,
+        flags: u64,
+    ) -> i64 fails { std.os.Errno } = "syscall";
+    fn eventfd_sys(nr: i64, ...initval: u64, flags: u64) -> i64 fails { std.os.Errno } = "syscall";
+    fn statfs_raw(path: std.ffi.CStr, @ptr mut buf: [i64]) -> i32 fails { std.os.Errno } = "statfs";
+}
+
+pub const O_RDONLY: i32 = 0i32
+pub const O_WRONLY: i32 = 1i32
+pub const O_RDWR: i32 = 2i32
+pub const EFD_NONBLOCK: i32 = 2048i32
+pub const EFD_CLOEXEC: i32 = 524288i32
+pub const SYS_EVENTFD2_AARCH64: i64 = 19i64
+pub const SYS_EVENTFD2_X86_64: i64 = 290i64
+pub const I2C_SLAVE_FORCE: u64 = 0x0706u64
+pub const SYS_PERF_EVENT_OPEN_AARCH64: i64 = 241i64
+pub const SYS_PERF_EVENT_OPEN_X86_64: i64 = 298i64
+pub const LINUX_SOL_SOCKET: i32 = 1i32
+pub const LINUX_SO_SNDBUF: i32 = 7i32
+pub const LINUX_SO_RCVBUF: i32 = 8i32
+pub const LINUX_SO_BUSY_POLL: i32 = 46i32
+pub const LINUX_IPPROTO_TCP: i32 = 6i32
+pub const LINUX_TCP_NODELAY: i32 = 1i32
+pub const LINUX_TCP_QUICKACK: i32 = 12i32
+
+/// Sets an integer socket option via `setsockopt(2)` on a raw socket descriptor.
+pub fn sys_set_sockopt_i32(fd: i32, level: i32, optname: i32, value: i32) -> bool needs { BiscuitSys } {
+    if fd < 0i32 || !(std.os.target() is .Linux | .MacOs) { return false }
+    let v: [i32; 1] = [value]
+    try { BiscuitSys.setsockopt_int(fd, level, optname, v, 4u32)? == 0i32 } catch { _ => false }
+}
+
+/// Applies TCP tuning options to a connected/accepted `std.os.Fd`.
+/// Always enables `TCP_NODELAY=1`; on Linux also applies optional `SO_BUSY_POLL`, `SO_SNDBUF`,
+/// `SO_RCVBUF`, and `TCP_QUICKACK` when configured via environment variables.
+pub fn sys_apply_tcp_tuning(
+    fd: std.os.Fd,
+    tcp_quickack: bool,
+    so_busy_poll_us: i32,
+    so_sndbuf: i32,
+    so_rcvbuf: i32,
+) needs { std.os.Libc } {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    let _ = try std.os.set_option(fd, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, 1i32)
+    if std.os.linux() {
+        if so_busy_poll_us > 0i32 {
+            let _ = try std.os.set_option(fd, LINUX_SOL_SOCKET, LINUX_SO_BUSY_POLL, so_busy_poll_us)
+        }
+        if so_sndbuf > 0i32 {
+            let _ = try std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_SNDBUF, so_sndbuf)
+        }
+        if so_rcvbuf > 0i32 {
+            let _ = try std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_RCVBUF, so_rcvbuf)
+        }
+        if tcp_quickack {
+            let _ = try std.os.set_option(fd, std.os.IPPROTO_TCP, std.os.TCP_QUICKACK, 1i32)
+        }
+    }
+}
+
+/// Re-arms Linux one-shot `TCP_QUICKACK` after reading from a socket.
+pub fn sys_rearm_quickack(fd: std.os.Fd) needs { std.os.Libc } {
+    if !std.os.linux() { return }
+    let _ = try std.os.set_option(fd, std.os.IPPROTO_TCP, std.os.TCP_QUICKACK, 1i32)
+}
+
+pub fn sys_open(path: str, flags: i32, mode: u32) -> i32 needs { BiscuitSys } {
+    if !(std.os.target() is .Linux | .MacOs) { return -1i32 }
+    provide { std.mem.Arena } {
+        let cpath = try { std.ffi.CStr.from_str(path)? } catch { _ => return -1i32 }
+        try { BiscuitSys.open_raw(cpath, flags, mode)? } catch { _ => -1i32 }
+    }
+}
+
+pub fn sys_read(fd: i32, mut buf: [u8]) -> i64 needs { BiscuitSys } {
+    if fd < 0i32 || !(std.os.target() is .Linux | .MacOs) { return -1i64 }
+    try { BiscuitSys.read_raw(fd, mut buf, buf.len)? } catch { _ => -1i64 }
+}
+
+pub fn sys_write(fd: i32, buf: [u8]) -> i64 needs { BiscuitSys } {
+    if fd < 0i32 || !(std.os.target() is .Linux | .MacOs) { return -1i64 }
+    try { BiscuitSys.write_raw(fd, buf, buf.len)? } catch { _ => -1i64 }
+}
+
+pub fn sys_close(fd: i32) needs { BiscuitSys } {
+    if fd < 0i32 || !(std.os.target() is .Linux | .MacOs) { return }
+    let _ = try BiscuitSys.close_raw(fd)
+}
+
+pub fn sys_ioctl_u64(fd: i32, req: u64, arg: u64) -> i32 needs { BiscuitSys } {
+    if fd < 0i32 || !(std.os.target() is .Linux | .MacOs) { return -1i32 }
+    try { BiscuitSys.ioctl_val(fd, req, arg)? } catch { _ => -1i32 }
+}
+
+pub fn sys_getpid() -> i32 needs { BiscuitSys } {
+    if !(std.os.target() is .Linux | .MacOs) { return 0i32 }
+    BiscuitSys.getpid_raw()
+}
+
+pub fn sys_getuid() -> u32 needs { BiscuitSys } {
+    if !(std.os.target() is .Linux | .MacOs) { return 1000u32 }
+    BiscuitSys.getuid_raw()
+}
+
+pub fn sys_fchmod(fd: i32, mode: u32) -> i32 needs { BiscuitSys } {
+    if fd < 0i32 || !(std.os.target() is .Linux | .MacOs) { return -1i32 }
+    try { BiscuitSys.fchmod_raw(fd, mode)? } catch { _ => -1i32 }
+}
+
+/// Opens a Linux `eventfd2` descriptor. Returns `-1` on non-Linux hosts or on error.
+pub fn sys_eventfd(initval: u32, flags: i32) -> i32 needs { BiscuitSys } {
+    if !std.os.linux() { return -1i32 }
+    let nr = match std.os.host_cpu() {
+        std.os.CpuArch.Aarch64 => SYS_EVENTFD2_AARCH64,
+        std.os.CpuArch.X86_64 => SYS_EVENTFD2_X86_64,
+    }
+    let fd = try { BiscuitSys.eventfd_sys(nr, initval.to_u64(), flags.to_u64())? } catch { _ => -1i64 }
+    if fd < 0i64 { -1i32 } else { fd.to_i32() }
+}
+
+/// Signals a Linux `eventfd` by writing `1u64` (LE). Safe across threads; ignores EAGAIN/errors.
+pub fn sys_eventfd_signal(fd: i32) needs { BiscuitSys } {
+    if fd < 0i32 || !std.os.linux() { return }
+    let one: [u8; 8] = [1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let _ = sys_write(fd, one)
+}
+
+/// Drains a non-blocking Linux `eventfd` counter back to zero.
+pub fn sys_eventfd_drain(fd: i32) needs { BiscuitSys } {
+    if fd < 0i32 || !std.os.linux() { return }
+    let buf: [u8; 8] = [0u8; 8]
+    let guard: u64 = 0u64
+    while guard < 16u64 {
+        let n = sys_read(fd, mut buf)
+        if n <= 0i64 { break }
+        guard += 1u64
+    }
+}
+
+/// Opens a Linux `perf_event_open` descriptor for a 112-byte `perf_event_attr` buffer.
+/// Returns `-1` on non-Linux hosts or when unsupported/unpermitted.
+pub fn sys_perf_event_open(attr: [u8], pid: i64, cpu: i64, group_fd: i64, flags: u64) -> i32 needs { BiscuitSys } {
+    if !std.os.linux() { return -1i32 }
+    let nr = match std.os.host_cpu() {
+        std.os.CpuArch.Aarch64 => SYS_PERF_EVENT_OPEN_AARCH64,
+        std.os.CpuArch.X86_64 => SYS_PERF_EVENT_OPEN_X86_64,
+    }
+    let fd = try { BiscuitSys.perf_open_sys(nr, attr, pid, cpu, group_fd, flags)? } catch { _ => -1i64 }
+    if fd < 0i64 { -1i32 } else { fd.to_i32() }
+}
+
+/// Calls Linux `statfs(2)` and returns `(total_bytes, free_bytes, avail_bytes)` if supported.
+pub fn sys_statfs(path: str) -> Option<(u64, u64, u64)> needs { BiscuitSys } {
+    if !std.os.linux() { return .None }
+    let buf: [i64; 16] = [0i64; 16]
+    let ok = provide { std.mem.Arena } {
+        let cpath = try { std.ffi.CStr.from_str(path)? } catch { _ => return .None }
+        try {
+            let r = BiscuitSys.statfs_raw(cpath, mut buf)?
+            r == 0i32
+        } catch {
+            _ => false,
+        }
+    }
+    if !ok { return .None }
+    let bsize = buf[1].to_u64()
+    let blocks = buf[2].to_u64()
+    let bfree = buf[3].to_u64()
+    let bavail = buf[4].to_u64()
+    if bsize == 0u64 || blocks == 0u64 { return .None }
+    .Some((blocks * bsize, bfree * bsize, bavail * bsize))
+}

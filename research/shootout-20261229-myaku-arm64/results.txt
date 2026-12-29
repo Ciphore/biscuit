@@ -1,0 +1,166 @@
+Project Biscuit — 5-Way Concurrency Architecture Shootout on 2016 Echo Dot (4x Cortex-A53 @ 1.50 GHz, 512 MiB RAM, Linux 7.0.0-rc6)
+Date: 2026-12-29T08:54:13Z
+
+================================================================
+CONTENDER: blood-os-threads (port=8089)
+================================================================
+--- IDLE ---
+VmHWM:	    1300 kB
+VmRSS:	    1300 kB
+RssAnon:	     452 kB
+Threads:	4
+--- TEST A: 500 LIVE SSE SPECTATORS (6s @ 1Hz) ---
+[Mid-SSE Echo Dot status]
+VmHWM:	   29892 kB
+VmRSS:	   29892 kB
+RssAnon:	   29044 kB
+Threads:	255
+CONNECTED: 251/500 in 8.01s (conn_err=0 bad=0)
+TOTAL_EVENTS=3514 mid_eof=0 FULL_BROADCAST_ROUNDS=0
+--- TEST B: 500 CONCURRENT /api/wait?ms=50 (8s) ---
+[Mid-Wait Echo Dot status]
+VmHWM:	   30028 kB
+VmRSS:	   29968 kB
+RssAnon:	   29120 kB
+Threads:	255
+WAIT_BENCH path=/api/wait?ms=50 conc=500 dur=8.27s ok=15998 err=247 conn_err=0 rps=1935.3 p50=112.3ms p99=467.4ms
+--- POST STATS ---
+{"runtime":"os-threads","reload_stamp":1,"workers":0,"requests":16746,"live_clients":0,"switches":0,"steals":0,"stacks":0}
+
+VmHWM:	   30028 kB
+VmRSS:	   28168 kB
+RssAnon:	   27320 kB
+Threads:	255
+================================================================
+CONTENDER: myaku-arm64-fibers (port=8089)
+================================================================
+--- IDLE ---
+VmHWM:	    1048 kB
+VmRSS:	    1048 kB
+RssAnon:	     200 kB
+Threads:	5
+--- TEST A: 500 LIVE SSE SPECTATORS (6s @ 1Hz) ---
+CONNECTED: 500/500 in 0.46s (conn_err=0 bad=0)
+[Mid-SSE Echo Dot status]
+VmHWM:	    8196 kB
+VmRSS:	    8196 kB
+RssAnon:	    7348 kB
+Threads:	5
+TOTAL_EVENTS=3000 mid_eof=0 FULL_BROADCAST_ROUNDS=0
+--- TEST B: 500 CONCURRENT /api/wait?ms=50 (8s) ---
+[Mid-Wait Echo Dot status]
+VmHWM:	   12304 kB
+VmRSS:	   12304 kB
+RssAnon:	   11456 kB
+Threads:	5
+WAIT_BENCH path=/api/wait?ms=50 conc=500 dur=8.44s ok=18626 err=0 conn_err=0 rps=2207.1 p50=214.3ms p99=327.4ms
+--- POST STATS ---
+{"runtime":"myaku-fibers","reload_stamp":1,"workers":4,"requests":19127,"live_clients":0,"switches":65421,"steals":12097,"stacks":762}
+
+VmHWM:	   12076 kB
+VmRSS:	   10784 kB
+RssAnon:	    9936 kB
+Threads:	5
+================================================================
+CONTENDER: go-1.27-goroutines (port=8089)
+================================================================
+--- IDLE ---
+VmHWM:	    4972 kB
+VmRSS:	    4972 kB
+RssAnon:	     884 kB
+Threads:	5
+--- TEST A: 500 LIVE SSE SPECTATORS (6s @ 1Hz) ---
+CONNECTED: 500/500 in 0.46s (conn_err=0 bad=0)
+[Mid-SSE Echo Dot status]
+VmHWM:	   20216 kB
+VmRSS:	   20216 kB
+RssAnon:	   15552 kB
+Threads:	9
+TOTAL_EVENTS=3000 mid_eof=0 FULL_BROADCAST_ROUNDS=6
+  id=4 delivered=500/500 fanout_p50=35.64ms fanout_p99=84.98ms last=85.00ms
+  id=5 delivered=500/500 fanout_p50=26.39ms fanout_p99=61.84ms last=61.93ms
+  id=6 delivered=500/500 fanout_p50=33.38ms fanout_p99=78.89ms last=79.35ms
+  id=7 delivered=500/500 fanout_p50=38.39ms fanout_p99=86.31ms last=86.37ms
+MEDIAN_FANOUT_P99_MS=86.31
+--- TEST B: 500 CONCURRENT /api/wait?ms=50 (8s) ---
+[Mid-Wait Echo Dot status]
+VmHWM:	   27156 kB
+VmRSS:	   27156 kB
+RssAnon:	   22432 kB
+Threads:	9
+WAIT_BENCH path=/api/wait?ms=50 conc=500 dur=8.24s ok=18187 err=0 conn_err=0 rps=2205.9 p50=215.1ms p99=374.3ms
+--- POST STATS ---
+404 page not found
+
+VmHWM:	   27160 kB
+VmRSS:	   27160 kB
+RssAnon:	   22436 kB
+Threads:	9
+================================================================
+CONTENDER: rust-tokio-async (port=8089)
+================================================================
+--- IDLE ---
+VmHWM:	     564 kB
+VmRSS:	     564 kB
+RssAnon:	     104 kB
+Threads:	5
+--- TEST A: 500 LIVE SSE SPECTATORS (6s @ 1Hz) ---
+CONNECTED: 500/500 in 0.44s (conn_err=0 bad=0)
+[Mid-SSE Echo Dot status]
+VmHWM:	    3068 kB
+VmRSS:	    3068 kB
+RssAnon:	    2608 kB
+Threads:	5
+TOTAL_EVENTS=3000 mid_eof=0 FULL_BROADCAST_ROUNDS=6
+  id=5 delivered=500/500 fanout_p50=36.70ms fanout_p99=85.62ms last=85.66ms
+  id=6 delivered=500/500 fanout_p50=22.27ms fanout_p99=59.00ms last=59.09ms
+  id=7 delivered=500/500 fanout_p50=5.88ms fanout_p99=8.79ms last=8.84ms
+  id=8 delivered=500/500 fanout_p50=117.81ms fanout_p99=122.26ms last=122.29ms
+MEDIAN_FANOUT_P99_MS=85.62
+--- TEST B: 500 CONCURRENT /api/wait?ms=50 (8s) ---
+[Mid-Wait Echo Dot status]
+VmHWM:	    3072 kB
+VmRSS:	    3072 kB
+RssAnon:	    2612 kB
+Threads:	5
+WAIT_BENCH path=/api/wait?ms=50 conc=500 dur=8.22s ok=18179 err=0 conn_err=0 rps=2210.7 p50=217.2ms p99=370.1ms
+--- POST STATS ---
+
+VmHWM:	    2744 kB
+VmRSS:	     576 kB
+RssAnon:	     116 kB
+Threads:	5
+================================================================
+CONTENDER: blood-v42-zero-stack-epoll (LIVE PRODUCTION SERVER :8081)
+================================================================
+--- IDLE (including 4 live Cloudflare H2 TLS tunnels!) ---
+VmHWM:	    5104 kB
+VmRSS:	    4512 kB
+RssAnon:	    2160 kB
+Threads:	12
+--- TEST A: 500 LIVE SSE SPECTATORS (8s @ 0.5Hz full 1.4KB Pulse JSON!) ---
+CONNECTED: 500/500 in 0.46s (conn_err=0 bad=0)
+[Mid-SSE Echo Dot status]
+VmHWM:	    5584 kB
+VmRSS:	    5584 kB
+RssAnon:	    3232 kB
+Threads:	12
+# TYPE biscuit_sse_active_streams gauge
+biscuit_sse_active_streams 500
+# TYPE biscuit_sse_events_pushed_total counter
+biscuit_sse_events_pushed_total 3020
+TOTAL_EVENTS=2500 mid_eof=0 FULL_BROADCAST_ROUNDS=5
+  id=364 delivered=500/500 fanout_p50=69.11ms fanout_p99=243.37ms last=243.49ms
+  id=365 delivered=500/500 fanout_p50=55.34ms fanout_p99=293.50ms last=293.58ms
+  id=366 delivered=500/500 fanout_p50=96.23ms fanout_p99=266.69ms last=266.74ms
+  id=367 delivered=500/500 fanout_p50=72.10ms fanout_p99=151.41ms last=152.04ms
+MEDIAN_FANOUT_P99_MS=266.69
+--- POST CLEANUP ---
+VmHWM:	    5488 kB
+VmRSS:	    4748 kB
+RssAnon:	    2396 kB
+Threads:	12
+# TYPE biscuit_sse_active_streams gauge
+biscuit_sse_active_streams 0
+# TYPE biscuit_sse_events_pushed_total counter
+biscuit_sse_events_pushed_total 4020

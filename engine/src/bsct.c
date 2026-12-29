@@ -1,0 +1,418 @@
+#include "bsct.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static void set_err(char *buf, size_t cap, const char *msg) {
+    if (buf && cap > 0) {
+        snprintf(buf, cap, "%s", msg);
+    }
+}
+
+float bsct_f16_to_f32(uint16_t h) {
+#if defined(__aarch64__)
+    __fp16 f;
+    memcpy(&f, &h, 2);
+    return (float)f;
+#else
+    uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    uint32_t exp  = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x03FFu;
+    uint32_t bits;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {
+            exp = 1;
+            while ((mant & 0x0400u) == 0) {
+                mant <<= 1;
+                exp--;
+            }
+            mant &= 0x03FFu;
+            bits = sign | ((exp + 112u) << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float out;
+    memcpy(&out, &bits, 4);
+    return out;
+#endif
+}
+
+uint16_t bsct_f32_to_f16(float x) {
+#if defined(__aarch64__)
+    __fp16 f = (__fp16)x;
+    uint16_t h;
+    memcpy(&h, &f, 2);
+    return h;
+#else
+    uint32_t bits;
+    memcpy(&bits, &x, 4);
+    uint32_t sign = (bits >> 16) & 0x8000u;
+    int32_t  exp  = (int32_t)((bits >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = bits & 0x007FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return (uint16_t)sign;
+        mant |= 0x00800000u;
+        uint32_t shift = (uint32_t)(14 - exp);
+        uint32_t half_mant = mant >> shift;
+        uint32_t rem = mant & ((1u << shift) - 1u);
+        uint32_t mid = 1u << (shift - 1u);
+        if (rem > mid || (rem == mid && (half_mant & 1u))) half_mant++;
+        return (uint16_t)(sign | half_mant);
+    } else if (exp >= 31) {
+        if (((bits >> 23) & 0xFFu) == 0xFFu && mant != 0) {
+            return (uint16_t)(sign | 0x7E00u);
+        }
+        return (uint16_t)(sign | 0x7C00u);
+    } else {
+        uint32_t half_mant = mant >> 13;
+        uint32_t rem = mant & 0x1FFFu;
+        if (rem > 0x1000u || (rem == 0x1000u && (half_mant & 1u))) {
+            half_mant++;
+            if (half_mant == 0x0400u) {
+                half_mant = 0;
+                exp++;
+                if (exp >= 31) return (uint16_t)(sign | 0x7C00u);
+            }
+        }
+        return (uint16_t)(sign | ((uint32_t)exp << 10) | half_mant);
+    }
+#endif
+}
+
+const char *bsct_quant_name(uint32_t quant) {
+    switch (quant) {
+        case BSCT_QUANT_Q4_0_TILE: return "Q4_0_TILE";
+        case BSCT_QUANT_I2_TILE:   return "I2_TILE";
+        case BSCT_QUANT_Q8_0_ROW:  return "Q8_0_ROW";
+        default:                   return "UNKNOWN";
+    }
+}
+
+size_t bsct_matrix_bytes(uint32_t quant, uint32_t N, uint32_t K) {
+    switch (quant) {
+        case BSCT_QUANT_Q4_0_TILE:
+            return (size_t)(N / 16u) * (size_t)(K / 32u) * BSCT_Q4_TILE_BYTES;
+        case BSCT_QUANT_I2_TILE:
+            return (size_t)(N / 16u) * (size_t)(K / 128u) * BSCT_I2_TILE_BYTES;
+        case BSCT_QUANT_Q8_0_ROW:
+            return (size_t)N * (size_t)(K / 32u) * BSCT_Q8_BLOCK_BYTES;
+        default:
+            return 0;
+    }
+}
+
+static int valid_matrix_dims(uint32_t quant, uint32_t N, uint32_t K) {
+    if (N == 0 || K == 0) return 0;
+    switch (quant) {
+        case BSCT_QUANT_Q4_0_TILE:
+            return (N % 16u == 0) && (K % 32u == 0);
+        case BSCT_QUANT_I2_TILE:
+            return (N % 16u == 0) && (K % 128u == 0);
+        case BSCT_QUANT_Q8_0_ROW:
+            return (N % 2u == 0) && (K % 32u == 0);
+        default:
+            return 0;
+    }
+}
+
+static const uint8_t *take_tensor(
+    const uint8_t *base,
+    uint64_t total_bytes,
+    uint64_t *cursor,
+    uint64_t nbytes
+) {
+    uint64_t off = bsct_align64(*cursor);
+    if (off > total_bytes || nbytes > total_bytes - off) {
+        return NULL;
+    }
+    *cursor = bsct_align64(off + nbytes);
+    return base + off;
+}
+
+int bsct_load(bsct_model_t *m, const char *path, char *err_buf, size_t err_cap) {
+    memset(m, 0, sizeof(*m));
+    m->fd = -1;
+
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "open failed: %s", strerror(errno));
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        close(fd);
+        set_err(err_buf, err_cap, "fstat failed");
+        return -1;
+    }
+    if (st.st_size < (off_t)BSCT_HEADER_SIZE) {
+        close(fd);
+        set_err(err_buf, err_cap, "file smaller than BSCT header");
+        return -1;
+    }
+    size_t fsz = (size_t)st.st_size;
+    void *mapped = mmap(NULL, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (mapped == MAP_FAILED) {
+        close(fd);
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "mmap failed: %s", strerror(errno));
+        return -1;
+    }
+
+    m->fd = fd;
+    m->map_base = (const uint8_t *)mapped;
+    m->map_size = fsz;
+
+    memcpy(&m->header, m->map_base, sizeof(bsct_header_t));
+    const bsct_header_t *h = &m->header;
+
+    if (memcmp(h->magic, BSCT_MAGIC, 4) != 0) {
+        bsct_close(m);
+        set_err(err_buf, err_cap, "bad BSCT magic");
+        return -1;
+    }
+    if (h->version != BSCT_VERSION) {
+        bsct_close(m);
+        set_err(err_buf, err_cap, "unsupported BSCT version");
+        return -1;
+    }
+    if (h->total_bytes != (uint64_t)fsz) {
+        bsct_close(m);
+        set_err(err_buf, err_cap, "BSCT total_bytes mismatch");
+        return -1;
+    }
+    if (h->num_layers == 0 || h->num_layers > BSCT_MAX_LAYERS) {
+        bsct_close(m);
+        set_err(err_buf, err_cap, "invalid num_layers");
+        return -1;
+    }
+    if (h->vocab_size == 0 || (h->vocab_size % 16u) != 0) {
+        bsct_close(m);
+        set_err(err_buf, err_cap, "vocab_size must be a positive multiple of 16");
+        return -1;
+    }
+    if (h->num_heads == 0 || h->num_kv_heads == 0 || (h->num_heads % h->num_kv_heads) != 0) {
+        bsct_close(m);
+        set_err(err_buf, err_cap, "invalid head counts");
+        return -1;
+    }
+    if (h->head_dim == 0 || (h->head_dim % 2u) != 0) {
+        bsct_close(m);
+        set_err(err_buf, err_cap, "head_dim must be positive even");
+        return -1;
+    }
+    if (h->sliding_window == 0 || h->sliding_window_pattern == 0 || h->max_seq_len < h->sliding_window) {
+        bsct_close(m);
+        set_err(err_buf, err_cap, "invalid sliding window or max_seq_len");
+        return -1;
+    }
+    if (h->body_quant != BSCT_QUANT_Q4_0_TILE && h->body_quant != BSCT_QUANT_I2_TILE) {
+        bsct_close(m);
+        set_err(err_buf, err_cap, "unsupported body_quant");
+        return -1;
+    }
+    if (h->lm_head_quant != BSCT_QUANT_Q4_0_TILE && h->lm_head_quant != BSCT_QUANT_Q8_0_ROW) {
+        bsct_close(m);
+        set_err(err_buf, err_cap, "unsupported lm_head_quant");
+        return -1;
+    }
+    if (h->act_quant_default > BSCT_ACT_Q5) {
+        bsct_close(m);
+        set_err(err_buf, err_cap, "unsupported act_quant_default");
+        return -1;
+    }
+    if (!isfinite(h->rope_local_theta) || h->rope_local_theta <= 0.0f ||
+        !isfinite(h->rope_global_theta) || h->rope_global_theta <= 0.0f ||
+        !isfinite(h->rms_norm_eps) || h->rms_norm_eps <= 0.0f ||
+        !isfinite(h->query_pre_attn_scalar) || h->query_pre_attn_scalar <= 0.0f) {
+        bsct_close(m);
+        set_err(err_buf, err_cap, "invalid float hyperparameters");
+        return -1;
+    }
+
+    uint32_t q_dim = h->num_heads * h->head_dim;
+    uint32_t kv_dim = h->num_kv_heads * h->head_dim;
+    uint32_t qkv_dim = q_dim + 2u * kv_dim;
+    uint32_t gu_dim = 2u * h->intermediate_size;
+
+    if (!valid_matrix_dims(h->lm_head_quant, h->vocab_size, h->hidden_size) ||
+        !valid_matrix_dims(h->body_quant, qkv_dim, h->hidden_size) ||
+        !valid_matrix_dims(h->body_quant, h->hidden_size, q_dim) ||
+        !valid_matrix_dims(h->body_quant, gu_dim, h->hidden_size) ||
+        !valid_matrix_dims(h->body_quant, h->hidden_size, h->intermediate_size)) {
+        bsct_close(m);
+        set_err(err_buf, err_cap, "matrix dimensions incompatible with quantization tile alignment");
+        return -1;
+    }
+
+    if ((h->vocab_table_offset & 63ULL) != 0 ||
+        h->vocab_table_offset < BSCT_HEADER_SIZE ||
+        h->vocab_table_offset > h->total_bytes ||
+        h->vocab_table_bytes > h->total_bytes - h->vocab_table_offset ||
+        h->vocab_table_bytes < 16ULL) {
+        bsct_close(m);
+        set_err(err_buf, err_cap, "invalid vocab table section bounds");
+        return -1;
+    }
+    if ((h->weights_offset & 63ULL) != 0 ||
+        h->weights_offset < bsct_align64(h->vocab_table_offset + h->vocab_table_bytes) ||
+        h->weights_offset > h->total_bytes) {
+        bsct_close(m);
+        set_err(err_buf, err_cap, "invalid weights_offset");
+        return -1;
+    }
+
+    m->vocab_table = m->map_base + h->vocab_table_offset;
+    m->vocab_table_bytes = (size_t)h->vocab_table_bytes;
+
+    uint64_t cursor = h->weights_offset;
+    size_t embed_b = bsct_matrix_bytes(h->lm_head_quant, h->vocab_size, h->hidden_size);
+    m->embed_tokens = take_tensor(m->map_base, h->total_bytes, &cursor, embed_b);
+    m->final_norm = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->hidden_size * 4ULL);
+    if (!m->embed_tokens || !m->final_norm) {
+        bsct_close(m);
+        set_err(err_buf, err_cap, "truncated embed_tokens or final_norm");
+        return -1;
+    }
+    m->lm_head_bytes = embed_b;
+
+    size_t qkv_b  = bsct_matrix_bytes(h->body_quant, qkv_dim, h->hidden_size);
+    size_t o_b    = bsct_matrix_bytes(h->body_quant, h->hidden_size, q_dim);
+    size_t gu_b   = bsct_matrix_bytes(h->body_quant, gu_dim, h->hidden_size);
+    size_t down_b = bsct_matrix_bytes(h->body_quant, h->hidden_size, h->intermediate_size);
+
+    for (uint32_t l = 0; l < h->num_layers; l++) {
+        bsct_layer_t *ly = &m->layers[l];
+        ly->input_layernorm           = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->hidden_size * 4ULL);
+        ly->q_norm                    = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->head_dim * 4ULL);
+        ly->k_norm                    = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->head_dim * 4ULL);
+        ly->post_attention_layernorm  = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->hidden_size * 4ULL);
+        ly->pre_feedforward_layernorm = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->hidden_size * 4ULL);
+        ly->post_feedforward_layernorm= (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->hidden_size * 4ULL);
+        ly->qkv_proj                  = take_tensor(m->map_base, h->total_bytes, &cursor, qkv_b);
+        ly->o_proj                    = take_tensor(m->map_base, h->total_bytes, &cursor, o_b);
+        ly->gate_up_proj              = take_tensor(m->map_base, h->total_bytes, &cursor, gu_b);
+        ly->down_proj                 = take_tensor(m->map_base, h->total_bytes, &cursor, down_b);
+        if (!ly->input_layernorm || !ly->q_norm || !ly->k_norm ||
+            !ly->post_attention_layernorm || !ly->pre_feedforward_layernorm ||
+            !ly->post_feedforward_layernorm || !ly->qkv_proj || !ly->o_proj ||
+            !ly->gate_up_proj || !ly->down_proj) {
+            bsct_close(m);
+            set_err(err_buf, err_cap, "truncated layer tensors");
+            return -1;
+        }
+        m->body_bytes += qkv_b + o_b + gu_b + down_b;
+    }
+
+    return 0;
+}
+
+void bsct_close(bsct_model_t *m) {
+    if (!m) return;
+    if (m->map_base && m->map_size > 0) {
+        munmap((void *)m->map_base, m->map_size);
+    }
+    if (m->fd >= 0) {
+        close(m->fd);
+    }
+    memset(m, 0, sizeof(*m));
+    m->fd = -1;
+}
+
+void bsct_dequant_q4_tile_row(const uint8_t *w, uint32_t row, uint32_t K, float *out) {
+    uint32_t nb = K / 32u;
+    uint32_t rt = row / 16u;
+    uint32_t r_in = row & 15u;
+    uint32_t j = r_in & 7u;
+    int is_hi = (r_in >= 8u);
+    const uint8_t *row_tiles = w + (size_t)rt * nb * BSCT_Q4_TILE_BYTES;
+
+    for (uint32_t b = 0; b < nb; b++) {
+        const uint8_t *tp = row_tiles + (size_t)b * BSCT_Q4_TILE_BYTES;
+        uint16_t dh;
+        memcpy(&dh, tp + r_in * 2u, 2);
+        float d = bsct_f16_to_f32(dh);
+        const uint8_t *bp = tp + 32u;
+        float *dst = out + b * 32u;
+        for (uint32_t g = 0; g < 8u; g++) {
+            uint8_t q[4] = {0, 0, 0, 0};
+            for (uint32_t p = 0; p < 4u; p++) {
+                uint8_t byte = bp[g * 32u + p * 8u + j];
+                uint8_t nib = is_hi ? (uint8_t)(byte >> 4) : (uint8_t)(byte & 0x0Fu);
+                q[0] |= (uint8_t)(((nib >> 0) & 1u) << p);
+                q[1] |= (uint8_t)(((nib >> 1) & 1u) << p);
+                q[2] |= (uint8_t)(((nib >> 2) & 1u) << p);
+                q[3] |= (uint8_t)(((nib >> 3) & 1u) << p);
+            }
+            dst[g * 4u + 0u] = d * (float)((int)q[0] - 8);
+            dst[g * 4u + 1u] = d * (float)((int)q[1] - 8);
+            dst[g * 4u + 2u] = d * (float)((int)q[2] - 8);
+            dst[g * 4u + 3u] = d * (float)((int)q[3] - 8);
+        }
+    }
+}
+
+void bsct_dequant_i2_tile_row(const uint8_t *w, uint32_t row, uint32_t K, float *out) {
+    uint32_t nb128 = K / 128u;
+    uint32_t rt = row / 16u;
+    uint32_t r_in = row & 15u;
+    uint32_t j = r_in & 7u;
+    int is_hi = (r_in >= 8u);
+    const uint8_t *row_tiles = w + (size_t)rt * nb128 * BSCT_I2_TILE_BYTES;
+
+    for (uint32_t b = 0; b < nb128; b++) {
+        const uint8_t *tp = row_tiles + (size_t)b * BSCT_I2_TILE_BYTES;
+        uint16_t dh;
+        memcpy(&dh, tp + r_in * 2u, 2);
+        float d = bsct_f16_to_f32(dh);
+        const uint8_t *bp = tp + 32u;
+        for (uint32_t sb = 0; sb < 4u; sb++) {
+            for (uint32_t g = 0; g < 8u; g++) {
+                const uint8_t *grp = bp + ((sb * 8u + g) * 16u);
+                uint8_t pb = grp[j];
+                uint8_t nb = grp[8u + j];
+                uint8_t pn = is_hi ? (uint8_t)(pb >> 4) : (uint8_t)(pb & 0x0Fu);
+                uint8_t nn = is_hi ? (uint8_t)(nb >> 4) : (uint8_t)(nb & 0x0Fu);
+                float *dst = out + b * 128u + sb * 32u + g * 4u;
+                for (uint32_t c = 0; c < 4u; c++) {
+                    int t = (int)((pn >> c) & 1u) - (int)((nn >> c) & 1u);
+                    dst[c] = d * (float)t;
+                }
+            }
+        }
+    }
+}
+
+void bsct_dequant_q8_row(const uint8_t *w, uint32_t row, uint32_t K, float *out) {
+    uint32_t nb = K / 32u;
+    const uint8_t *rp = w + (size_t)row * nb * BSCT_Q8_BLOCK_BYTES;
+    for (uint32_t b = 0; b < nb; b++) {
+        const uint8_t *bp = rp + (size_t)b * BSCT_Q8_BLOCK_BYTES;
+        uint16_t dh;
+        memcpy(&dh, bp, 2);
+        float d = bsct_f16_to_f32(dh);
+        const int8_t *qs = (const int8_t *)(bp + 2);
+        float *dst = out + b * 32u;
+        for (uint32_t j = 0; j < 32u; j++) {
+            dst[j] = d * (float)qs[j];
+        }
+    }
+}
+
+void bsct_dequant_embed_row(const bsct_model_t *m, uint32_t tok, float *out) {
+    uint32_t row = (tok < m->header.vocab_size) ? tok : m->header.bos_id;
+    if (m->header.lm_head_quant == BSCT_QUANT_Q4_0_TILE) {
+        bsct_dequant_q4_tile_row(m->embed_tokens, row, m->header.hidden_size, out);
+    } else {
+        bsct_dequant_q8_row(m->embed_tokens, row, m->header.hidden_size, out);
+    }
+}

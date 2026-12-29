@@ -1,0 +1,5 @@
+Package {
+    name: "bench_server"
+    entry: "bench_server.main"
+    deps: [Dep { name: "myaku" }]
+}

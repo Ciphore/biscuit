@@ -1,0 +1,5 @@
+Package {
+    name: "selftest"
+    entry: "selftest.main"
+    deps: [Dep { name: "myaku" }]
+}

@@ -1,0 +1,1396 @@
+#include "tools.h"
+#include "model.h"
+
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <netdb.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+
+#define TOK_SFC "<start_function_call>"
+#define TOK_EFC "<end_function_call>"
+#define TOK_SFR "<start_function_response>"
+#define TOK_EFR "<end_function_response>"
+#define TOK_ESC "<escape>"
+
+/* -------------------------------------------------------------------------
+ * Minimal JSON escaping & lookup helpers (zero heap allocation!)
+ * ------------------------------------------------------------------------- */
+
+size_t biscuit_json_escape(const char *src, char *dst, size_t dst_cap) {
+    if (!dst || dst_cap == 0) return 0;
+    size_t w = 0;
+    for (const unsigned char *p = (const unsigned char *)src; p && *p; p++) {
+        unsigned char c = *p;
+        const char *esc = NULL;
+        char ubuf[8];
+        if (c == '"')       esc = "\\\"";
+        else if (c == '\\') esc = "\\\\";
+        else if (c == '\b') esc = "\\b";
+        else if (c == '\f') esc = "\\f";
+        else if (c == '\n') esc = "\\n";
+        else if (c == '\r') esc = "\\r";
+        else if (c == '\t') esc = "\\t";
+        else if (c < 0x20u) {
+            snprintf(ubuf, sizeof(ubuf), "\\u%04x", c);
+            esc = ubuf;
+        }
+        if (esc) {
+            size_t el = strlen(esc);
+            if (w + el + 1 >= dst_cap) break;
+            memcpy(dst + w, esc, el);
+            w += el;
+        } else {
+            if (w + 2 >= dst_cap) break;
+            dst[w++] = (char)c;
+        }
+    }
+    dst[w] = '\0';
+    return w;
+}
+
+static const char *json_find_value(const char *json, const char *key) {
+    if (!json || !key) return NULL;
+    char pat[80];
+    int plen = snprintf(pat, sizeof(pat), "\"%s\"", key);
+    if (plen <= 2 || plen >= (int)sizeof(pat)) return NULL;
+    const char *p = json;
+    while ((p = strstr(p, pat)) != NULL) {
+        const char *q = p + plen;
+        while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+        if (*q == ':') {
+            q++;
+            while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+            return q;
+        }
+        p += plen;
+    }
+    return NULL;
+}
+
+int biscuit_json_get_str(const char *json, const char *key, char *out, size_t out_cap) {
+    if (!out || out_cap == 0) return -1;
+    out[0] = '\0';
+    const char *v = json_find_value(json, key);
+    if (!v || *v != '"') return -1;
+    v++;
+    size_t w = 0;
+    while (*v && *v != '"') {
+        if (*v == '\\' && v[1]) {
+            v++;
+            char c = *v;
+            if (c == 'n') c = '\n';
+            else if (c == 'r') c = '\r';
+            else if (c == 't') c = '\t';
+            else if (c == 'u' && isxdigit((unsigned char)v[1]) && isxdigit((unsigned char)v[2]) &&
+                     isxdigit((unsigned char)v[3]) && isxdigit((unsigned char)v[4])) {
+                char hex[5] = {v[1], v[2], v[3], v[4], 0};
+                unsigned long cp = strtoul(hex, NULL, 16);
+                v += 4;
+                if (cp < 0x80u && w + 1 < out_cap) out[w++] = (char)cp;
+                else if (cp < 0x800u && w + 2 < out_cap) {
+                    out[w++] = (char)(0xC0u | (cp >> 6));
+                    out[w++] = (char)(0x80u | (cp & 0x3Fu));
+                } else if (w + 3 < out_cap) {
+                    out[w++] = (char)(0xE0u | (cp >> 12));
+                    out[w++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+                    out[w++] = (char)(0x80u | (cp & 0x3Fu));
+                }
+                v++;
+                continue;
+            }
+            if (w + 1 < out_cap) out[w++] = c;
+            v++;
+        } else {
+            if (w + 1 < out_cap) out[w++] = *v;
+            v++;
+        }
+    }
+    out[w] = '\0';
+    return (*v == '"') ? 0 : -1;
+}
+
+int biscuit_json_get_num(const char *json, const char *key, double *out) {
+    const char *v = json_find_value(json, key);
+    if (!v) return -1;
+    char *end = NULL;
+    double d = strtod(v, &end);
+    if (end == v || !isfinite(d)) return -1;
+    if (out) *out = d;
+    return 0;
+}
+
+int biscuit_json_get_bool(const char *json, const char *key, int *out) {
+    const char *v = json_find_value(json, key);
+    if (!v) return -1;
+    if (strncmp(v, "true", 4) == 0) { if (out) *out = 1; return 0; }
+    if (strncmp(v, "false", 5) == 0) { if (out) *out = 0; return 0; }
+    return -1;
+}
+
+/* -------------------------------------------------------------------------
+ * Strict FunctionGemma call parser
+ * ------------------------------------------------------------------------- */
+
+static void skip_ws(const char **p) {
+    while (**p == ' ' || **p == '\t' || **p == '\r' || **p == '\n') (*p)++;
+}
+
+int tool_parse_call(const char *text, parsed_tool_call_t *out) {
+    memset(out, 0, sizeof(*out));
+    if (!text) {
+        snprintf(out->error, sizeof(out->error), "null input");
+        return -1;
+    }
+    const char *s = strstr(text, TOK_SFC);
+    if (!s) {
+        snprintf(out->error, sizeof(out->error), "missing <start_function_call>");
+        return -1;
+    }
+    s += strlen(TOK_SFC);
+    const char *e = strstr(s, TOK_EFC);
+    if (!e) {
+        snprintf(out->error, sizeof(out->error), "unclosed <start_function_call>");
+        return -1;
+    }
+    if (strstr(s, TOK_SFC) && strstr(s, TOK_SFC) < e) {
+        snprintf(out->error, sizeof(out->error), "nested <start_function_call>");
+        return -1;
+    }
+
+    size_t inner_len = (size_t)(e - s);
+    char inner[1024];
+    if (inner_len >= sizeof(inner)) {
+        snprintf(out->error, sizeof(out->error), "call block too large");
+        return -1;
+    }
+    memcpy(inner, s, inner_len);
+    inner[inner_len] = '\0';
+
+    const char *p = inner;
+    skip_ws(&p);
+    if (strncmp(p, "call:", 5) != 0) {
+        snprintf(out->error, sizeof(out->error), "missing call: prefix");
+        return -1;
+    }
+    p += 5;
+
+    size_t nlen = 0;
+    while (isalnum((unsigned char)*p) || *p == '_') {
+        if (nlen + 1 >= sizeof(out->name)) {
+            snprintf(out->error, sizeof(out->error), "tool name too long");
+            return -1;
+        }
+        out->name[nlen++] = *p++;
+    }
+    out->name[nlen] = '\0';
+    if (nlen == 0) {
+        snprintf(out->error, sizeof(out->error), "empty tool name");
+        return -1;
+    }
+
+    skip_ws(&p);
+    if (*p != '{') {
+        snprintf(out->error, sizeof(out->error), "expected '{'");
+        return -1;
+    }
+    p++;
+    skip_ws(&p);
+    if (*p == '}') {
+        p++;
+        skip_ws(&p);
+        if (*p != '\0') {
+            snprintf(out->error, sizeof(out->error), "trailing chars after '}'");
+            return -1;
+        }
+        return 0;
+    }
+
+    for (;;) {
+        skip_ws(&p);
+        if (out->num_args >= TOOL_MAX_ARGS) {
+            snprintf(out->error, sizeof(out->error), "too many arguments");
+            return -1;
+        }
+        tool_arg_t *arg = &out->args[out->num_args];
+        memset(arg, 0, sizeof(*arg));
+
+        if (strncmp(p, TOK_ESC, strlen(TOK_ESC)) == 0) {
+            p += strlen(TOK_ESC);
+            const char *ke = strstr(p, TOK_ESC);
+            if (!ke || (size_t)(ke - p) >= sizeof(arg->key)) {
+                snprintf(out->error, sizeof(out->error), "invalid escaped key");
+                return -1;
+            }
+            memcpy(arg->key, p, (size_t)(ke - p));
+            arg->key[ke - p] = '\0';
+            p = ke + strlen(TOK_ESC);
+        } else {
+            size_t klen = 0;
+            while (isalnum((unsigned char)*p) || *p == '_' || *p == '-') {
+                if (klen + 1 >= sizeof(arg->key)) {
+                    snprintf(out->error, sizeof(out->error), "key too long");
+                    return -1;
+                }
+                arg->key[klen++] = *p++;
+            }
+            arg->key[klen] = '\0';
+            if (klen == 0) {
+                snprintf(out->error, sizeof(out->error), "expected argument key");
+                return -1;
+            }
+        }
+        for (int i = 0; i < out->num_args; i++) {
+            if (strcmp(out->args[i].key, arg->key) == 0) {
+                snprintf(out->error, sizeof(out->error), "duplicate key '%s'", arg->key);
+                return -1;
+            }
+        }
+
+        skip_ws(&p);
+        if (*p != ':') {
+            snprintf(out->error, sizeof(out->error), "expected ':'");
+            return -1;
+        }
+        p++;
+        skip_ws(&p);
+
+        if (strncmp(p, TOK_ESC, strlen(TOK_ESC)) == 0) {
+            p += strlen(TOK_ESC);
+            const char *ve = strstr(p, TOK_ESC);
+            if (!ve) {
+                snprintf(out->error, sizeof(out->error), "unterminated <escape>");
+                return -1;
+            }
+            size_t vlen = (size_t)(ve - p);
+            if (vlen >= sizeof(arg->str_val)) vlen = sizeof(arg->str_val) - 1;
+            memcpy(arg->str_val, p, vlen);
+            arg->str_val[vlen] = '\0';
+            arg->type = TVAL_STR;
+            p = ve + strlen(TOK_ESC);
+        } else if (strncmp(p, "true", 4) == 0 && (p[4] == ',' || p[4] == '}' || isspace((unsigned char)p[4]))) {
+            arg->type = TVAL_BOOL; arg->bool_val = 1; p += 4;
+        } else if (strncmp(p, "false", 5) == 0 && (p[5] == ',' || p[5] == '}' || isspace((unsigned char)p[5]))) {
+            arg->type = TVAL_BOOL; arg->bool_val = 0; p += 5;
+        } else if (strncmp(p, "null", 4) == 0 && (p[4] == ',' || p[4] == '}' || isspace((unsigned char)p[4]))) {
+            arg->type = TVAL_NULL; p += 4;
+        } else {
+            char *end = NULL;
+            const char *start = p;
+            double d = strtod(p, &end);
+            if (end == start || !isfinite(d)) {
+                snprintf(out->error, sizeof(out->error), "invalid value for '%s'", arg->key);
+                return -1;
+            }
+            int is_flt = 0;
+            for (const char *c = start; c < end; c++) {
+                if (*c == '.' || *c == 'e' || *c == 'E') { is_flt = 1; break; }
+            }
+            if (*end != ',' && *end != '}' && !isspace((unsigned char)*end)) {
+                snprintf(out->error, sizeof(out->error), "trailing chars in numeric value");
+                return -1;
+            }
+            if (is_flt) {
+                arg->type = TVAL_FLOAT;
+                arg->float_val = d;
+            } else {
+                arg->type = TVAL_INT;
+                arg->int_val = strtoll(start, NULL, 10);
+                arg->float_val = (double)arg->int_val;
+            }
+            p = end;
+        }
+        out->num_args++;
+        skip_ws(&p);
+        if (*p == ',') {
+            p++;
+            skip_ws(&p);
+            if (*p == '}') {
+                snprintf(out->error, sizeof(out->error), "trailing comma");
+                return -1;
+            }
+            continue;
+        }
+        if (*p == '}') {
+            p++;
+            skip_ws(&p);
+            if (*p != '\0') {
+                snprintf(out->error, sizeof(out->error), "trailing chars after '}'");
+                return -1;
+            }
+            return 0;
+        }
+        snprintf(out->error, sizeof(out->error), "expected ',' or '}'");
+        return -1;
+    }
+}
+
+static const tool_arg_t *find_arg(const parsed_tool_call_t *call, const char *key) {
+    for (int i = 0; i < call->num_args; i++) {
+        if (strcmp(call->args[i].key, key) == 0) return &call->args[i];
+    }
+    return NULL;
+}
+
+/* -------------------------------------------------------------------------
+ * Color normalization (exact match with training/tools_spec.py)
+ * ------------------------------------------------------------------------- */
+
+int tool_normalize_color(const char *in, char out_hex[8]) {
+    if (!in || !out_hex) return -1;
+    char low[64];
+    size_t j = 0;
+    while (*in == ' ' || *in == '\t') in++;
+    while (in[j] && j < sizeof(low) - 1) {
+        low[j] = (char)tolower((unsigned char)in[j]);
+        j++;
+    }
+    while (j > 0 && (low[j - 1] == ' ' || low[j - 1] == '\t')) j--;
+    low[j] = '\0';
+
+    static const struct { const char *name; const char *hex; } kColors[] = {
+        {"red", "#ff2a2a"}, {"crimson", "#dc143c"}, {"coral", "#ff6b57"},
+        {"orange", "#ff7a00"}, {"amber", "#ffb000"}, {"gold", "#ffd000"},
+        {"yellow", "#ffe600"}, {"lime", "#84ff00"}, {"green", "#18d65f"},
+        {"emerald", "#00c875"}, {"mint", "#4dffb8"}, {"teal", "#00bfa6"},
+        {"cyan", "#00e5ff"}, {"aqua", "#00ffff"}, {"sky", "#38bdf8"},
+        {"blue", "#2563eb"}, {"royal", "#3b5bdb"}, {"indigo", "#4f46e5"},
+        {"purple", "#9333ea"}, {"violet", "#7c3aed"}, {"magenta", "#ff00aa"},
+        {"pink", "#ff4da6"}, {"rose", "#ff3366"}, {"white", "#ffffff"},
+        {"warm_white", "#ffdfb0"}, {"warm white", "#ffdfb0"},
+        {"cool_white", "#dceeff"}, {"cool white", "#dceeff"},
+        {"ice", "#bfefff"}, {"black", "#000000"}, {"off", "#000000"},
+        {NULL, NULL}
+    };
+    for (int i = 0; kColors[i].name; i++) {
+        if (strcmp(low, kColors[i].name) == 0) {
+            strcpy(out_hex, kColors[i].hex);
+            return 0;
+        }
+    }
+    if (j == 4 && low[0] == '#' && isxdigit((unsigned char)low[1]) &&
+        isxdigit((unsigned char)low[2]) && isxdigit((unsigned char)low[3])) {
+        out_hex[0] = '#';
+        out_hex[1] = out_hex[2] = low[1];
+        out_hex[3] = out_hex[4] = low[2];
+        out_hex[5] = out_hex[6] = low[3];
+        out_hex[7] = '\0';
+        return 0;
+    }
+    const char *hx = (low[0] == '#') ? low + 1 : low;
+    if (strlen(hx) == 6) {
+        for (int i = 0; i < 6; i++) {
+            if (!isxdigit((unsigned char)hx[i])) return -1;
+        }
+        out_hex[0] = '#';
+        memcpy(out_hex + 1, hx, 6);
+        out_hex[7] = '\0';
+        return 0;
+    }
+    return -1;
+}
+
+/* -------------------------------------------------------------------------
+ * Safe recursive-descent math evaluator
+ * ------------------------------------------------------------------------- */
+
+typedef struct {
+    const char *p;
+    int         depth;
+    int         err;
+    char        err_msg[128];
+} calc_ctx_t;
+
+static void calc_fail(calc_ctx_t *c, const char *msg) {
+    if (!c->err) {
+        c->err = 1;
+        snprintf(c->err_msg, sizeof(c->err_msg), "%s", msg);
+    }
+}
+
+static void calc_ws(calc_ctx_t *c) {
+    while (*c->p == ' ' || *c->p == '\t' || *c->p == '\r' || *c->p == '\n') c->p++;
+}
+
+static double calc_expr(calc_ctx_t *c);
+
+static double calc_primary(calc_ctx_t *c) {
+    if (c->err) return 0.0;
+    if (++c->depth > 32) { calc_fail(c, "expression too deeply nested"); return 0.0; }
+    calc_ws(c);
+
+    double val = 0.0;
+    if (*c->p == '(') {
+        c->p++;
+        val = calc_expr(c);
+        calc_ws(c);
+        if (*c->p != ')') calc_fail(c, "missing ')'");
+        else c->p++;
+    } else if (isdigit((unsigned char)*c->p) || *c->p == '.') {
+        char *end = NULL;
+        val = strtod(c->p, &end);
+        if (end == c->p || !isfinite(val)) calc_fail(c, "invalid number");
+        c->p = end;
+    } else if (isalpha((unsigned char)*c->p) || *c->p == '_') {
+        char ident[32];
+        size_t len = 0;
+        while (isalnum((unsigned char)*c->p) || *c->p == '_') {
+            if (len + 1 < sizeof(ident)) ident[len++] = (char)tolower((unsigned char)*c->p);
+            c->p++;
+        }
+        ident[len] = '\0';
+        calc_ws(c);
+        if (*c->p == '(') {
+            c->p++;
+            double a1 = calc_expr(c);
+            double a2 = 0.0;
+            int nargs = 1;
+            calc_ws(c);
+            if (*c->p == ',') {
+                c->p++;
+                a2 = calc_expr(c);
+                nargs = 2;
+                calc_ws(c);
+            }
+            if (*c->p != ')') { calc_fail(c, "missing ')' after function arg"); return 0.0; }
+            c->p++;
+            if (strcmp(ident, "sqrt") == 0 && nargs == 1) {
+                if (a1 < 0.0) { calc_fail(c, "sqrt of negative"); return 0.0; }
+                val = sqrt(a1);
+            } else if (strcmp(ident, "sin") == 0 && nargs == 1) val = sin(a1);
+            else if (strcmp(ident, "cos") == 0 && nargs == 1) val = cos(a1);
+            else if (strcmp(ident, "tan") == 0 && nargs == 1) val = tan(a1);
+            else if (strcmp(ident, "log") == 0 && nargs == 1) {
+                if (a1 <= 0.0) { calc_fail(c, "log domain error"); return 0.0; }
+                val = log(a1);
+            } else if (strcmp(ident, "log10") == 0 && nargs == 1) {
+                if (a1 <= 0.0) { calc_fail(c, "log10 domain error"); return 0.0; }
+                val = log10(a1);
+            } else if (strcmp(ident, "exp") == 0 && nargs == 1) val = exp(a1);
+            else if (strcmp(ident, "abs") == 0 && nargs == 1) val = fabs(a1);
+            else if (strcmp(ident, "floor") == 0 && nargs == 1) val = floor(a1);
+            else if (strcmp(ident, "ceil") == 0 && nargs == 1) val = ceil(a1);
+            else if (strcmp(ident, "round") == 0 && nargs == 1) val = round(a1);
+            else if (strcmp(ident, "round") == 0 && nargs == 2) {
+                double sc = pow(10.0, round(a2));
+                if (!isfinite(sc) || sc == 0.0) { calc_fail(c, "round scale error"); return 0.0; }
+                val = round(a1 * sc) / sc;
+            } else {
+                calc_fail(c, "unsupported function");
+                return 0.0;
+            }
+        } else if (strcmp(ident, "pi") == 0) {
+            val = 3.14159265358979323846;
+        } else if (strcmp(ident, "e") == 0) {
+            val = 2.71828182845904523536;
+        } else {
+            calc_fail(c, "unknown identifier");
+            return 0.0;
+        }
+    } else {
+        calc_fail(c, "unexpected token");
+    }
+    if (!isfinite(val)) calc_fail(c, "non-finite result");
+    c->depth--;
+    return val;
+}
+
+static double calc_unary(calc_ctx_t *c);
+
+static double calc_power(calc_ctx_t *c) {
+    double base = calc_primary(c);
+    calc_ws(c);
+    if (c->p[0] == '^' || (c->p[0] == '*' && c->p[1] == '*')) {
+        c->p += (c->p[0] == '^') ? 1 : 2;
+        double ex = calc_unary(c);
+        if (fabs(ex) > 1000.0) { calc_fail(c, "exponent out of bounds"); return 0.0; }
+        double r = pow(base, ex);
+        if (!isfinite(r)) { calc_fail(c, "power overflow/domain error"); return 0.0; }
+        return r;
+    }
+    return base;
+}
+
+static double calc_unary(calc_ctx_t *c) {
+    calc_ws(c);
+    if (*c->p == '+') { c->p++; return calc_unary(c); }
+    if (*c->p == '-') { c->p++; return -calc_unary(c); }
+    return calc_power(c);
+}
+
+static double calc_term(calc_ctx_t *c) {
+    double left = calc_unary(c);
+    for (;;) {
+        calc_ws(c);
+        if (*c->p == '*' && c->p[1] != '*') {
+            c->p++;
+            left *= calc_unary(c);
+        } else if (*c->p == '/') {
+            c->p++;
+            double r = calc_unary(c);
+            if (r == 0.0) { calc_fail(c, "division by zero"); return 0.0; }
+            left /= r;
+        } else if (*c->p == '%') {
+            c->p++;
+            double r = calc_unary(c);
+            if (r == 0.0) { calc_fail(c, "modulo by zero"); return 0.0; }
+            left = fmod(left, r);
+        } else {
+            break;
+        }
+        if (!isfinite(left)) { calc_fail(c, "non-finite result"); return 0.0; }
+    }
+    return left;
+}
+
+static double calc_expr(calc_ctx_t *c) {
+    double left = calc_term(c);
+    for (;;) {
+        calc_ws(c);
+        if (*c->p == '+') { c->p++; left += calc_term(c); }
+        else if (*c->p == '-') { c->p++; left -= calc_term(c); }
+        else break;
+        if (!isfinite(left)) { calc_fail(c, "non-finite result"); return 0.0; }
+    }
+    return left;
+}
+
+int tool_safe_calculate(const char *expr, double *out_val, char *err_buf, size_t err_cap) {
+    if (!expr || !expr[0]) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "empty expression");
+        return -1;
+    }
+    if (strlen(expr) > 256) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "expression too long");
+        return -1;
+    }
+    /* Normalize common UTF-8 math symbols × (C3 97), ÷ (C3 B7), − (E2 88 92). */
+    char clean[320];
+    size_t w = 0;
+    for (const unsigned char *s = (const unsigned char *)expr; *s && w + 2 < sizeof(clean); ) {
+        if (s[0] == 0xC3u && s[1] == 0x97u) { clean[w++] = '*'; s += 2; }
+        else if (s[0] == 0xC3u && s[1] == 0xB7u) { clean[w++] = '/'; s += 2; }
+        else if (s[0] == 0xE2u && s[1] == 0x88u && s[2] == 0x92u) { clean[w++] = '-'; s += 3; }
+        else clean[w++] = (char)*s++;
+    }
+    clean[w] = '\0';
+
+    calc_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.p = clean;
+    double res = calc_expr(&ctx);
+    calc_ws(&ctx);
+    if (!ctx.err && *ctx.p != '\0') calc_fail(&ctx, "unexpected trailing characters");
+    if (ctx.err || !isfinite(res)) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "%s", ctx.err_msg[0] ? ctx.err_msg : "invalid expression");
+        return -1;
+    }
+    if (out_val) *out_val = (fabs(res) < 1e-12) ? 0.0 : res;
+    return 0;
+}
+
+/* -------------------------------------------------------------------------
+ * Built-in IANA Timezone & World City Table + Accurate US/EU/AU DST Rules
+ * ------------------------------------------------------------------------- */
+
+enum { TDST_NONE = 0, TDST_US = 1, TDST_EU = 2, TDST_AU = 3, TDST_NZ = 4 };
+
+typedef struct {
+    const char *key;
+    const char *iana;
+    int16_t     std_offset_min;
+    int8_t      dst_rule;
+} tz_entry_t;
+
+static const tz_entry_t kTzTable[] = {
+    {"utc", "UTC", 0, TDST_NONE}, {"gmt", "UTC", 0, TDST_NONE}, {"zulu", "UTC", 0, TDST_NONE},
+    {"pst", "America/Los_Angeles", -480, TDST_US}, {"pdt", "America/Los_Angeles", -480, TDST_US},
+    {"pt", "America/Los_Angeles", -480, TDST_US}, {"pacific", "America/Los_Angeles", -480, TDST_US},
+    {"america/los_angeles", "America/Los_Angeles", -480, TDST_US},
+    {"los angeles", "America/Los_Angeles", -480, TDST_US}, {"la", "America/Los_Angeles", -480, TDST_US},
+    {"san francisco", "America/Los_Angeles", -480, TDST_US}, {"sf", "America/Los_Angeles", -480, TDST_US},
+    {"seattle", "America/Los_Angeles", -480, TDST_US}, {"portland", "America/Los_Angeles", -480, TDST_US},
+    {"san diego", "America/Los_Angeles", -480, TDST_US}, {"las vegas", "America/Los_Angeles", -480, TDST_US},
+    {"vancouver", "America/Vancouver", -480, TDST_US}, {"america/vancouver", "America/Vancouver", -480, TDST_US},
+    {"anchorage", "America/Anchorage", -540, TDST_US}, {"america/anchorage", "America/Anchorage", -540, TDST_US},
+    {"honolulu", "Pacific/Honolulu", -600, TDST_NONE}, {"hawaii", "Pacific/Honolulu", -600, TDST_NONE},
+    {"pacific/honolulu", "Pacific/Honolulu", -600, TDST_NONE},
+    {"mst", "America/Denver", -420, TDST_US}, {"mdt", "America/Denver", -420, TDST_US},
+    {"mt", "America/Denver", -420, TDST_US}, {"denver", "America/Denver", -420, TDST_US},
+    {"america/denver", "America/Denver", -420, TDST_US}, {"salt lake city", "America/Denver", -420, TDST_US},
+    {"phoenix", "America/Phoenix", -420, TDST_NONE}, {"america/phoenix", "America/Phoenix", -420, TDST_NONE},
+    {"cst", "America/Chicago", -360, TDST_US}, {"cdt", "America/Chicago", -360, TDST_US},
+    {"ct", "America/Chicago", -360, TDST_US}, {"chicago", "America/Chicago", -360, TDST_US},
+    {"america/chicago", "America/Chicago", -360, TDST_US}, {"austin", "America/Chicago", -360, TDST_US},
+    {"dallas", "America/Chicago", -360, TDST_US}, {"houston", "America/Chicago", -360, TDST_US},
+    {"mexico city", "America/Mexico_City", -360, TDST_NONE}, {"america/mexico_city", "America/Mexico_City", -360, TDST_NONE},
+    {"est", "America/New_York", -300, TDST_US}, {"edt", "America/New_York", -300, TDST_US},
+    {"et", "America/New_York", -300, TDST_US}, {"new york", "America/New_York", -300, TDST_US},
+    {"america/new_york", "America/New_York", -300, TDST_US}, {"nyc", "America/New_York", -300, TDST_US},
+    {"boston", "America/New_York", -300, TDST_US}, {"miami", "America/New_York", -300, TDST_US},
+    {"atlanta", "America/New_York", -300, TDST_US}, {"washington", "America/New_York", -300, TDST_US},
+    {"philadelphia", "America/New_York", -300, TDST_US}, {"detroit", "America/New_York", -300, TDST_US},
+    {"toronto", "America/Toronto", -300, TDST_US}, {"america/toronto", "America/Toronto", -300, TDST_US},
+    {"montreal", "America/Toronto", -300, TDST_US},
+    {"sao paulo", "America/Sao_Paulo", -180, TDST_NONE}, {"america/sao_paulo", "America/Sao_Paulo", -180, TDST_NONE},
+    {"rio", "America/Sao_Paulo", -180, TDST_NONE}, {"buenos aires", "America/Argentina/Buenos_Aires", -180, TDST_NONE},
+    {"bogota", "America/Bogota", -300, TDST_NONE}, {"lima", "America/Lima", -300, TDST_NONE},
+    {"london", "Europe/London", 0, TDST_EU}, {"uk", "Europe/London", 0, TDST_EU},
+    {"europe/london", "Europe/London", 0, TDST_EU}, {"bst", "Europe/London", 0, TDST_EU},
+    {"dublin", "Europe/Dublin", 0, TDST_EU}, {"europe/dublin", "Europe/Dublin", 0, TDST_EU},
+    {"lisbon", "Europe/Lisbon", 0, TDST_EU}, {"europe/lisbon", "Europe/Lisbon", 0, TDST_EU},
+    {"reykjavik", "Atlantic/Reykjavik", 0, TDST_NONE},
+    {"paris", "Europe/Paris", 60, TDST_EU}, {"europe/paris", "Europe/Paris", 60, TDST_EU},
+    {"berlin", "Europe/Berlin", 60, TDST_EU}, {"europe/berlin", "Europe/Berlin", 60, TDST_EU},
+    {"munich", "Europe/Berlin", 60, TDST_EU}, {"amsterdam", "Europe/Amsterdam", 60, TDST_EU},
+    {"europe/amsterdam", "Europe/Amsterdam", 60, TDST_EU}, {"brussels", "Europe/Brussels", 60, TDST_EU},
+    {"madrid", "Europe/Madrid", 60, TDST_EU}, {"europe/madrid", "Europe/Madrid", 60, TDST_EU},
+    {"barcelona", "Europe/Madrid", 60, TDST_EU}, {"rome", "Europe/Rome", 60, TDST_EU},
+    {"europe/rome", "Europe/Rome", 60, TDST_EU}, {"milan", "Europe/Rome", 60, TDST_EU},
+    {"zurich", "Europe/Zurich", 60, TDST_EU}, {"europe/zurich", "Europe/Zurich", 60, TDST_EU},
+    {"vienna", "Europe/Vienna", 60, TDST_EU}, {"prague", "Europe/Prague", 60, TDST_EU},
+    {"warsaw", "Europe/Warsaw", 60, TDST_EU}, {"stockholm", "Europe/Stockholm", 60, TDST_EU},
+    {"europe/stockholm", "Europe/Stockholm", 60, TDST_EU}, {"oslo", "Europe/Oslo", 60, TDST_EU},
+    {"copenhagen", "Europe/Copenhagen", 60, TDST_EU},
+    {"athens", "Europe/Athens", 120, TDST_EU}, {"helsinki", "Europe/Helsinki", 120, TDST_EU},
+    {"istanbul", "Europe/Istanbul", 180, TDST_NONE}, {"europe/istanbul", "Europe/Istanbul", 180, TDST_NONE},
+    {"moscow", "Europe/Moscow", 180, TDST_NONE}, {"europe/moscow", "Europe/Moscow", 180, TDST_NONE},
+    {"cairo", "Africa/Cairo", 120, TDST_NONE}, {"africa/cairo", "Africa/Cairo", 120, TDST_NONE},
+    {"johannesburg", "Africa/Johannesburg", 120, TDST_NONE}, {"lagos", "Africa/Lagos", 60, TDST_NONE},
+    {"nairobi", "Africa/Nairobi", 180, TDST_NONE}, {"tel aviv", "Asia/Jerusalem", 120, TDST_EU},
+    {"dubai", "Asia/Dubai", 240, TDST_NONE}, {"asia/dubai", "Asia/Dubai", 240, TDST_NONE},
+    {"mumbai", "Asia/Kolkata", 330, TDST_NONE}, {"delhi", "Asia/Kolkata", 330, TDST_NONE},
+    {"bangalore", "Asia/Kolkata", 330, TDST_NONE}, {"bengaluru", "Asia/Kolkata", 330, TDST_NONE},
+    {"india", "Asia/Kolkata", 330, TDST_NONE}, {"asia/kolkata", "Asia/Kolkata", 330, TDST_NONE},
+    {"ist", "Asia/Kolkata", 330, TDST_NONE}, {"kathmandu", "Asia/Kathmandu", 345, TDST_NONE},
+    {"bangkok", "Asia/Bangkok", 420, TDST_NONE}, {"asia/bangkok", "Asia/Bangkok", 420, TDST_NONE},
+    {"jakarta", "Asia/Jakarta", 420, TDST_NONE}, {"hanoi", "Asia/Ho_Chi_Minh", 420, TDST_NONE},
+    {"singapore", "Asia/Singapore", 480, TDST_NONE}, {"asia/singapore", "Asia/Singapore", 480, TDST_NONE},
+    {"kuala lumpur", "Asia/Kuala_Lumpur", 480, TDST_NONE}, {"manila", "Asia/Manila", 480, TDST_NONE},
+    {"hong kong", "Asia/Hong_Kong", 480, TDST_NONE}, {"asia/hong_kong", "Asia/Hong_Kong", 480, TDST_NONE},
+    {"shanghai", "Asia/Shanghai", 480, TDST_NONE}, {"beijing", "Asia/Shanghai", 480, TDST_NONE},
+    {"shenzhen", "Asia/Shanghai", 480, TDST_NONE}, {"china", "Asia/Shanghai", 480, TDST_NONE},
+    {"asia/shanghai", "Asia/Shanghai", 480, TDST_NONE}, {"taipei", "Asia/Taipei", 480, TDST_NONE},
+    {"asia/taipei", "Asia/Taipei", 480, TDST_NONE},
+    {"seoul", "Asia/Seoul", 540, TDST_NONE}, {"korea", "Asia/Seoul", 540, TDST_NONE},
+    {"asia/seoul", "Asia/Seoul", 540, TDST_NONE},
+    {"tokyo", "Asia/Tokyo", 540, TDST_NONE}, {"osaka", "Asia/Tokyo", 540, TDST_NONE},
+    {"kyoto", "Asia/Tokyo", 540, TDST_NONE}, {"japan", "Asia/Tokyo", 540, TDST_NONE},
+    {"jst", "Asia/Tokyo", 540, TDST_NONE}, {"asia/tokyo", "Asia/Tokyo", 540, TDST_NONE},
+    {"perth", "Australia/Perth", 480, TDST_NONE},
+    {"sydney", "Australia/Sydney", 600, TDST_AU}, {"australia/sydney", "Australia/Sydney", 600, TDST_AU},
+    {"melbourne", "Australia/Melbourne", 600, TDST_AU}, {"australia/melbourne", "Australia/Melbourne", 600, TDST_AU},
+    {"brisbane", "Australia/Brisbane", 600, TDST_NONE},
+    {"auckland", "Pacific/Auckland", 720, TDST_NZ}, {"pacific/auckland", "Pacific/Auckland", 720, TDST_NZ},
+    {NULL, NULL, 0, TDST_NONE}
+};
+
+/* Day of week for Gregorian date: 0=Sunday .. 6=Saturday (Sakamoto's algorithm). */
+static int dow_sakamoto(int y, int m, int d) {
+    static const int t[] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
+    if (m < 3) y -= 1;
+    return (y + y / 4 - y / 100 + y / 400 + t[m - 1] + d) % 7;
+}
+
+static int nth_sunday(int y, int m, int n) {
+    int w1 = dow_sakamoto(y, m, 1);
+    int first_sun = (w1 == 0) ? 1 : (8 - w1);
+    return first_sun + (n - 1) * 7;
+}
+
+static int last_sunday(int y, int m) {
+    static const int mdays[12] = {31,28,31,30,31,30,31,31,30,31,30,31};
+    int days = mdays[m - 1];
+    if (m == 2 && ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0)) days = 29;
+    int wl = dow_sakamoto(y, m, days);
+    return days - wl;
+}
+
+static int dst_offset_minutes(const tz_entry_t *tz, time_t utc_sec) {
+    if (tz->dst_rule == TDST_NONE) return 0;
+    struct tm u;
+    gmtime_r(&utc_sec, &u);
+    int y = u.tm_year + 1900;
+    int m = u.tm_mon + 1;
+    int d = u.tm_mday;
+    int hm = u.tm_hour * 60 + u.tm_min;
+
+    if (tz->dst_rule == TDST_US) {
+        /* 2nd Sun Mar 02:00 local std -> 1st Sun Nov 02:00 local DST */
+        int local_std_min = hm + tz->std_offset_min;
+        int start_d = nth_sunday(y, 3, 2);
+        int end_d   = nth_sunday(y, 11, 1);
+        int start_key = (3 * 100 + start_d) * 1440 + 120;
+        int end_key   = (11 * 100 + end_d) * 1440 + 60; /* 02:00 DST == 01:00 std */
+        int cur_key   = (m * 100 + d) * 1440 + local_std_min;
+        return (cur_key >= start_key && cur_key < end_key) ? 60 : 0;
+    }
+    if (tz->dst_rule == TDST_EU) {
+        /* Last Sun Mar 01:00 UTC -> Last Sun Oct 01:00 UTC */
+        int start_d = last_sunday(y, 3);
+        int end_d   = last_sunday(y, 10);
+        int start_key = (3 * 100 + start_d) * 1440 + 60;
+        int end_key   = (10 * 100 + end_d) * 1440 + 60;
+        int cur_key   = (m * 100 + d) * 1440 + hm;
+        return (cur_key >= start_key && cur_key < end_key) ? 60 : 0;
+    }
+    if (tz->dst_rule == TDST_AU) {
+        /* 1st Sun Oct -> 1st Sun Apr */
+        int start_d = nth_sunday(y, 10, 1);
+        int end_d   = nth_sunday(y, 4, 1);
+        int start_key = (10 * 100 + start_d) * 1440 + 120;
+        int end_key   = (4 * 100 + end_d) * 1440 + 120;
+        int cur_key   = (m * 100 + d) * 1440 + hm + tz->std_offset_min;
+        return (cur_key >= start_key || cur_key < end_key) ? 60 : 0;
+    }
+    if (tz->dst_rule == TDST_NZ) {
+        /* Last Sun Sep -> 1st Sun Apr */
+        int start_d = last_sunday(y, 9);
+        int end_d   = nth_sunday(y, 4, 1);
+        int start_key = (9 * 100 + start_d) * 1440 + 120;
+        int end_key   = (4 * 100 + end_d) * 1440 + 120;
+        int cur_key   = (m * 100 + d) * 1440 + hm + tz->std_offset_min;
+        return (cur_key >= start_key || cur_key < end_key) ? 60 : 0;
+    }
+    return 0;
+}
+
+int tool_get_time(
+    const char *tz_or_city,
+    int64_t now_utc,
+    char *out_fg_kv,
+    size_t out_cap,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (!tz_or_city || !tz_or_city[0]) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "empty timezone");
+        return -1;
+    }
+    char low[96];
+    size_t j = 0;
+    while (*tz_or_city == ' ' || *tz_or_city == '\t') tz_or_city++;
+    while (tz_or_city[j] && j + 1 < sizeof(low)) {
+        char c = tz_or_city[j];
+        if (c == '_') c = ' ';
+        low[j] = (char)tolower((unsigned char)c);
+        j++;
+    }
+    while (j > 0 && (low[j - 1] == ' ' || low[j - 1] == '\t')) j--;
+    low[j] = '\0';
+
+    const tz_entry_t *found = NULL;
+    for (int i = 0; kTzTable[i].key; i++) {
+        char klow[64];
+        size_t kl = 0;
+        for (const char *kp = kTzTable[i].key; *kp && kl + 1 < sizeof(klow); kp++) {
+            klow[kl++] = (*kp == '_') ? ' ' : *kp;
+        }
+        klow[kl] = '\0';
+        if (strcmp(low, klow) == 0) {
+            found = &kTzTable[i];
+            break;
+        }
+    }
+    if (!found) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "unrecognized timezone '%s'", tz_or_city);
+        return -1;
+    }
+
+    time_t utc_sec = (now_utc > 0) ? (time_t)now_utc : time(NULL);
+    int total_off_min = found->std_offset_min + dst_offset_minutes(found, utc_sec);
+    time_t local_sec = utc_sec + (time_t)total_off_min * 60;
+    struct tm lt;
+    gmtime_r(&local_sec, &lt);
+
+    static const char *kDays[7] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
+    int sign = total_off_min < 0 ? -1 : 1;
+    int abs_m = total_off_min < 0 ? -total_off_min : total_off_min;
+    char off_str[16];
+    snprintf(off_str, sizeof(off_str), "%c%02d%02d", sign < 0 ? '-' : '+', abs_m / 60, abs_m % 60);
+
+    char date_str[16], time_str[16];
+    snprintf(date_str, sizeof(date_str), "%04d-%02d-%02d", lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday);
+    snprintf(time_str, sizeof(time_str), "%02d:%02d", lt.tm_hour, lt.tm_min);
+
+    snprintf(
+        out_fg_kv, out_cap,
+        "date:" TOK_ESC "%s" TOK_ESC ",local_time:" TOK_ESC "%s" TOK_ESC
+        ",timezone:" TOK_ESC "%s" TOK_ESC ",utc_offset:" TOK_ESC "%s" TOK_ESC
+        ",weekday:" TOK_ESC "%s" TOK_ESC,
+        date_str, time_str, found->iana, off_str, kDays[lt.tm_wday % 7]
+    );
+    return 0;
+}
+
+/* -------------------------------------------------------------------------
+ * Zero-dependency plain HTTP/1.1 client with strict connect + I/O timeouts
+ * ------------------------------------------------------------------------- */
+
+static int decode_chunked(char *buf, size_t len, size_t *out_len) {
+    char *r = buf;
+    char *end = buf + len;
+    char *w = buf;
+    for (;;) {
+        char *crlf = strstr(r, "\r\n");
+        if (!crlf || crlf >= end) break;
+        char *hex_end = NULL;
+        unsigned long chunk_sz = strtoul(r, &hex_end, 16);
+        if (hex_end == r) break;
+        r = crlf + 2;
+        if (chunk_sz == 0) break;
+        if (r + chunk_sz > end) chunk_sz = (unsigned long)(end - r);
+        memmove(w, r, chunk_sz);
+        w += chunk_sz;
+        r += chunk_sz;
+        if (r + 2 <= end && r[0] == '\r' && r[1] == '\n') r += 2;
+    }
+    *w = '\0';
+    *out_len = (size_t)(w - buf);
+    return 0;
+}
+
+static const char *ci_strstr(const char *hay, const char *needle) {
+    size_t nl = strlen(needle);
+    if (nl == 0) return hay;
+    for (const char *p = hay; *p; p++) {
+        if (strncasecmp(p, needle, nl) == 0) return p;
+    }
+    return NULL;
+}
+
+int biscuit_http_request(
+    const char *host,
+    const char *port,
+    const char *method,
+    const char *path,
+    const char *extra_headers,
+    const char *body,
+    int timeout_ms,
+    int *out_status,
+    char *out_body,
+    size_t out_body_cap
+) {
+    if (out_status) *out_status = 0;
+    if (out_body && out_body_cap > 0) out_body[0] = '\0';
+
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(host, port, &hints, &res) != 0 || !res) return -1;
+
+    int fd = -1;
+    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd < 0) continue;
+
+        int flags = fcntl(fd, F_GETFL, 0);
+        if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+
+        int rc = connect(fd, ai->ai_addr, ai->ai_addrlen);
+        if (rc < 0 && errno == EINPROGRESS) {
+            struct pollfd pfd = { fd, POLLOUT, 0 };
+            int pr = poll(&pfd, 1, timeout_ms);
+            if (pr <= 0) { close(fd); fd = -1; continue; }
+            int so_err = 0;
+            socklen_t sl = sizeof(so_err);
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &sl) != 0 || so_err != 0) {
+                close(fd); fd = -1; continue;
+            }
+        } else if (rc < 0) {
+            close(fd); fd = -1; continue;
+        }
+        if (flags >= 0) fcntl(fd, F_SETFL, flags); /* restore blocking with timeouts */
+        break;
+    }
+    freeaddrinfo(res);
+    if (fd < 0) return -1;
+
+    struct timeval tv;
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    size_t blen = body ? strlen(body) : 0;
+    char req[2048];
+    int rlen;
+    if (blen > 0) {
+        rlen = snprintf(
+            req, sizeof(req),
+            "%s %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n"
+            "Content-Type: application/json\r\nContent-Length: %zu\r\n%s\r\n%s",
+            method, path, host, blen, extra_headers ? extra_headers : "", body
+        );
+    } else {
+        rlen = snprintf(
+            req, sizeof(req),
+            "%s %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n%s\r\n",
+            method, path, host, extra_headers ? extra_headers : ""
+        );
+    }
+    if (rlen <= 0 || rlen >= (int)sizeof(req)) {
+        close(fd);
+        return -1;
+    }
+
+    size_t sent = 0;
+    while (sent < (size_t)rlen) {
+        ssize_t n = send(fd, req + sent, (size_t)rlen - sent, 0);
+        if (n <= 0) { close(fd); return -1; }
+        sent += (size_t)n;
+    }
+
+    char raw[16384];
+    size_t rcv = 0;
+    while (rcv + 1 < sizeof(raw)) {
+        ssize_t n = recv(fd, raw + rcv, sizeof(raw) - 1 - rcv, 0);
+        if (n <= 0) break;
+        rcv += (size_t)n;
+    }
+    raw[rcv] = '\0';
+    close(fd);
+
+    if (rcv == 0) return -1;
+    int status = 0;
+    if (sscanf(raw, "HTTP/%*d.%*d %d", &status) != 1) return -1;
+    if (out_status) *out_status = status;
+
+    char *hdr_end = strstr(raw, "\r\n\r\n");
+    if (!hdr_end) return 0;
+    char *payload = hdr_end + 4;
+    size_t plen = rcv - (size_t)(payload - raw);
+
+    /* Case-insensitive check for Transfer-Encoding: chunked */
+    int is_chunked = 0;
+    *hdr_end = '\0';
+    for (char *p = raw; *p; p++) {
+        if (strncasecmp(p, "transfer-encoding:", 18) == 0 && ci_strstr(p, "chunked")) {
+            is_chunked = 1;
+            break;
+        }
+    }
+    if (out_body && out_body_cap > 0) {
+        size_t copy = plen < out_body_cap - 1 ? plen : out_body_cap - 1;
+        memcpy(out_body, payload, copy);
+        out_body[copy] = '\0';
+        if (is_chunked) {
+            size_t dlen = copy;
+            decode_chunked(out_body, copy, &dlen);
+        }
+    }
+    return 0;
+}
+
+static void url_encode(const char *src, char *dst, size_t cap) {
+    static const char hex[] = "0123456789ABCDEF";
+    size_t w = 0;
+    for (const unsigned char *p = (const unsigned char *)src; *p && w + 4 < cap; p++) {
+        unsigned char c = *p;
+        if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+            dst[w++] = (char)c;
+        } else {
+            dst[w++] = '%';
+            dst[w++] = hex[c >> 4];
+            dst[w++] = hex[c & 0x0Fu];
+        }
+    }
+    dst[w] = '\0';
+}
+
+static const char *wmo_condition(int code) {
+    if (code == 0) return "clear sky";
+    if (code <= 2) return "partly cloudy";
+    if (code == 3) return "overcast";
+    if (code == 45 || code == 48) return "foggy";
+    if (code >= 51 && code <= 57) return "drizzle";
+    if (code >= 61 && code <= 65) return "rain";
+    if (code == 66 || code == 67) return "freezing rain";
+    if (code >= 71 && code <= 77) return "snow";
+    if (code >= 80 && code <= 82) return "rain showers";
+    if (code == 85 || code == 86) return "snow showers";
+    if (code >= 95) return "thunderstorm";
+    return "mixed conditions";
+}
+
+static void split_host_port(const char *hp, char *host, size_t hcap, char *port, size_t pcap) {
+    if (!hp || !hp[0]) {
+        snprintf(host, hcap, "127.0.0.1");
+        snprintf(port, pcap, "8081");
+        return;
+    }
+    const char *colon = strrchr(hp, ':');
+    if (colon) {
+        size_t hl = (size_t)(colon - hp);
+        if (hl >= hcap) hl = hcap - 1;
+        memcpy(host, hp, hl);
+        host[hl] = '\0';
+        snprintf(port, pcap, "%s", colon + 1);
+    } else {
+        snprintf(host, hcap, "%s", hp);
+        snprintf(port, pcap, "8081");
+    }
+}
+
+static double read_meminfo_kb(const char *field) {
+#if defined(__linux__)
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (!f) return 0.0;
+    char line[128];
+    size_t fl = strlen(field);
+    double val = 0.0;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, field, fl) == 0 && line[fl] == ':') {
+            val = strtod(line + fl + 1, NULL);
+            break;
+        }
+    }
+    fclose(f);
+    return val;
+#else
+    (void)field;
+    return 0.0;
+#endif
+}
+
+static double read_uptime_hours(void) {
+#if defined(__linux__)
+    FILE *f = fopen("/proc/uptime", "r");
+    if (!f) return 0.0;
+    double sec = 0.0;
+    if (fscanf(f, "%lf", &sec) != 1) sec = 0.0;
+    fclose(f);
+    return sec / 3600.0;
+#else
+    return 0.0;
+#endif
+}
+
+static void fmt_num_trim(double v, char *buf, size_t cap) {
+    if (fabs(v - round(v)) < 1e-6 && fabs(v) < 1e14) {
+        snprintf(buf, cap, "%.0f", round(v));
+    } else {
+        snprintf(buf, cap, "%.2f", v);
+        char *dot = strchr(buf, '.');
+        if (dot) {
+            size_t l = strlen(buf);
+            while (l > 0 && buf[l - 1] == '0') buf[--l] = '\0';
+            if (l > 0 && buf[l - 1] == '.') buf[--l] = '\0';
+        }
+    }
+}
+
+/* -------------------------------------------------------------------------
+ * Tool execution dispatcher
+ * ------------------------------------------------------------------------- */
+
+int tool_execute(
+    const parsed_tool_call_t *call,
+    const char *blood_host_port,
+    char *out_fg,
+    size_t out_fg_cap,
+    char *out_json,
+    size_t out_json_cap
+) {
+    char bhost[64], bport[16];
+    split_host_port(blood_host_port, bhost, sizeof(bhost), bport, sizeof(bport));
+    const char *name = call->name;
+
+    if (strcmp(name, "set_ring_light") == 0) {
+        char color[8] = "#00e5ff";
+        char pattern[24] = "solid";
+        char direction[24] = "clockwise";
+        int brightness = 80;
+        double speed = 1.0;
+
+        const tool_arg_t *a;
+        if ((a = find_arg(call, "color")) && a->type == TVAL_STR) {
+            if (tool_normalize_color(a->str_val, color) != 0) {
+                snprintf(out_fg, out_fg_cap, TOK_SFR "response:set_ring_light{error:" TOK_ESC "invalid color" TOK_ESC ",ok:false}" TOK_EFR);
+                if (out_json && out_json_cap) snprintf(out_json, out_json_cap, "{\"ok\":false,\"error\":\"invalid color\"}");
+                return -1;
+            }
+        }
+        if ((a = find_arg(call, "pattern")) && a->type == TVAL_STR) {
+            static const char *kPats[] = {"solid","spin","comet","chase","breathe","pulse","wave","aurora","rainbow",NULL};
+            int ok = 0;
+            for (int i = 0; kPats[i]; i++) {
+                if (strcasecmp(a->str_val, kPats[i]) == 0) { strcpy(pattern, kPats[i]); ok = 1; break; }
+            }
+            if (!ok) {
+                snprintf(out_fg, out_fg_cap, TOK_SFR "response:set_ring_light{error:" TOK_ESC "invalid pattern" TOK_ESC ",ok:false}" TOK_EFR);
+                if (out_json && out_json_cap) snprintf(out_json, out_json_cap, "{\"ok\":false,\"error\":\"invalid pattern\"}");
+                return -1;
+            }
+        }
+        if ((a = find_arg(call, "direction")) && a->type == TVAL_STR) {
+            if (strcasecmp(a->str_val, "clockwise") == 0 || strcasecmp(a->str_val, "cw") == 0) strcpy(direction, "clockwise");
+            else if (strcasecmp(a->str_val, "counterclockwise") == 0 || strcasecmp(a->str_val, "ccw") == 0) strcpy(direction, "counterclockwise");
+            else {
+                snprintf(out_fg, out_fg_cap, TOK_SFR "response:set_ring_light{error:" TOK_ESC "invalid direction" TOK_ESC ",ok:false}" TOK_EFR);
+                if (out_json && out_json_cap) snprintf(out_json, out_json_cap, "{\"ok\":false,\"error\":\"invalid direction\"}");
+                return -1;
+            }
+        }
+        if ((a = find_arg(call, "brightness")) && (a->type == TVAL_INT || a->type == TVAL_FLOAT)) {
+            int b = (int)llround(a->float_val);
+            if (b < 15) b = 15;
+            if (b > 100) b = 100;
+            brightness = b;
+        }
+        if ((a = find_arg(call, "speed")) && (a->type == TVAL_INT || a->type == TVAL_FLOAT)) {
+            double s = a->float_val;
+            if (s < 0.35) s = 0.35;
+            if (s > 3.0) s = 3.0;
+            speed = s;
+        }
+
+        char body[256];
+        snprintf(
+            body, sizeof(body),
+            "{\"color\":\"%s\",\"pattern\":\"%s\",\"brightness\":%d,\"speed\":%.2f,\"direction\":\"%s\"}",
+            color, pattern, brightness, speed, direction
+        );
+        int status = 0;
+        char resp[1024];
+        int rc = biscuit_http_request(bhost, bport, "POST", "/api/ring", "X-Biscuit-AI: 1\r\n", body, 1000, &status, resp, sizeof(resp));
+        int ok = (rc == 0 && status >= 200 && status < 300);
+        char spbuf[24];
+        fmt_num_trim(speed, spbuf, sizeof(spbuf));
+
+        if (ok) {
+            snprintf(
+                out_fg, out_fg_cap,
+                TOK_SFR "response:set_ring_light{brightness:%d,color:" TOK_ESC "%s" TOK_ESC
+                ",direction:" TOK_ESC "%s" TOK_ESC ",ok:true,pattern:" TOK_ESC "%s" TOK_ESC
+                ",speed:%s}" TOK_EFR,
+                brightness, color, direction, pattern, spbuf
+            );
+            if (out_json && out_json_cap) {
+                snprintf(out_json, out_json_cap,
+                         "{\"ok\":true,\"color\":\"%s\",\"pattern\":\"%s\",\"brightness\":%d,\"speed\":%s,\"direction\":\"%s\"}",
+                         color, pattern, brightness, spbuf, direction);
+            }
+            return 0;
+        }
+        snprintf(out_fg, out_fg_cap, TOK_SFR "response:set_ring_light{error:" TOK_ESC "ring controller unreachable" TOK_ESC ",ok:false}" TOK_EFR);
+        if (out_json && out_json_cap) snprintf(out_json, out_json_cap, "{\"ok\":false,\"error\":\"ring controller unreachable\"}");
+        return -1;
+    }
+
+    if (strcmp(name, "get_device_telemetry") == 0) {
+        double cpu_c = -1.0, soc_c = -1.0;
+        engine_read_thermals(&cpu_c, &soc_c);
+        double ram_free = read_meminfo_kb("MemAvailable") / 1024.0;
+        double ram_total = read_meminfo_kb("MemTotal") / 1024.0;
+        double uptime_h = read_uptime_hours();
+        double cpu_pct = 0.0, rps = 0.0, active_v = 0.0;
+        char ring_color[32] = "#00e5ff";
+        char ring_pattern[32] = "solid";
+        const char *eng = "blood-rust";
+
+        int status = 0;
+        char resp[4096];
+        if (biscuit_http_request(bhost, bport, "GET", "/api/pulse", NULL, NULL, 1000, &status, resp, sizeof(resp)) == 0 &&
+            status >= 200 && status < 300) {
+            biscuit_json_get_num(resp, "overallPercent", &cpu_pct);
+            biscuit_json_get_num(resp, "requestsPerSecond", &rps);
+            biscuit_json_get_num(resp, "activeVisitors", &active_v);
+            double avail_kb = 0.0, total_kb = 0.0;
+            if (biscuit_json_get_num(resp, "availableKB", &avail_kb) == 0 && avail_kb > 0) ram_free = avail_kb / 1024.0;
+            if (biscuit_json_get_num(resp, "totalKB", &total_kb) == 0 && total_kb > 0) ram_total = total_kb / 1024.0;
+            biscuit_json_get_str(resp, "color", ring_color, sizeof(ring_color));
+            biscuit_json_get_str(resp, "pattern", ring_pattern, sizeof(ring_pattern));
+            if (cpu_c < 0.0) {
+                double tc = -1.0;
+                if (biscuit_json_get_num(resp, "celsius", &tc) == 0) cpu_c = tc;
+            }
+        }
+        double temp = (soc_c > 0.0) ? soc_c : ((cpu_c > 0.0) ? cpu_c : 0.0);
+        int rf = (int)llround(ram_free > 0 ? ram_free : 0);
+        int rt = (int)llround(ram_total > 0 ? ram_total : 512);
+        snprintf(
+            out_fg, out_fg_cap,
+            TOK_SFR "response:get_device_telemetry{active_visitors:%d,cpu_pct:%.1f,engine:" TOK_ESC "%s" TOK_ESC
+            ",ram_free_mib:%d,ram_total_mib:%d,req_per_sec:%.1f,ring_color:" TOK_ESC "%s" TOK_ESC
+            ",ring_pattern:" TOK_ESC "%s" TOK_ESC ",temp_c:%.1f,uptime_hours:%.1f}" TOK_EFR,
+            (int)llround(active_v), cpu_pct, eng, rf, rt, rps, ring_color, ring_pattern, temp, uptime_h
+        );
+        if (out_json && out_json_cap) {
+            snprintf(out_json, out_json_cap,
+                     "{\"temp_c\":%.1f,\"cpu_pct\":%.1f,\"ram_free_mib\":%d,\"ram_total_mib\":%d,"
+                     "\"active_visitors\":%d,\"req_per_sec\":%.1f,\"uptime_hours\":%.1f,"
+                     "\"engine\":\"%s\",\"ring_color\":\"%s\",\"ring_pattern\":\"%s\"}",
+                     temp, cpu_pct, rf, rt, (int)llround(active_v), rps, uptime_h, eng, ring_color, ring_pattern);
+        }
+        return 0;
+    }
+
+    if (strcmp(name, "get_weather") == 0) {
+        const tool_arg_t *aloc = find_arg(call, "location");
+        if (!aloc || aloc->type != TVAL_STR || !aloc->str_val[0]) {
+            snprintf(out_fg, out_fg_cap, TOK_SFR "response:get_weather{error:" TOK_ESC "missing location" TOK_ESC ",ok:false}" TOK_EFR);
+            return -1;
+        }
+        int use_c = 0;
+        const tool_arg_t *au = find_arg(call, "units");
+        if (au && au->type == TVAL_STR &&
+            (strcasecmp(au->str_val, "celsius") == 0 || strcasecmp(au->str_val, "c") == 0 || strcasecmp(au->str_val, "metric") == 0)) {
+            use_c = 1;
+        }
+
+        char enc[256];
+        url_encode(aloc->str_val, enc, sizeof(enc));
+        char path[384];
+        snprintf(path, sizeof(path), "/v1/search?name=%s&count=1&format=json", enc);
+
+        int status = 0;
+        char body[8192];
+        if (biscuit_http_request("geocoding-api.open-meteo.com", "80", "GET", path, NULL, NULL, 3000, &status, body, sizeof(body)) != 0 ||
+            status != 200) {
+            snprintf(out_fg, out_fg_cap, TOK_SFR "response:get_weather{error:" TOK_ESC "geocoding unavailable" TOK_ESC ",ok:false}" TOK_EFR);
+            if (out_json && out_json_cap) snprintf(out_json, out_json_cap, "{\"ok\":false,\"error\":\"geocoding unavailable\"}");
+            return -1;
+        }
+        double lat = 0.0, lon = 0.0;
+        if (biscuit_json_get_num(body, "latitude", &lat) != 0 || biscuit_json_get_num(body, "longitude", &lon) != 0) {
+            snprintf(out_fg, out_fg_cap, TOK_SFR "response:get_weather{error:" TOK_ESC "city not found" TOK_ESC ",ok:false}" TOK_EFR);
+            if (out_json && out_json_cap) snprintf(out_json, out_json_cap, "{\"ok\":false,\"error\":\"city not found\"}");
+            return -1;
+        }
+        char resolved_city[96];
+        if (biscuit_json_get_str(body, "name", resolved_city, sizeof(resolved_city)) != 0 || !resolved_city[0]) {
+            snprintf(resolved_city, sizeof(resolved_city), "%s", aloc->str_val);
+        }
+
+        snprintf(
+            path, sizeof(path),
+            "/v1/forecast?latitude=%.4f&longitude=%.4f&current=temperature_2m,relative_humidity_2m,precipitation_probability,weather_code,wind_speed_10m",
+            lat, lon
+        );
+        if (biscuit_http_request("api.open-meteo.com", "80", "GET", path, NULL, NULL, 3000, &status, body, sizeof(body)) != 0 ||
+            status != 200) {
+            snprintf(out_fg, out_fg_cap, TOK_SFR "response:get_weather{error:" TOK_ESC "forecast unavailable" TOK_ESC ",ok:false}" TOK_EFR);
+            if (out_json && out_json_cap) snprintf(out_json, out_json_cap, "{\"ok\":false,\"error\":\"forecast unavailable\"}");
+            return -1;
+        }
+        /* Find "current":{...} object so we don't accidentally match "current_units" keys! */
+        const char *cur = strstr(body, "\"current\"");
+        if (cur) cur = strchr(cur, '{');
+        if (!cur) cur = body;
+
+        double temp_c = 0.0, hum = 0.0, precip = 0.0, wcode = 0.0, wind_kph = 0.0;
+        if (biscuit_json_get_num(cur, "temperature_2m", &temp_c) != 0) {
+            snprintf(out_fg, out_fg_cap, TOK_SFR "response:get_weather{error:" TOK_ESC "invalid weather payload" TOK_ESC ",ok:false}" TOK_EFR);
+            return -1;
+        }
+        biscuit_json_get_num(cur, "relative_humidity_2m", &hum);
+        biscuit_json_get_num(cur, "precipitation_probability", &precip);
+        biscuit_json_get_num(cur, "weather_code", &wcode);
+        biscuit_json_get_num(cur, "wind_speed_10m", &wind_kph);
+
+        const char *cond = wmo_condition((int)llround(wcode));
+        char esc_city[192];
+        biscuit_json_escape(resolved_city, esc_city, sizeof(esc_city));
+
+        if (use_c) {
+            snprintf(
+                out_fg, out_fg_cap,
+                TOK_SFR "response:get_weather{condition:" TOK_ESC "%s" TOK_ESC
+                ",humidity_pct:%d,location:" TOK_ESC "%s" TOK_ESC
+                ",precip_chance_pct:%d,temp:%.1f,units:" TOK_ESC "celsius" TOK_ESC
+                ",wind_kph:%.1f}" TOK_EFR,
+                cond, (int)llround(hum), resolved_city, (int)llround(precip), temp_c, wind_kph
+            );
+            if (out_json && out_json_cap) {
+                snprintf(out_json, out_json_cap,
+                         "{\"ok\":true,\"location\":\"%s\",\"condition\":\"%s\",\"temp\":%.1f,\"units\":\"celsius\","
+                         "\"humidity_pct\":%d,\"wind_kph\":%.1f,\"precip_chance_pct\":%d}",
+                         esc_city, cond, temp_c, (int)llround(hum), wind_kph, (int)llround(precip));
+            }
+        } else {
+            double temp_f = temp_c * 9.0 / 5.0 + 32.0;
+            double wind_mph = wind_kph * 0.621371;
+            snprintf(
+                out_fg, out_fg_cap,
+                TOK_SFR "response:get_weather{condition:" TOK_ESC "%s" TOK_ESC
+                ",humidity_pct:%d,location:" TOK_ESC "%s" TOK_ESC
+                ",precip_chance_pct:%d,temp:%.1f,units:" TOK_ESC "fahrenheit" TOK_ESC
+                ",wind_mph:%.1f}" TOK_EFR,
+                cond, (int)llround(hum), resolved_city, (int)llround(precip), temp_f, wind_mph
+            );
+            if (out_json && out_json_cap) {
+                snprintf(out_json, out_json_cap,
+                         "{\"ok\":true,\"location\":\"%s\",\"condition\":\"%s\",\"temp\":%.1f,\"units\":\"fahrenheit\","
+                         "\"humidity_pct\":%d,\"wind_mph\":%.1f,\"precip_chance_pct\":%d}",
+                         esc_city, cond, temp_f, (int)llround(hum), wind_mph, (int)llround(precip));
+            }
+        }
+        return 0;
+    }
+
+    if (strcmp(name, "calculate") == 0) {
+        const tool_arg_t *ae = find_arg(call, "expression");
+        if (!ae || ae->type != TVAL_STR) {
+            snprintf(out_fg, out_fg_cap, TOK_SFR "response:calculate{error:" TOK_ESC "missing expression" TOK_ESC ",ok:false}" TOK_EFR);
+            return -1;
+        }
+        double val = 0.0;
+        char err[128];
+        if (tool_safe_calculate(ae->str_val, &val, err, sizeof(err)) != 0) {
+            snprintf(out_fg, out_fg_cap, TOK_SFR "response:calculate{error:" TOK_ESC "%s" TOK_ESC ",ok:false}" TOK_EFR, err);
+            if (out_json && out_json_cap) snprintf(out_json, out_json_cap, "{\"ok\":false,\"error\":\"%s\"}", err);
+            return -1;
+        }
+        char rbuf[32];
+        fmt_num_trim(val, rbuf, sizeof(rbuf));
+        char esc_expr[320];
+        biscuit_json_escape(ae->str_val, esc_expr, sizeof(esc_expr));
+        snprintf(
+            out_fg, out_fg_cap,
+            TOK_SFR "response:calculate{expression:" TOK_ESC "%s" TOK_ESC ",result:%s}" TOK_EFR,
+            ae->str_val, rbuf
+        );
+        if (out_json && out_json_cap) {
+            snprintf(out_json, out_json_cap, "{\"ok\":true,\"expression\":\"%s\",\"result\":%s}", esc_expr, rbuf);
+        }
+        return 0;
+    }
+
+    if (strcmp(name, "get_time") == 0) {
+        const tool_arg_t *at = find_arg(call, "timezone");
+        if (!at || at->type != TVAL_STR) {
+            snprintf(out_fg, out_fg_cap, TOK_SFR "response:get_time{error:" TOK_ESC "missing timezone" TOK_ESC ",ok:false}" TOK_EFR);
+            return -1;
+        }
+        char kv[384], err[128];
+        if (tool_get_time(at->str_val, 0, kv, sizeof(kv), err, sizeof(err)) != 0) {
+            snprintf(out_fg, out_fg_cap, TOK_SFR "response:get_time{error:" TOK_ESC "%s" TOK_ESC ",ok:false}" TOK_EFR, err);
+            if (out_json && out_json_cap) snprintf(out_json, out_json_cap, "{\"ok\":false,\"error\":\"%s\"}", err);
+            return -1;
+        }
+        snprintf(out_fg, out_fg_cap, TOK_SFR "response:get_time{%s}" TOK_EFR, kv);
+        if (out_json && out_json_cap) {
+            char esc_tz[128];
+            biscuit_json_escape(at->str_val, esc_tz, sizeof(esc_tz));
+            snprintf(out_json, out_json_cap, "{\"ok\":true,\"query\":\"%s\"}", esc_tz);
+        }
+        return 0;
+    }
+
+    snprintf(out_fg, out_fg_cap, TOK_SFR "response:%s{error:" TOK_ESC "unknown tool" TOK_ESC ",ok:false}" TOK_EFR, name);
+    if (out_json && out_json_cap) snprintf(out_json, out_json_cap, "{\"ok\":false,\"error\":\"unknown tool\"}");
+    return -1;
+}

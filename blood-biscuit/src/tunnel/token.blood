@@ -1,0 +1,127 @@
+namespace biscuit
+
+/// Cloudflare Tunnel `--token-file` loader and parser.
+///
+/// Format (`cloudflared` 2026.11.2):
+///   `base64.StdEncoding` (WITH `=` padding) encoding JSON:
+///     `{ "a": "<accountTag>", "t": "<uuid>", "s": "<base64 secret>", "e": "<optional endpoint>" }`
+@derive(Eq, Show)
+pub struct TunnelToken {
+    pub account_tag: str,
+    pub tunnel_id: [u8; 16],
+    pub tunnel_id_str: str,
+    pub tunnel_secret: Vec<u8>,
+    pub endpoint: str,
+}
+
+@derive(Eq, Show)
+pub enum TunnelError {
+    BadToken { msg: str },
+    Io { msg: str },
+    Dns { msg: str },
+    Capnp { msg: str },
+    Protocol { msg: str },
+}
+
+/// Parses a standard RFC 4122 UUID string (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`) into 16 bytes.
+pub fn parse_uuid(s: str) -> [u8; 16] fails { TunnelError } {
+    let t = s.trim()
+    if t.len != 36u64 {
+        fail TunnelError.BadToken { msg: "UUID must be 36 chars" }
+    }
+    if t.byte(8u64) != 45u8 || t.byte(13u64) != 45u8 || t.byte(18u64) != 45u8 || t.byte(23u64) != 45u8 {
+        fail TunnelError.BadToken { msg: "UUID hyphens misplaced" }
+    }
+    let out: [u8; 16] = [0u8; 16]
+    let si: u64 = 0u64
+    let oi: u64 = 0u64
+    while oi < 16u64 {
+        if si == 8u64 || si == 13u64 || si == 18u64 || si == 23u64 {
+            si += 1u64
+            continue
+        }
+        let hi_opt = std.enc.hex_nibble(t.byte(si))
+        let lo_opt = std.enc.hex_nibble(t.byte(si + 1u64))
+        let .Some(hi) = hi_opt else { fail TunnelError.BadToken { msg: "UUID bad hex digit" } }
+        let .Some(lo) = lo_opt else { fail TunnelError.BadToken { msg: "UUID bad hex digit" } }
+        out[oi] = (hi << 4) | lo
+        si += 2u64
+        oi += 1u64
+    }
+    out
+}
+
+/// Decodes a Cloudflare Tunnel token string (trimmed, `base64.StdEncoding` with padding).
+pub fn parse_token_b64(raw: str) -> TunnelToken fails { TunnelError } {
+    let trimmed = raw.trim()
+    if trimmed.len == 0u64 {
+        fail TunnelError.BadToken { msg: "empty tunnel token" }
+    }
+    let json_bytes = try {
+        std.enc.base64_decode_vec(trimmed, std.enc.Base64.Standard)?
+    } catch {
+        std.Malformed { .. } => fail TunnelError.BadToken { msg: "token base64 decode failed" },
+    }
+    let doc = try {
+        std.json.Value.parse_bytes(json_bytes.view_of())?
+    } catch {
+        _ => fail TunnelError.BadToken { msg: "token JSON parse failed" },
+    }
+    if !doc.is_object() {
+        fail TunnelError.BadToken { msg: "token JSON must be object" }
+    }
+    let account_tag = match doc.get_view("a") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s,
+            .None => fail TunnelError.BadToken { msg: "missing string field a" },
+        },
+        .None => fail TunnelError.BadToken { msg: "missing field a" },
+    }
+    let tunnel_id_str = match doc.get_view("t") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s,
+            .None => fail TunnelError.BadToken { msg: "missing string field t" },
+        },
+        .None => fail TunnelError.BadToken { msg: "missing field t" },
+    }
+    let secret_b64 = match doc.get_view("s") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s,
+            .None => fail TunnelError.BadToken { msg: "missing string field s" },
+        },
+        .None => fail TunnelError.BadToken { msg: "missing field s" },
+    }
+    let endpoint = match doc.get_view("e") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => s.trim(),
+            .None => "",
+        },
+        .None => "",
+    }
+    let tunnel_id = parse_uuid(tunnel_id_str)?
+    let tunnel_secret = try {
+        std.enc.base64_decode_vec(secret_b64, std.enc.Base64.Standard)?
+    } catch {
+        std.Malformed { .. } => fail TunnelError.BadToken { msg: "secret base64 decode failed" },
+    }
+    if account_tag.len == 0u64 || tunnel_secret.len() == 0u64 {
+        fail TunnelError.BadToken { msg: "account tag or tunnel secret empty" }
+    }
+    TunnelToken {
+        account_tag,
+        tunnel_id,
+        tunnel_id_str: tunnel_id_str.trim(),
+        tunnel_secret,
+        endpoint,
+    }
+}
+
+/// Reads and parses a `--token-file` without logging secret contents.
+pub fn load_token_file(path: str) -> TunnelToken needs { std.sys.Fs } fails { TunnelError } {
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => fail TunnelError.Io { msg: "failed to read token file" },
+    }
+    parse_token_b64(raw)?
+}

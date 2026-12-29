@@ -1,0 +1,798 @@
+namespace biscuit
+
+/// Single-Poller multiplexed non-blocking HTTP/1.1 + SSE server for LAN `:8081`
+/// and local Prometheus metrics `127.0.0.1:20241`.
+/// Holds both normal HTTP/1.1 requests and up to `MAX_LAN_SSE = 1024` live SSE spectators
+/// inside ONE epoll loop (zero threads per client, Linux `eventfd` <50 us broadcast wake).
+priv const MAX_HTTP_HEADER_BYTES: u64 = 16_384u64
+priv const MAX_HTTP_BODY_BYTES: u64 = 1_048_576u64
+priv const MAX_HTTP_HEADERS: u64 = 64u64
+priv const LAN_TOK_LISTEN: u64 = 1u64
+priv const LAN_TOK_WAKE: u64 = 2u64
+priv const LAN_TOK_CLIENT_BASE: u64 = 16u64
+priv const MAX_LAN_SSE: u64 = 1024u64
+priv const MAX_LAN_CONNS: u64 = 1280u64
+priv const LAN_SSE_TX_CAP: u64 = 16_384u64
+priv const LAN_IDLE_READ_NS: u64 = 5_000_000_000u64
+priv const LAN_KA_CHECK_INTERVAL_NS: u64 = 1_000_000_000u64
+
+@derive(Copy, Eq)
+priv enum LanMode {
+    Closed,
+    Reading,
+    Writing,
+    SseLive,
+    SseAi,
+}
+
+priv struct LanConn {
+    pub fd: i32,
+    pub gen: u32,
+    pub mode: LanMode,
+    pub peer_ip: str,
+    pub rx: std.bytes.Bytes,
+    pub tx: std.bytes.Bytes,
+    pub tx_off: u64,
+    pub last_seq: u64,
+    pub last_activity_ns: u64,
+    pub want_write: bool,
+}
+
+priv fn LanConn.empty() -> LanConn {
+    LanConn {
+        fd: -1i32,
+        gen: 1u32,
+        mode: LanMode.Closed,
+        peer_ip: "",
+        rx: std.bytes.Bytes.new(),
+        tx: std.bytes.Bytes.new(),
+        tx_off: 0u64,
+        last_seq: 0u64,
+        last_activity_ns: 0u64,
+        want_write: false,
+    }
+}
+
+priv fn lan_token(slot: u64, gen: u32) -> std.sys.Token {
+    std.sys.Token { raw: ((gen.to_u64() << 16) | (slot & 0xffffu64)) + LAN_TOK_CLIENT_BASE }
+}
+
+priv fn lan_decode_token(raw: u64) -> Option<(u64, u32)> {
+    if raw < LAN_TOK_CLIENT_BASE { return .None }
+    let v = raw - LAN_TOK_CLIENT_BASE
+    .Some((v & 0xffffu64, (v >> 16).to_u32()))
+}
+
+/// Parses `:8081`, `0.0.0.0:8081`, `127.0.0.1:18081`, or `[::1]:8081` into `SocketAddr`.
+pub fn parse_listen_addr(addr: str) -> Option<std.sys.SocketAddr> {
+    let t = addr.trim()
+    if t.starts_with(":") {
+        let port = try { std.num.parse_u64(t[1u64 .. t.len])?.to_u16() } catch { _ => return .None }
+        return .Some(std.sys.SocketAddr.unspecified(port))
+    }
+    match try std.sys.SocketAddr.parse(t) {
+        .Ok(sa) => {
+        return .Some(sa)
+    }
+        .Err(_) => ()
+    }
+    .None
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len < 4u64 { return .None }
+    let i: u64 = 0u64
+    while i + 3u64 < buf.len {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn status_reason(code: u16) -> str {
+    if code == 200u16 { "OK" }
+    else if code == 202u16 { "Accepted" }
+    else if code == 204u16 { "No Content" }
+    else if code == 301u16 { "Moved Permanently" }
+    else if code == 304u16 { "Not Modified" }
+    else if code == 400u16 { "Bad Request" }
+    else if code == 401u16 { "Unauthorized" }
+    else if code == 403u16 { "Forbidden" }
+    else if code == 404u16 { "Not Found" }
+    else if code == 405u16 { "Method Not Allowed" }
+    else if code == 409u16 { "Conflict" }
+    else if code == 413u16 { "Payload Too Large" }
+    else if code == 429u16 { "Too Many Requests" }
+    else if code == 500u16 { "Internal Server Error" }
+    else if code == 502u16 { "Bad Gateway" }
+    else if code == 503u16 { "Service Unavailable" }
+    else { "OK" }
+}
+
+priv fn encode_http1_response(resp: HttpResponse, close_conn: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256u64 + resp.body.len())
+    out.push_str("HTTP/1.1 ${resp.status} ${status_reason(resp.status)}\r\n")
+    let has_conn = false
+    for pair in resp.headers {
+        let (k, v) = pair
+        if ascii_lower_str(k) == "connection" { has_conn = true }
+        out.push_str("${k}: ${v}\r\n")
+    }
+    if close_conn && !has_conn {
+        out.push_str("Connection: close\r\n")
+    }
+    out.push_str("\r\n")
+    if resp.body.len() > 0u64 {
+        out.push_bytes(resp.body.view_of())
+    }
+    out
+}
+
+priv fn encode_http1_sse_head() -> [u8] {
+    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache, no-store\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\nX-Content-Type-Options: nosniff\r\n\r\n"
+}
+
+priv fn parse_one_http1_request(buf: [u8], peer_addr: str) -> Option<(HttpRequest, u64, bool)> {
+    let .Some(hdr_end) = find_header_end(buf) else { return .None }
+    let hdr_bytes = buf[0u64 .. hdr_end]
+    let hdr_str = try { std.bytes.to_str(hdr_bytes)? } catch { std.Malformed { .. } => return .None }
+    let lines = hdr_str.split("\r\n")
+    if lines.len() == 0u64 { return .None }
+    let req_line = lines[0]
+    let sp1: Option<u64> = .None
+    let sp2: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < req_line.len {
+        if req_line.byte(i) == 32u8 {
+            if sp1 is .None { sp1 = .Some(i) }
+            else if sp2 is .None { sp2 = .Some(i); break }
+        }
+        i += 1u64
+    }
+    let .Some(p1) = sp1 else { return .None }
+    let .Some(p2) = sp2 else { return .None }
+    let method = req_line[0u64 .. p1].clone()
+    let target = req_line[p1 + 1u64 .. p2].clone()
+    let proto = req_line[p2 + 1u64 .. req_line.len]
+    let is_h10 = proto == "HTTP/1.0"
+    let (path, query) = split_path_query(target)
+
+    let headers: Vec<(str, str)> = []
+    let content_len: u64 = 0u64
+    let close_conn = is_h10
+    let li: u64 = 1u64
+    while li < lines.len() && headers.len() < MAX_HTTP_HEADERS {
+        let ln = lines[li]
+        li += 1u64
+        let colon_opt: Option<u64> = .None
+        let ci: u64 = 0u64
+        while ci < ln.len {
+            if ln.byte(ci) == 58u8 { colon_opt = .Some(ci); break }
+            ci += 1u64
+        }
+        let .Some(colon) = colon_opt else { continue }
+        let name = ln[0u64 .. colon].trim()
+        let val = ln[colon + 1u64 .. ln.len].trim()
+        let low = ascii_lower_str(name)
+        if low == "content-length" {
+            content_len = try { std.num.parse_u64(val)? } catch { _ => 0u64 }
+        } else if low == "connection" {
+            let vl = ascii_lower_str(val)
+            if vl == "close" { close_conn = true }
+            else if vl == "keep-alive" { close_conn = false }
+        }
+        headers.push((name, val))
+    }
+
+    if content_len > MAX_HTTP_BODY_BYTES {
+        let bad = HttpRequest { method: "BAD", path: "/__too_large__", query: "", headers: [], body: [], remote_addr: peer_addr.clone() }
+        return .Some((bad, buf.len, true))
+    }
+    let body_start = hdr_end + 4u64
+    if buf.len < body_start + content_len {
+        return .None
+    }
+    let body: Vec<u8> = []
+    if content_len > 0u64 {
+        body.push_bytes(buf[body_start .. body_start + content_len])
+    }
+    Option.Some((HttpRequest { method, path, query, headers, body, remote_addr: peer_addr.clone() }, body_start + content_len, close_conn))
+}
+
+/// Prometheus text exposition for `127.0.0.1:20241/metrics` and `/ready`.
+pub fn handle_metrics_request(site: SharedSite, req: HttpRequest) -> HttpResponse {
+    if req.path == "/ready" {
+        let ha = std.sync.Shared.with(site.atomics, { a => std.sync.Atomic.load(a.ha_connections, std.sync.Ordering.Relaxed) })
+        let status: u16 = if ha > 0u64 { 200u16 } else { 503u16 }
+        let st_num: u16 = if ha > 0u64 { 200u16 } else { 503u16 }
+        return resp_json_str(status, "{\"status\":${st_num},\"readyConnections\":${ha}}", [])
+    }
+    if req.path == "/metrics" {
+        let (ha, total_req, req_err, rss_kb, hpack_fast, hpack_fb, sse_active, sse_pushed, ai_conn) = std.sync.Shared.with(site.atomics, { a =>
+            (
+                std.sync.Atomic.load(a.ha_connections, std.sync.Ordering.Relaxed),
+                std.sync.Atomic.load(a.tunnel_requests_total, std.sync.Ordering.Relaxed),
+                std.sync.Atomic.load(a.tunnel_request_errors, std.sync.Ordering.Relaxed),
+                std.sync.Atomic.load(a.last_rss_kb, std.sync.Ordering.Relaxed),
+                std.sync.Atomic.load(a.cf_hpack_fast_responses, std.sync.Ordering.Relaxed),
+                std.sync.Atomic.load(a.cf_hpack_fallback_responses, std.sync.Ordering.Relaxed),
+                std.sync.Atomic.load(a.sse_active_streams, std.sync.Ordering.Relaxed),
+                std.sync.Atomic.load(a.sse_events_pushed, std.sync.Ordering.Relaxed),
+                std.sync.Atomic.load(a.ai_stream_connected, std.sync.Ordering.Relaxed),
+            )
+        })
+        let (ipc, lux) = std.sync.Shared.with(site.snap, { m =>
+            std.sync.Mutex.with(m, { sc => (sc.last_ipc, sc.last_lux) })
+        })
+        let rss_bytes = rss_kb * 1024u64
+        let txt = "# TYPE cloudflared_tunnel_ha_connections gauge\n"
+        txt.push("cloudflared_tunnel_ha_connections ${ha}\n")
+        txt.push("# TYPE cloudflared_tunnel_total_requests counter\n")
+        txt.push("cloudflared_tunnel_total_requests ${total_req}\n")
+        txt.push("# TYPE cloudflared_tunnel_request_errors counter\n")
+        txt.push("cloudflared_tunnel_request_errors ${req_err}\n")
+        txt.push("# TYPE biscuit_cf_hpack_fast_responses_total counter\n")
+        txt.push("biscuit_cf_hpack_fast_responses_total ${hpack_fast}\n")
+        txt.push("# TYPE biscuit_cf_hpack_fallback_responses_total counter\n")
+        txt.push("biscuit_cf_hpack_fallback_responses_total ${hpack_fb}\n")
+        txt.push("# TYPE biscuit_sse_active_streams gauge\n")
+        txt.push("biscuit_sse_active_streams ${sse_active}\n")
+        txt.push("# TYPE biscuit_sse_events_pushed_total counter\n")
+        txt.push("biscuit_sse_events_pushed_total ${sse_pushed}\n")
+        txt.push("# TYPE biscuit_ai_stream_connected gauge\n")
+        txt.push("biscuit_ai_stream_connected ${ai_conn}\n")
+        txt.push("# TYPE process_resident_memory_bytes gauge\n")
+        txt.push("process_resident_memory_bytes ${rss_bytes}\n")
+        txt.push("# TYPE biscuit_pmu_ipc gauge\n")
+        txt.push("biscuit_pmu_ipc ${format_f64_2(ipc)}\n")
+        txt.push("# TYPE biscuit_ambient_lux gauge\n")
+        txt.push("biscuit_ambient_lux ${format_f64_2(lux)}\n")
+        let body: Vec<u8> = []
+        body.push_bytes(txt)
+        return HttpResponse {
+            status: 200u16,
+            headers: [
+                ("Content-Type", "text/plain; version=0.0.4; charset=utf-8"),
+                ("Content-Length", "${body.len()}"),
+            ],
+            body: if req.method == "HEAD" { [] } else { body },
+        }
+    }
+    resp_plain(404u16, "404 page not found\n", [])
+}
+
+pub struct HttpListenerArgs {
+    pub site: SharedSite,
+    pub addr: str,
+    pub is_metrics: bool,
+}
+
+priv fn close_lan_slot(
+    site: SharedSite,
+    mut poller: std.sys.Poller,
+    mut slots: Vec<LanConn>,
+    slot: u64,
+    mut free_slots: Vec<u64>,
+    mut active_count: u64,
+    mut sse_count: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    if slot >= slots.len() || slots[slot].mode is LanMode.Closed { return }
+    let was_sse = slots[slot].mode is LanMode.SseLive | LanMode.SseAi
+    let raw_fd = slots[slot].fd
+    if raw_fd >= 0i32 {
+        let f: std.os.Fd = std.os.from_raw(raw_fd)
+        let _ = try std.sys.Poll.deregister_fd(mut poller, f.borrow())
+        std.sys.Net.close_quiet(move f)
+    }
+    let next_gen = slots[slot].gen + 1u32
+    slots[slot] = LanConn {
+        fd: -1i32,
+        gen: if next_gen == 0u32 { 1u32 } else { next_gen },
+        mode: LanMode.Closed,
+        peer_ip: "",
+        rx: std.bytes.Bytes.new(),
+        tx: std.bytes.Bytes.new(),
+        tx_off: 0u64,
+        last_seq: 0u64,
+        last_activity_ns: 0u64,
+        want_write: false,
+    }
+    free_slots.push(slot)
+    if active_count > 0u64 { active_count -= 1u64 }
+    if was_sse && sse_count > 0u64 { sse_count -= 1u64 }
+    std.sync.Shared.with(site.atomics, { a =>
+        let _ = std.sync.Atomic.fetch_sub(a.active_connections, 1i64, std.sync.Ordering.Relaxed)
+        if was_sse {
+            let _ = std.sync.Atomic.fetch_sub(a.sse_active_streams, 1i64, std.sync.Ordering.Relaxed)
+        }
+    })
+}
+
+priv fn sync_lan_interest(
+    mut poller: std.sys.Poller,
+    mut conn: LanConn,
+    slot: u64,
+    need_write: bool,
+) -> bool needs { std.sys.Poll } {
+    if conn.want_write == need_write { return true }
+    let f: std.os.Fd = std.os.from_raw(conn.fd)
+    defer { let _ = std.os.into_raw(move f) }
+    let interest = if conn.mode is LanMode.Writing {
+        std.sys.Interest.of(.Writable)
+    } else if need_write {
+        std.sys.Interest.of(.Readable).with(.Writable)
+    } else {
+        std.sys.Interest.of(.Readable)
+    }
+    let ok = try {
+        std.sys.Poll.modify_fd(mut poller, f.borrow(), lan_token(slot, conn.gen), interest)?
+        true
+    } catch {
+        _ => false,
+    }
+    if ok { conn.want_write = need_write }
+    ok
+}
+
+/// Attempts non-blocking flush of `conn.tx[conn.tx_off..]`.
+/// Returns `true` if socket remains healthy, `false` if it must be closed.
+priv fn flush_lan_tx(
+    mut poller: std.sys.Poller,
+    mut conn: LanConn,
+    slot: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if conn.tx_off >= conn.tx.len() {
+        if conn.tx.len() > 0u64 { conn.tx.clear() }
+        conn.tx_off = 0u64
+        if conn.mode is LanMode.Writing { return false }
+        return sync_lan_interest(mut poller, mut conn, slot, false)
+    }
+    let f: std.os.Fd = std.os.from_raw(conn.fd)
+    defer { let _ = std.os.into_raw(move f) }
+    while conn.tx_off < conn.tx.len() {
+        match try std.sys.Net.send_from(f, conn.tx, conn.tx_off) {
+            .Ok(n) => {
+                if n == 0u64 { return false }
+                conn.tx_off += n
+            }
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is std.sys.IoKind.WouldBlock {
+                    return sync_lan_interest(mut poller, mut conn, slot, true)
+                }
+                return false
+            }
+        }
+    }
+    conn.tx.clear()
+    conn.tx_off = 0u64
+    if conn.mode is LanMode.Writing { return false }
+    sync_lan_interest(mut poller, mut conn, slot, false)
+}
+
+/// Broadcasts new Live/AI SSE events and 15s keepalives across all active LAN SSE slots.
+priv fn flush_lan_sse_all(
+    site: SharedSite,
+    mut poller: std.sys.Poller,
+    mut slots: Vec<LanConn>,
+    mut free_slots: Vec<u64>,
+    mut active_count: u64,
+    mut sse_count: u64,
+    now_mono: u64,
+    force_ka: bool,
+) needs { std.sys.Net, std.sys.Poll } {
+    if sse_count == 0u64 { return }
+    let live_latest = site.bus.live_latest_seq()
+    let ai_latest = site.bus.ai_latest_seq()
+
+    let need_live = false
+    let need_ai = false
+    let min_live = live_latest
+    let min_ai = ai_latest
+    let need_ka = force_ka
+    let idx: u64 = 0u64
+    while idx < slots.len() {
+        let m = slots[idx].mode
+        if m is LanMode.SseLive {
+            if slots[idx].last_seq < live_latest {
+                need_live = true
+                if slots[idx].last_seq < min_live { min_live = slots[idx].last_seq }
+            }
+            if !need_ka && now_mono >= slots[idx].last_activity_ns + SSE_KEEPALIVE_NS { need_ka = true }
+        } else if m is LanMode.SseAi {
+            if slots[idx].last_seq < ai_latest {
+                need_ai = true
+                if slots[idx].last_seq < min_ai { min_ai = slots[idx].last_seq }
+            }
+            if !need_ka && now_mono >= slots[idx].last_activity_ns + SSE_KEEPALIVE_NS { need_ka = true }
+        }
+        idx += 1u64
+    }
+    if !need_live && !need_ai && !need_ka { return }
+
+    let live_frames: Vec<(u64, Vec<u8>)> = []
+    if need_live {
+        let (evs, _) = site.bus.live_events_since(min_live)
+        for ev in evs {
+            live_frames.push((ev.seq, format_sse_frame(ev.seq, ev.event_name, ev.json_payload)))
+        }
+    }
+    let ai_frames: Vec<(u64, Vec<u8>)> = []
+    if need_ai {
+        let (evs, _) = site.bus.ai_events_since(min_ai)
+        for ev in evs {
+            ai_frames.push((ev.seq, format_sse_frame(ev.seq, ev.event_name, ev.data_json)))
+        }
+    }
+
+    let total_pushed: u64 = 0u64
+    let slot: u64 = 0u64
+    while slot < slots.len() {
+        let m = slots[slot].mode
+        if !(m is LanMode.SseLive | LanMode.SseAi) {
+            slot += 1u64
+            continue
+        }
+        let queued = if slots[slot].tx.len() > slots[slot].tx_off { slots[slot].tx.len() - slots[slot].tx_off } else { 0u64 }
+        if queued > LAN_SSE_TX_CAP {
+            close_lan_slot(site, mut poller, mut slots, slot, mut free_slots, mut active_count, mut sse_count)
+            slot += 1u64
+            continue
+        }
+        let sent_any = false
+        let overflow = false
+        let frames = if m is LanMode.SseLive { live_frames } else { ai_frames }
+        for fpair in frames {
+            let (fseq, fbytes) = fpair
+            if fseq <= slots[slot].last_seq { continue }
+            let cur_q = if slots[slot].tx.len() > slots[slot].tx_off { slots[slot].tx.len() - slots[slot].tx_off } else { 0u64 }
+            if cur_q + fbytes.len() > LAN_SSE_TX_CAP {
+                overflow = true
+                break
+            }
+            slots[slot].tx.push_bytes(fbytes.view_of())
+            slots[slot].last_seq = fseq
+            slots[slot].last_activity_ns = now_mono
+            sent_any = true
+            total_pushed += 1u64
+        }
+        if overflow {
+            close_lan_slot(site, mut poller, mut slots, slot, mut free_slots, mut active_count, mut sse_count)
+            slot += 1u64
+            continue
+        }
+        if !sent_any && now_mono >= slots[slot].last_activity_ns + SSE_KEEPALIVE_NS {
+            let cur_q = if slots[slot].tx.len() > slots[slot].tx_off { slots[slot].tx.len() - slots[slot].tx_off } else { 0u64 }
+            if cur_q + 13u64 > LAN_SSE_TX_CAP {
+                close_lan_slot(site, mut poller, mut slots, slot, mut free_slots, mut active_count, mut sse_count)
+                slot += 1u64
+                continue
+            }
+            slots[slot].tx.push_bytes(b": keepalive\n\n")
+            slots[slot].last_activity_ns = now_mono
+        }
+        if slots[slot].tx.len() > slots[slot].tx_off {
+            if !flush_lan_tx(mut poller, mut slots[slot], slot) {
+                close_lan_slot(site, mut poller, mut slots, slot, mut free_slots, mut active_count, mut sse_count)
+            }
+        }
+        slot += 1u64
+    }
+    if total_pushed > 0u64 {
+        std.sync.Shared.with(site.atomics, { a =>
+            let _ = std.sync.Atomic.fetch_add(a.sse_events_pushed, total_pushed, std.sync.Ordering.Relaxed)
+        })
+    }
+}
+
+/// Runs the single-Poller multiplexed HTTP/1.1 + SSE server loop.
+pub fn run_http_listener(move args: HttpListenerArgs) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, BiscuitSys } {
+    let .Some(sock_addr) = parse_listen_addr(args.addr) else {
+        std.sys.Stdio.eprintln("blood-biscuit: invalid listen addr: ${args.addr}")
+        args.site.drop()
+        return
+    }
+    let opts = std.sys.ListenOptions { reuse_addr: true, backlog: 256i32 }
+    let listener = try { std.sys.Net.listen(sock_addr, opts)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("blood-biscuit: listen ${args.addr} failed: ${e}")
+            args.site.drop()
+            return
+        }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+
+    let poller = try { std.sys.Poll.open()? } catch {
+        _ => {
+            args.site.drop()
+            return
+        }
+    }
+    defer try { std.sys.Poll.close(mut poller)? } catch { _ => () }
+    let _ = try std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LAN_TOK_LISTEN }, std.sys.Interest.of(.Readable))
+
+    let wake_fd: i32 = if !args.is_metrics {
+        let wfd = sys_eventfd(0u32, EFD_NONBLOCK | EFD_CLOEXEC)
+        if wfd >= 0i32 {
+            let wf: std.os.Fd = std.os.from_raw(wfd)
+            let ok = try {
+                std.sys.Poll.register_fd(mut poller, wf.borrow(), std.sys.Token { raw: LAN_TOK_WAKE }, std.sys.Interest.of(.Readable))?
+                true
+            } catch {
+                _ => false,
+            }
+            let _ = std.os.into_raw(move wf)
+            if ok {
+                args.site.bus.register_wake_fd(wfd)
+                wfd
+            } else {
+                sys_close(wfd)
+                -1i32
+            }
+        } else {
+            -1i32
+        }
+    } else {
+        -1i32
+    }
+
+    let slots: Vec<LanConn> = []
+    let free_slots: Vec<u64> = []
+    let active_count: u64 = 0u64
+    let sse_count: u64 = 0u64
+    let last_ka_check = std.sys.Clock.now()
+
+    defer {
+        let si: u64 = 0u64
+        while si < slots.len() {
+            if !(slots[si].mode is LanMode.Closed) {
+                close_lan_slot(args.site, mut poller, mut slots, si, mut free_slots, mut active_count, mut sse_count)
+            }
+            si += 1u64
+        }
+        if wake_fd >= 0i32 {
+            args.site.bus.unregister_wake_fd(wake_fd)
+            let wf: std.os.Fd = std.os.from_raw(wake_fd)
+            let _ = try std.sys.Poll.deregister_fd(mut poller, wf.borrow())
+            let _ = std.os.into_raw(move wf)
+            sys_close(wake_fd)
+        }
+        args.site.drop()
+    }
+
+    let label = if args.is_metrics { "metrics" } else { "http" }
+    std.sys.Stdio.eprintln("blood-biscuit: ${label} listening on ${args.addr}")
+
+    while !args.site.is_shutdown() {
+        let evs: Vec<std.sys.PollEvent> = []
+        let n_ev = try { std.sys.Poll.wait(mut poller, mut evs, .Some(50_000_000u64))? } catch { _ => break }
+        let wake_fired = false
+        let now_mono = std.sys.Clock.now()
+
+        if n_ev > 0u64 {
+            for ev in evs {
+                if ev.token.raw == LAN_TOK_LISTEN {
+                    loop {
+                        let client_opt: Option<std.os.Fd> = match try std.sys.Net.accept_nonblocking(listener) {
+                            .Ok(c) => Option.Some(move c),
+                            .Err(_) => Option.None,
+                        }
+                        let .Some(client_fd) = client_opt else { break }
+                        if active_count >= MAX_LAN_CONNS {
+                            std.sys.Net.close_quiet(move client_fd)
+                            break
+                        }
+                        let _ = try std.sys.Net.set_nonblocking(client_fd, true)
+                        let (tcp_qa, busy_us, sndbuf, rcvbuf) = std.sync.Shared.with(args.site.cfg, { c =>
+                            (c.tcp_quickack, c.so_busy_poll_us, c.so_sndbuf, c.so_rcvbuf)
+                        })
+                        sys_apply_tcp_tuning(client_fd, tcp_qa, busy_us, sndbuf, rcvbuf)
+                        let peer_ip = match try std.os.peer_addr(client_fd) {
+                            .Ok(v) => {
+                                let b0 = (v >> 24) & 0xffu32
+                                let b1 = (v >> 16) & 0xffu32
+                                let b2 = (v >> 8) & 0xffu32
+                                let b3 = v & 0xffu32
+                                "${b0}.${b1}.${b2}.${b3}"
+                            }
+                            .Err(_) => "remote",
+                        }
+                        let slot: u64 = try {
+                            free_slots.pop()?
+                        } catch {
+                            _ => {
+                                let s = slots.len()
+                                slots.push(LanConn.empty())
+                                s
+                            }
+                        }
+                        let gen = slots[slot].gen
+                        let reg_ok = try {
+                            std.sys.Poll.register_fd(mut poller, client_fd.borrow(), lan_token(slot, gen), std.sys.Interest.of(.Readable))?
+                            true
+                        } catch {
+                            _ => false,
+                        }
+                        if !reg_ok {
+                            std.sys.Net.close_quiet(move client_fd)
+                            free_slots.push(slot)
+                            continue
+                        }
+                        let raw_fd = std.os.into_raw(move client_fd)
+                        slots[slot] = LanConn {
+                            fd: raw_fd,
+                            gen,
+                            mode: LanMode.Reading,
+                            peer_ip,
+                            rx: std.bytes.Bytes.with_capacity(1024u64),
+                            tx: std.bytes.Bytes.new(),
+                            tx_off: 0u64,
+                            last_seq: 0u64,
+                            last_activity_ns: now_mono,
+                            want_write: false,
+                        }
+                        active_count += 1u64
+                        let now_wall = std.sys.Clock.wall().ns
+                        let cur_conns = std.sync.Shared.with(args.site.atomics, { a =>
+                            std.sync.Atomic.fetch_add(a.active_connections, 1i64, std.sync.Ordering.Relaxed) + 1i64
+                        })
+                        if !args.is_metrics {
+                            std.sync.Shared.with(args.site.inner, { m =>
+                                std.sync.Mutex.with(m, { mut inner =>
+                                    if cur_conns > inner.runtime.peak_connections {
+                                        inner.runtime.peak_connections = cur_conns
+                                        inner.runtime.peak_connections_at_ns = now_wall
+                                        inner.runtime.dirty = true
+                                    }
+                                })
+                            })
+                        }
+                    }
+                    continue
+                }
+                if ev.token.raw == LAN_TOK_WAKE {
+                    if wake_fd >= 0i32 { sys_eventfd_drain(wake_fd) }
+                    wake_fired = true
+                    continue
+                }
+                let .Some((slot, gen)) = lan_decode_token(ev.token.raw) else { continue }
+                if slot >= slots.len() || slots[slot].mode is LanMode.Closed || slots[slot].gen != gen {
+                    continue
+                }
+                if ev.hangup || ev.error {
+                    close_lan_slot(args.site, mut poller, mut slots, slot, mut free_slots, mut active_count, mut sse_count)
+                    continue
+                }
+                if ev.writable && !(slots[slot].mode is LanMode.Reading) {
+                    if !flush_lan_tx(mut poller, mut slots[slot], slot) {
+                        close_lan_slot(args.site, mut poller, mut slots, slot, mut free_slots, mut active_count, mut sse_count)
+                        continue
+                    }
+                }
+                if ev.readable {
+                    let m = slots[slot].mode
+                    if m is LanMode.SseLive | LanMode.SseAi {
+                        // Drain/detect client EOF or RST on live SSE socket.
+                        let f: std.os.Fd = std.os.from_raw(slots[slot].fd)
+                        let probe = std.bytes.Bytes.with_capacity(64u64)
+                        let n = match try std.sys.Net.recv_upto(f, mut probe, 64u64) {
+                            .Ok(r) => r,
+                            .Err(std.sys.IoError { kind, .. }) => {
+                                if kind is std.sys.IoKind.WouldBlock { 1u64 } else { 0u64 }
+                            }
+                        }
+                        let _ = std.os.into_raw(move f)
+                        if n == 0u64 {
+                            close_lan_slot(args.site, mut poller, mut slots, slot, mut free_slots, mut active_count, mut sse_count)
+                        }
+                        continue
+                    }
+                    if m is LanMode.Reading {
+                        let f: std.os.Fd = std.os.from_raw(slots[slot].fd)
+                        let rx_err = false
+                        let rx_wb = false
+                        let n: u64 = 0u64
+                        match try std.sys.Net.recv_upto(f, mut slots[slot].rx, 16_384u64) {
+                            .Ok(r) => { n = r },
+                            .Err(std.sys.IoError { kind, .. }) => {
+                                if kind is std.sys.IoKind.WouldBlock { rx_wb = true } else { rx_err = true }
+                            }
+                        }
+                        let _ = std.os.into_raw(move f)
+                        if rx_wb { continue }
+                        if rx_err || n == 0u64 || slots[slot].rx.len() > MAX_HTTP_HEADER_BYTES + MAX_HTTP_BODY_BYTES {
+                            close_lan_slot(args.site, mut poller, mut slots, slot, mut free_slots, mut active_count, mut sse_count)
+                            continue
+                        }
+                        let parsed = parse_one_http1_request(slots[slot].rx.view_of(), slots[slot].peer_ip)
+                        let .Some((req, _consumed, _req_close)) = parsed else { continue }
+
+                        if !args.is_metrics && req.method == "GET" && (req.path == "/api/live" || req.path == "/api/ai/stream") {
+                            std.sync.Shared.with(args.site.atomics, { a =>
+                                let _ = std.sync.Atomic.fetch_add(a.requests_total, 1u64, std.sync.Ordering.Relaxed)
+                            })
+                            if sse_count >= MAX_LAN_SSE {
+                                let resp = resp_json_str(503u16, "{\"error\":\"sse_cap_exceeded\"}", [])
+                                slots[slot].tx = encode_http1_response(resp, true)
+                                slots[slot].tx_off = 0u64
+                                slots[slot].mode = LanMode.Writing
+                                slots[slot].rx = std.bytes.Bytes.new()
+                                if !flush_lan_tx(mut poller, mut slots[slot], slot) {
+                                    close_lan_slot(args.site, mut poller, mut slots, slot, mut free_slots, mut active_count, mut sse_count)
+                                }
+                                continue
+                            }
+                            let is_ai = req.path == "/api/ai/stream"
+                            let (init_bytes, last_seq) = if is_ai {
+                                let connected = std.sync.Shared.with(args.site.atomics, { a =>
+                                    std.sync.Atomic.load(a.ai_stream_connected, std.sync.Ordering.Acquire) != 0u32
+                                })
+                                let since = parse_since_query(req.query)
+                                if since == 0u64 {
+                                    let leid = header_get(req.headers, "last-event-id").trim()
+                                    if leid.len > 0u64 {
+                                        since = try { std.num.parse_u64(leid)? } catch { _ => 0u64 }
+                                    }
+                                }
+                                build_ai_initial_chunk(args.site.bus, connected, since)
+                            } else {
+                                build_live_initial_chunk(args.site.bus)
+                            }
+                            let tx = std.bytes.Bytes.with_capacity(200u64 + init_bytes.len())
+                            tx.push_bytes(encode_http1_sse_head())
+                            tx.push_bytes(init_bytes.view_of())
+                            // Release rx buffer so idle SSE spectators stay tiny (~256B struct + socket).
+                            slots[slot].rx = std.bytes.Bytes.new()
+                            slots[slot].tx = move tx
+                            slots[slot].tx_off = 0u64
+                            slots[slot].mode = if is_ai { LanMode.SseAi } else { LanMode.SseLive }
+                            slots[slot].last_seq = last_seq
+                            slots[slot].last_activity_ns = now_mono
+                            sse_count += 1u64
+                            std.sync.Shared.with(args.site.atomics, { a =>
+                                let _ = std.sync.Atomic.fetch_add(a.sse_active_streams, 1i64, std.sync.Ordering.Relaxed)
+                            })
+                            if !flush_lan_tx(mut poller, mut slots[slot], slot) {
+                                close_lan_slot(args.site, mut poller, mut slots, slot, mut free_slots, mut active_count, mut sse_count)
+                            }
+                            continue
+                        }
+
+                        let resp = if req.path == "/__too_large__" {
+                            resp_plain(413u16, "payload too large\n", [])
+                        } else if args.is_metrics {
+                            handle_metrics_request(args.site, req)
+                        } else {
+                            dispatch_request(args.site, req)
+                        }
+                        slots[slot].rx = std.bytes.Bytes.new()
+                        slots[slot].tx = encode_http1_response(resp, true)
+                        slots[slot].tx_off = 0u64
+                        slots[slot].mode = LanMode.Writing
+                        if !flush_lan_tx(mut poller, mut slots[slot], slot) {
+                            close_lan_slot(args.site, mut poller, mut slots, slot, mut free_slots, mut active_count, mut sse_count)
+                        }
+                    }
+                }
+            }
+        }
+
+        let ka_due = now_mono >= last_ka_check + LAN_KA_CHECK_INTERVAL_NS
+        if ka_due {
+            last_ka_check = now_mono
+            // Reap stalled non-SSE readers older than 5s.
+            let ri: u64 = 0u64
+            while ri < slots.len() {
+                if slots[ri].mode is LanMode.Reading && now_mono >= slots[ri].last_activity_ns + LAN_IDLE_READ_NS {
+                    close_lan_slot(args.site, mut poller, mut slots, ri, mut free_slots, mut active_count, mut sse_count)
+                }
+                ri += 1u64
+            }
+        }
+        if !args.is_metrics && sse_count > 0u64 && (wake_fired || ka_due) {
+            flush_lan_sse_all(args.site, mut poller, mut slots, mut free_slots, mut active_count, mut sse_count, now_mono, ka_due)
+        }
+    }
+}

@@ -1,0 +1,661 @@
+#include "model.h"
+
+#include <errno.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#if defined(__linux__)
+#include <sys/syscall.h>
+#if defined(__has_include) && __has_include(<linux/perf_event.h>)
+#include <linux/perf_event.h>
+#else
+/* Self-contained Linux UAPI subset so musl cross-builds need no kernel headers. */
+#ifndef SYS_perf_event_open
+#define SYS_perf_event_open 241
+#endif
+#define BISCUIT_PERF_TYPE_HARDWARE 0u
+#define BISCUIT_PERF_HW_CPU_CYCLES 0u
+#define BISCUIT_PERF_HW_INSTRUCTIONS 1u
+struct biscuit_perf_event_attr {
+    uint32_t type;
+    uint32_t size;
+    uint64_t config;
+    uint64_t sample_period;
+    uint64_t sample_type;
+    uint64_t read_format;
+    uint64_t flags; /* bit 5 = exclude_kernel, bit 6 = exclude_hv */
+    uint32_t wakeup_events;
+    uint32_t bp_type;
+    uint64_t config1;
+    uint64_t config2;
+    uint64_t branch_sample_type;
+    uint64_t sample_regs_user;
+    uint32_t sample_stack_user;
+    int32_t  clockid;
+    uint64_t sample_regs_intr;
+    uint32_t aux_watermark;
+    uint16_t sample_max_stack;
+    uint16_t __reserved_2;
+};
+#define BISCUIT_USE_LOCAL_PERF_ABI 1
+#endif
+#endif
+
+static double mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+}
+
+static inline uint64_t xorshift64(uint64_t *state) {
+    uint64_t x = *state;
+    if (x == 0) x = 0x9e3779b97f4a7c15ULL;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *state = x;
+    return x * 0x2545f4914f6cdd1dULL;
+}
+
+static inline float rand_u01(uint64_t *state) {
+    return (float)((double)(xorshift64(state) >> 11) * (1.0 / 9007199254740992.0));
+}
+
+static size_t align64_sz(size_t x) {
+    return (x + 63u) & ~(size_t)63u;
+}
+
+static void *arena_bump(uint8_t *base, size_t *off, size_t bytes) {
+    size_t aligned = align64_sz(*off);
+    *off = aligned + align64_sz(bytes ? bytes : 64u);
+    return base ? (base + aligned) : NULL;
+}
+
+/* Compute exact layout (pass base=NULL to measure total arena bytes). */
+static size_t layout_arena(biscuit_engine_t *e, uint8_t *base) {
+    const bsct_header_t *h = &e->model.header;
+    uint32_t L = h->num_layers;
+    uint32_t H = h->hidden_size;
+    uint32_t FF = h->intermediate_size;
+    uint32_t V = h->vocab_size;
+    uint32_t q_dim = h->num_heads * h->head_dim;
+    uint32_t kv_dim = h->num_kv_heads * h->head_dim;
+    uint32_t qkv_dim = q_dim + 2u * kv_dim;
+    uint32_t half_dim = h->head_dim / 2u;
+
+    uint32_t max_k = H;
+    if (q_dim > max_k) max_k = q_dim;
+    if (FF > max_k) max_k = FF;
+
+    size_t off = 0;
+
+    for (uint32_t l = 0; l < L; l++) {
+        int is_full = (((l + 1u) % h->sliding_window_pattern) == 0u);
+        uint32_t cap = is_full ? h->max_seq_len : h->sliding_window;
+        uint32_t scap = (e->prefix_cap < cap) ? e->prefix_cap : cap;
+        e->layer_cap[l] = cap;
+        e->snap_cap[l] = scap;
+        e->k_cache[l] = (uint16_t *)arena_bump(base, &off, (size_t)cap * kv_dim * sizeof(uint16_t));
+        e->v_cache[l] = (uint16_t *)arena_bump(base, &off, (size_t)cap * kv_dim * sizeof(uint16_t));
+        if (scap > 0) {
+            e->k_snap[l] = (uint16_t *)arena_bump(base, &off, (size_t)scap * kv_dim * sizeof(uint16_t));
+            e->v_snap[l] = (uint16_t *)arena_bump(base, &off, (size_t)scap * kv_dim * sizeof(uint16_t));
+        } else {
+            e->k_snap[l] = NULL;
+            e->v_snap[l] = NULL;
+        }
+    }
+
+    e->x        = (float *)arena_bump(base, &off, (size_t)H * sizeof(float));
+    e->h        = (float *)arena_bump(base, &off, (size_t)H * sizeof(float));
+    e->qkv      = (float *)arena_bump(base, &off, (size_t)qkv_dim * sizeof(float));
+    e->attn_out = (float *)arena_bump(base, &off, (size_t)q_dim * sizeof(float));
+    e->o        = (float *)arena_bump(base, &off, (size_t)H * sizeof(float));
+    e->gate_up  = (float *)arena_bump(base, &off, (size_t)2u * FF * sizeof(float));
+    e->ff       = (float *)arena_bump(base, &off, (size_t)FF * sizeof(float));
+    e->d        = (float *)arena_bump(base, &off, (size_t)H * sizeof(float));
+    e->logits   = (float *)arena_bump(base, &off, (size_t)V * sizeof(float));
+    e->scores   = (float *)arena_bump(base, &off, (size_t)h->max_seq_len * sizeof(float));
+
+    e->xq       = (act_q8_0_t *)arena_bump(base, &off, (size_t)(max_k / 32u) * sizeof(act_q8_0_t));
+    e->l16      = (lut16_t *)arena_bump(base, &off, (size_t)(max_k / 4u) * sizeof(lut16_t));
+    e->l8       = (lut8_t *)arena_bump(base, &off, (size_t)(max_k / 4u) * sizeof(lut8_t));
+    e->bsum     = (int32_t *)arena_bump(base, &off, (size_t)(max_k / 32u) * sizeof(int32_t));
+
+    e->rope_inv_local  = (float *)arena_bump(base, &off, (size_t)half_dim * sizeof(float));
+    e->rope_inv_global = (float *)arena_bump(base, &off, (size_t)half_dim * sizeof(float));
+    e->rope_cos_local  = (float *)arena_bump(base, &off, (size_t)half_dim * sizeof(float));
+    e->rope_sin_local  = (float *)arena_bump(base, &off, (size_t)half_dim * sizeof(float));
+    e->rope_cos_global = (float *)arena_bump(base, &off, (size_t)half_dim * sizeof(float));
+    e->rope_sin_global = (float *)arena_bump(base, &off, (size_t)half_dim * sizeof(float));
+
+    e->gen_history = (uint32_t *)arena_bump(base, &off, (size_t)h->max_seq_len * sizeof(uint32_t));
+    e->cand_ids    = (uint32_t *)arena_bump(base, &off, (size_t)BISCUIT_SAMPLE_TOPK * sizeof(uint32_t));
+    e->cand_logits = (float *)arena_bump(base, &off, (size_t)BISCUIT_SAMPLE_TOPK * sizeof(float));
+    e->cand_probs  = (float *)arena_bump(base, &off, (size_t)BISCUIT_SAMPLE_TOPK * sizeof(float));
+
+    return off;
+}
+
+void engine_pmu_open(biscuit_engine_t *e) {
+    engine_pmu_close(e);
+#if defined(__linux__)
+#ifdef BISCUIT_USE_LOCAL_PERF_ABI
+    struct biscuit_perf_event_attr pe;
+    memset(&pe, 0, sizeof(pe));
+    pe.size = sizeof(pe);
+    pe.type = BISCUIT_PERF_TYPE_HARDWARE;
+    pe.config = BISCUIT_PERF_HW_CPU_CYCLES;
+    pe.flags = (1ULL << 5) | (1ULL << 6); /* exclude_kernel | exclude_hv */
+    int fd_c = (int)syscall(SYS_perf_event_open, &pe, 0, -1, -1, 0);
+
+    pe.config = BISCUIT_PERF_HW_INSTRUCTIONS;
+    int fd_i = (int)syscall(SYS_perf_event_open, &pe, 0, -1, -1, 0);
+#else
+    struct perf_event_attr pe;
+    memset(&pe, 0, sizeof(pe));
+    pe.size = sizeof(pe);
+    pe.type = PERF_TYPE_HARDWARE;
+    pe.config = PERF_COUNT_HW_CPU_CYCLES;
+    pe.disabled = 0;
+    pe.exclude_kernel = 1;
+    pe.exclude_hv = 1;
+    int fd_c = (int)syscall(SYS_perf_event_open, &pe, 0, -1, -1, 0);
+
+    pe.config = PERF_COUNT_HW_INSTRUCTIONS;
+    int fd_i = (int)syscall(SYS_perf_event_open, &pe, 0, -1, -1, 0);
+#endif
+    e->pmu_cycles_fd = fd_c;
+    e->pmu_instrs_fd = fd_i;
+    e->pmu_available = (fd_c >= 0 || fd_i >= 0);
+#else
+    (void)e;
+#endif
+}
+
+void engine_pmu_close(biscuit_engine_t *e) {
+    if (!e) return;
+    if (e->pmu_cycles_fd >= 0) {
+        close(e->pmu_cycles_fd);
+        e->pmu_cycles_fd = -1;
+    }
+    if (e->pmu_instrs_fd >= 0) {
+        close(e->pmu_instrs_fd);
+        e->pmu_instrs_fd = -1;
+    }
+    e->pmu_available = 0;
+}
+
+static inline uint64_t read_pmu(int fd) {
+    if (fd < 0) return 0;
+    uint64_t v = 0;
+    ssize_t r = read(fd, &v, sizeof(v));
+    return (r == (ssize_t)sizeof(v)) ? v : 0;
+}
+
+int engine_init(biscuit_engine_t *e, const char *model_path, int num_threads, uint32_t prefix_cap, char *err_buf, size_t err_cap) {
+    memset(e, 0, sizeof(*e));
+    e->pmu_cycles_fd = -1;
+    e->pmu_instrs_fd = -1;
+    e->model.fd = -1;
+    e->rng_state = 0xCAFEBABE12345678ULL ^ (uint64_t)time(NULL);
+
+    if (bsct_load(&e->model, model_path, err_buf, err_cap) != 0) {
+        return -1;
+    }
+    if (tok_init(&e->tok, &e->model, err_buf, err_cap) != 0) {
+        engine_free(e);
+        return -1;
+    }
+    if (fsm_init(&e->fsm, &e->tok, &e->model.header) != 0) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "fsm_init failed");
+        engine_free(e);
+        return -1;
+    }
+
+    const bsct_header_t *h = &e->model.header;
+    if (prefix_cap > h->max_seq_len) prefix_cap = h->max_seq_len;
+    e->prefix_cap = prefix_cap;
+    e->act_mode = (int)h->act_quant_default;
+    e->bytes_per_token = e->model.body_bytes + e->model.lm_head_bytes;
+
+    size_t needed = layout_arena(e, NULL);
+    void *ptr = NULL;
+    if (posix_memalign(&ptr, 64, needed) != 0 || !ptr) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "oom allocating static arena (%zu bytes)", needed);
+        engine_free(e);
+        return -1;
+    }
+    memset(ptr, 0, needed);
+    e->arena = (uint8_t *)ptr;
+    e->arena_bytes = needed;
+    layout_arena(e, e->arena);
+
+    /* Precompute RoPE inverse frequencies once at startup. */
+    uint32_t half_dim = h->head_dim / 2u;
+    for (uint32_t i = 0; i < half_dim; i++) {
+        double exp_v = (2.0 * (double)i) / (double)h->head_dim;
+        e->rope_inv_local[i]  = (float)(1.0 / pow((double)h->rope_local_theta, exp_v));
+        e->rope_inv_global[i] = (float)(1.0 / pow((double)h->rope_global_theta, exp_v));
+    }
+
+    if (pool_init(&e->pool, num_threads) != 0) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "pool_init failed");
+        engine_free(e);
+        return -1;
+    }
+
+    tok_utf8_reset(&e->utf8_st);
+    return 0;
+}
+
+void engine_free(biscuit_engine_t *e) {
+    if (!e) return;
+    engine_pmu_close(e);
+    pool_destroy(&e->pool);
+    free(e->arena);
+    fsm_free(&e->fsm);
+    tok_free(&e->tok);
+    bsct_close(&e->model);
+    memset(e, 0, sizeof(*e));
+    e->pmu_cycles_fd = -1;
+    e->pmu_instrs_fd = -1;
+    e->model.fd = -1;
+}
+
+void engine_reset(biscuit_engine_t *e) {
+    e->cur_pos = 0;
+    e->gen_hist_len = 0;
+    fsm_reset(&e->fsm);
+    tok_utf8_reset(&e->utf8_st);
+}
+
+static inline int pick_body_kernel(uint32_t body_quant, int act_mode) {
+    if (body_quant == BSCT_QUANT_Q4_0_TILE) {
+        return (act_mode == BSCT_ACT_Q5) ? KERNEL_Q4_TBL_S8 : KERNEL_Q4_TBL_NVZ;
+    }
+    return (act_mode == BSCT_ACT_Q5) ? KERNEL_I2_TBL_S8 : KERNEL_I2_TBL_NVZ;
+}
+
+static inline int pick_head_kernel(uint32_t head_quant, int act_mode) {
+    if (head_quant == BSCT_QUANT_Q8_0_ROW) return KERNEL_Q8_SMULL;
+    return (act_mode == BSCT_ACT_Q5) ? KERNEL_Q4_TBL_S8 : KERNEL_Q4_TBL_NVZ;
+}
+
+static inline void prepare_act(biscuit_engine_t *e, const float *src, int K, int kernel) {
+    int nb = K / 32;
+    if (kernel == KERNEL_Q4_TBL_NVZ || kernel == KERNEL_I2_TBL_NVZ) {
+        quant_act_q8(src, e->xq, K);
+        build_lut16(e->xq, e->l16, e->bsum, nb);
+    } else if (kernel == KERNEL_Q4_TBL_S8 || kernel == KERNEL_I2_TBL_S8) {
+        quant_act_q5(src, e->xq, K);
+        build_lut8(e->xq, e->l8, e->bsum, nb);
+    } else {
+        quant_act_q8(src, e->xq, K);
+    }
+}
+
+/* ZERO heap allocations allowed anywhere in this function! */
+int engine_forward_token(
+    biscuit_engine_t *e,
+    uint32_t token_id,
+    uint32_t pos,
+    int compute_logits,
+    double *out_ms,
+    uint64_t *out_cycles,
+    uint64_t *out_instrs
+) {
+    const bsct_header_t *h = &e->model.header;
+    if (pos >= h->max_seq_len) return -1;
+
+    uint64_t c0 = read_pmu(e->pmu_cycles_fd);
+    uint64_t i0 = read_pmu(e->pmu_instrs_fd);
+    double t0 = mono_ms();
+
+    uint32_t L = h->num_layers;
+    uint32_t H = h->hidden_size;
+    uint32_t FF = h->intermediate_size;
+    uint32_t q_dim = h->num_heads * h->head_dim;
+    uint32_t kv_dim = h->num_kv_heads * h->head_dim;
+    uint32_t qkv_dim = q_dim + 2u * kv_dim;
+    uint32_t half_dim = h->head_dim / 2u;
+    float eps = h->rms_norm_eps;
+    float attn_scale = 1.0f / sqrtf(h->query_pre_attn_scalar);
+
+    int bk = pick_body_kernel(h->body_quant, e->act_mode);
+    int hk = pick_head_kernel(h->lm_head_quant, e->act_mode);
+
+    /* 1. Embedding lookup * sqrt(hidden_size) */
+    bsct_dequant_embed_row(&e->model, token_id, e->x);
+    vec_scale(e->x, sqrtf((float)H), (int)H);
+
+    /* Precompute local & global RoPE cos/sin once per token */
+    vec_rope_precompute(e->rope_inv_local,  (int)half_dim, (int)pos, e->rope_cos_local,  e->rope_sin_local);
+    vec_rope_precompute(e->rope_inv_global, (int)half_dim, (int)pos, e->rope_cos_global, e->rope_sin_global);
+
+    /* 2. Transformer layers */
+    for (uint32_t l = 0; l < L; l++) {
+        const bsct_layer_t *ly = &e->model.layers[l];
+        int is_full = (((l + 1u) % h->sliding_window_pattern) == 0u);
+        uint32_t win = is_full ? h->max_seq_len : h->sliding_window;
+        uint32_t cap = e->layer_cap[l];
+
+        /* Pre-attention RMSNorm + fused QKV projection */
+        vec_rms_norm(e->h, e->x, ly->input_layernorm, (int)H, eps);
+        prepare_act(e, e->h, (int)H, bk);
+        pool_dispatch(&e->pool, bk, ly->qkv_proj, e->xq, e->l16, e->l8, e->bsum, e->qkv, (int)qkv_dim, (int)H);
+
+        float *q = e->qkv;
+        float *k = e->qkv + q_dim;
+        float *v = e->qkv + q_dim + kv_dim;
+
+        /* Per-head q_norm & k_norm */
+        for (uint32_t qh = 0; qh < h->num_heads; qh++) {
+            float *qptr = q + (size_t)qh * h->head_dim;
+            vec_rms_norm(qptr, qptr, ly->q_norm, (int)h->head_dim, eps);
+        }
+        for (uint32_t kh = 0; kh < h->num_kv_heads; kh++) {
+            float *kptr = k + (size_t)kh * h->head_dim;
+            vec_rms_norm(kptr, kptr, ly->k_norm, (int)h->head_dim, eps);
+        }
+
+        /* Half-split dual-theta RoPE */
+        const float *ct = is_full ? e->rope_cos_global : e->rope_cos_local;
+        const float *st = is_full ? e->rope_sin_global : e->rope_sin_local;
+        vec_rope_apply(q, (int)h->num_heads,    (int)h->head_dim, ct, st);
+        vec_rope_apply(k, (int)h->num_kv_heads, (int)h->head_dim, ct, st);
+
+        /* Store K, V in FP16 ring buffer */
+        uint32_t slot = pos % cap;
+        vec_store_kv_f16(e->k_cache[l] + (size_t)slot * kv_dim, k, (int)kv_dim);
+        vec_store_kv_f16(e->v_cache[l] + (size_t)slot * kv_dim, v, (int)kv_dim);
+
+        /* Multi-Query Attention (supports num_kv_heads == 1 or general GQA) */
+        uint32_t heads_per_kv = h->num_heads / h->num_kv_heads;
+        for (uint32_t kh = 0; kh < h->num_kv_heads; kh++) {
+            vec_attn_mqa_layer(
+                e->attn_out + (size_t)kh * heads_per_kv * h->head_dim,
+                q + (size_t)kh * heads_per_kv * h->head_dim,
+                e->k_cache[l] + (size_t)kh * h->head_dim,
+                e->v_cache[l] + (size_t)kh * h->head_dim,
+                (int)heads_per_kv,
+                (int)h->head_dim,
+                (int)pos,
+                (int)win,
+                (int)cap,
+                attn_scale,
+                e->scores
+            );
+        }
+
+        /* Output projection + post-attention RMSNorm + residual */
+        prepare_act(e, e->attn_out, (int)q_dim, bk);
+        pool_dispatch(&e->pool, bk, ly->o_proj, e->xq, e->l16, e->l8, e->bsum, e->o, (int)H, (int)q_dim);
+        vec_rms_norm(e->o, e->o, ly->post_attention_layernorm, (int)H, eps);
+        vec_add(e->x, e->o, (int)H);
+
+        /* Pre-FFN RMSNorm + fused gate_up projection */
+        vec_rms_norm(e->h, e->x, ly->pre_feedforward_layernorm, (int)H, eps);
+        prepare_act(e, e->h, (int)H, bk);
+        pool_dispatch(&e->pool, bk, ly->gate_up_proj, e->xq, e->l16, e->l8, e->bsum, e->gate_up, (int)(2u * FF), (int)H);
+
+        /* GeGLU (gelu_pytorch_tanh) */
+        vec_gelu_tanh_mul(e->ff, e->gate_up, e->gate_up + FF, (int)FF);
+
+        /* Down projection + post-FFN RMSNorm + residual */
+        prepare_act(e, e->ff, (int)FF, bk);
+        pool_dispatch(&e->pool, bk, ly->down_proj, e->xq, e->l16, e->l8, e->bsum, e->d, (int)H, (int)FF);
+        vec_rms_norm(e->d, e->d, ly->post_feedforward_layernorm, (int)H, eps);
+        vec_add(e->x, e->d, (int)H);
+    }
+
+    /* 3. Final norm + tied LM head */
+    if (compute_logits) {
+        vec_rms_norm(e->h, e->x, e->model.final_norm, (int)H, eps);
+        prepare_act(e, e->h, (int)H, hk);
+        pool_dispatch(&e->pool, hk, e->model.embed_tokens, e->xq, e->l16, e->l8, e->bsum, e->logits, (int)h->vocab_size, (int)H);
+    }
+
+    double dt = mono_ms() - t0;
+    uint64_t c1 = read_pmu(e->pmu_cycles_fd);
+    uint64_t i1 = read_pmu(e->pmu_instrs_fd);
+    if (out_ms) *out_ms = dt;
+    if (out_cycles) *out_cycles = (c1 >= c0) ? (c1 - c0) : 0;
+    if (out_instrs) *out_instrs = (i1 >= i0) ? (i1 - i0) : 0;
+    return 0;
+}
+
+int engine_prefill(biscuit_engine_t *e, const uint32_t *tokens, int n, int compute_last_logits) {
+    if (n <= 0) return 0;
+    if (e->cur_pos + (uint32_t)n > e->model.header.max_seq_len) return -1;
+    pool_begin_burst(&e->pool);
+    for (int i = 0; i < n; i++) {
+        int want_logits = compute_last_logits && (i == n - 1);
+        if (engine_forward_token(e, tokens[i], e->cur_pos, want_logits, NULL, NULL, NULL) != 0) {
+            pool_end_burst(&e->pool);
+            return -1;
+        }
+        e->cur_pos++;
+    }
+    pool_end_burst(&e->pool);
+    return 0;
+}
+
+int engine_pin_prefix(biscuit_engine_t *e, const uint32_t *tokens, int n) {
+    if (!e || n < 0) return -1;
+    if ((uint32_t)n > e->prefix_cap) return -1;
+    engine_reset(e);
+    if (n == 0) {
+        e->prefix_len = 0;
+        return 0;
+    }
+    if (engine_prefill(e, tokens, n, 0) != 0) return -1;
+
+    uint32_t L = e->model.header.num_layers;
+    uint32_t kv_dim = e->model.header.num_kv_heads * e->model.header.head_dim;
+    for (uint32_t l = 0; l < L; l++) {
+        uint32_t copy_slots = ((uint32_t)n < e->layer_cap[l]) ? (uint32_t)n : e->layer_cap[l];
+        size_t bytes = (size_t)copy_slots * kv_dim * sizeof(uint16_t);
+        memcpy(e->k_snap[l], e->k_cache[l], bytes);
+        memcpy(e->v_snap[l], e->v_cache[l], bytes);
+    }
+    e->prefix_len = (uint32_t)n;
+    e->cur_pos = (uint32_t)n;
+    return 0;
+}
+
+void engine_reset_to_prefix(biscuit_engine_t *e) {
+    if (!e) return;
+    if (e->prefix_len == 0) {
+        engine_reset(e);
+        return;
+    }
+    uint32_t L = e->model.header.num_layers;
+    uint32_t kv_dim = e->model.header.num_kv_heads * e->model.header.head_dim;
+    for (uint32_t l = 0; l < L; l++) {
+        uint32_t copy_slots = (e->prefix_len < e->layer_cap[l]) ? e->prefix_len : e->layer_cap[l];
+        size_t bytes = (size_t)copy_slots * kv_dim * sizeof(uint16_t);
+        memcpy(e->k_cache[l], e->k_snap[l], bytes);
+        memcpy(e->v_cache[l], e->v_snap[l], bytes);
+    }
+    e->cur_pos = e->prefix_len;
+    e->gen_hist_len = 0;
+    fsm_reset(&e->fsm);
+    tok_utf8_reset(&e->utf8_st);
+}
+
+static void insert_topk(uint32_t *ids, float *vals, int *len, int k, uint32_t id, float val) {
+    if (*len < k) {
+        int pos = (*len)++;
+        while (pos > 0 && val > vals[pos - 1]) {
+            vals[pos] = vals[pos - 1];
+            ids[pos] = ids[pos - 1];
+            pos--;
+        }
+        vals[pos] = val;
+        ids[pos] = id;
+    } else if (val > vals[k - 1]) {
+        int pos = k - 1;
+        while (pos > 0 && val > vals[pos - 1]) {
+            vals[pos] = vals[pos - 1];
+            ids[pos] = ids[pos - 1];
+            pos--;
+        }
+        vals[pos] = val;
+        ids[pos] = id;
+    }
+}
+
+uint32_t engine_sample_next(
+    biscuit_engine_t *e,
+    const biscuit_gen_cfg_t *cfg,
+    double decode_ms,
+    uint64_t pmu_cycles,
+    uint64_t pmu_instrs,
+    biscuit_token_event_t *ev_out
+) {
+    uint32_t V = e->model.header.vocab_size;
+    float *logits = e->logits;
+
+    /* 1. Optional repetition penalty on recent generated non-special tokens. */
+    if (cfg->repetition_penalty > 1.0001f && e->gen_hist_len > 0) {
+        float rp = cfg->repetition_penalty;
+        int start = e->gen_hist_len > 64 ? e->gen_hist_len - 64 : 0;
+        for (int i = start; i < e->gen_hist_len; i++) {
+            uint32_t tid = e->gen_history[i];
+            if (tid >= V || (e->tok.pieces[tid].flags & 1u)) continue;
+            /* Deduplicate inside window so penalty applies once per unique token */
+            int dup = 0;
+            for (int j = start; j < i; j++) {
+                if (e->gen_history[j] == tid) { dup = 1; break; }
+            }
+            if (dup) continue;
+            if (logits[tid] > 0.0f) logits[tid] /= rp;
+            else logits[tid] *= rp;
+        }
+    }
+
+    /* 2. Record FSM state before masking/advancing & apply deterministic FSM mask. */
+    const char *fsm_st = cfg->fsm_enabled ? fsm_state_name(&e->fsm) : "OFF";
+    int fsm_allowed = (int)V;
+    if (cfg->fsm_enabled) {
+        fsm_allowed = fsm_apply_mask(&e->fsm, logits);
+    }
+
+    /* 3. Single pass for max logit + top-64 candidates (zero alloc!). */
+    int top_len = 0;
+    float max_l = -INFINITY;
+    for (uint32_t i = 0; i < V; i++) {
+        float v = logits[i];
+        if (!isfinite(v)) continue;
+        if (v > max_l) max_l = v;
+        insert_topk(e->cand_ids, e->cand_logits, &top_len, BISCUIT_SAMPLE_TOPK, i, v);
+    }
+    if (top_len == 0 || !isfinite(max_l)) {
+        return e->model.header.eos_id;
+    }
+
+    /* 4. Exact full-vocab sum(exp) & Shannon entropy in bits (T=1.0 distribution). */
+    double sum_exp = 0.0;
+    double weighted_l = 0.0;
+    for (uint32_t i = 0; i < V; i++) {
+        float v = logits[i];
+        if (!isfinite(v)) continue;
+        double d = (double)v - (double)max_l;
+        if (d < -40.0) continue;
+        double ev = exp(d);
+        sum_exp += ev;
+        weighted_l += ev * d;
+    }
+    double log_z = (sum_exp > 0.0) ? log(sum_exp) : 0.0;
+    double entropy_nats = log_z - (sum_exp > 0.0 ? weighted_l / sum_exp : 0.0);
+    float entropy_bits = (float)(entropy_nats * 1.4426950408889634);
+    if (entropy_bits < 0.0f) entropy_bits = 0.0f;
+
+    /* 5. Sample next token (greedy or top-64 + top-p). */
+    uint32_t chosen = e->cand_ids[0];
+    if (cfg->temperature > 0.0f && top_len > 1) {
+        float inv_t = 1.0f / cfg->temperature;
+        double ssum = 0.0;
+        for (int i = 0; i < top_len; i++) {
+            double p = exp(((double)e->cand_logits[i] - (double)max_l) * (double)inv_t);
+            e->cand_probs[i] = (float)p;
+            ssum += p;
+        }
+        float top_p = (cfg->top_p > 0.0f && cfg->top_p <= 1.0f) ? cfg->top_p : 1.0f;
+        double cum = 0.0;
+        int cut = top_len;
+        for (int i = 0; i < top_len; i++) {
+            e->cand_probs[i] = (float)((double)e->cand_probs[i] / ssum);
+            cum += (double)e->cand_probs[i];
+            if (cum >= (double)top_p) {
+                cut = i + 1;
+                break;
+            }
+        }
+        float r = rand_u01(&e->rng_state) * (float)cum;
+        float acc = 0.0f;
+        chosen = e->cand_ids[cut - 1];
+        for (int i = 0; i < cut; i++) {
+            acc += e->cand_probs[i];
+            if (r <= acc) {
+                chosen = e->cand_ids[i];
+                break;
+            }
+        }
+    }
+
+    /* 6. Fill glass-box telemetry event */
+    if (ev_out) {
+        memset(ev_out, 0, sizeof(*ev_out));
+        ev_out->token_id = chosen;
+        tok_decode_token(&e->tok, chosen, 0, &e->utf8_st, ev_out->text, sizeof(ev_out->text));
+        int n5 = top_len < BISCUIT_TOP_N ? top_len : BISCUIT_TOP_N;
+        for (int i = 0; i < n5; i++) {
+            double lp = ((double)e->cand_logits[i] - (double)max_l) - log_z;
+            ev_out->top5[i].id = e->cand_ids[i];
+            ev_out->top5[i].logprob = (float)lp;
+            ev_out->top5[i].prob = (float)exp(lp);
+            tok_utf8_state_t tmp_st;
+            tok_utf8_reset(&tmp_st);
+            tok_decode_token(&e->tok, e->cand_ids[i], 0, &tmp_st, ev_out->top5[i].text, sizeof(ev_out->top5[i].text));
+        }
+        ev_out->entropy_bits = entropy_bits;
+        snprintf(ev_out->fsm_state, sizeof(ev_out->fsm_state), "%s", fsm_st);
+        ev_out->fsm_allowed = fsm_allowed;
+        ev_out->decode_ms = decode_ms;
+        ev_out->pmu_cycles = pmu_cycles;
+        ev_out->pmu_instrs = pmu_instrs;
+        ev_out->eff_gbps = (decode_ms > 0.0) ? ((double)e->bytes_per_token / (decode_ms * 1e-3) / 1e9) : 0.0;
+    }
+
+    /* 7. Update generation history & FSM state. */
+    if (e->gen_hist_len < (int)e->model.header.max_seq_len) {
+        e->gen_history[e->gen_hist_len++] = chosen;
+    }
+    if (cfg->fsm_enabled) {
+        fsm_advance(&e->fsm, chosen);
+    }
+    return chosen;
+}
+
+void engine_read_thermals(double *cpu_c, double *soc_c) {
+    if (cpu_c) *cpu_c = -1.0;
+    if (soc_c) *soc_c = -1.0;
+#if defined(__linux__)
+    FILE *f;
+    long v = 0;
+    if (cpu_c && (f = fopen("/sys/class/thermal/thermal_zone0/temp", "r"))) {
+        if (fscanf(f, "%ld", &v) == 1) *cpu_c = (double)v / 1000.0;
+        fclose(f);
+    }
+    if (soc_c && (f = fopen("/sys/class/thermal/thermal_zone2/temp", "r"))) {
+        if (fscanf(f, "%ld", &v) == 1) *soc_c = (double)v / 1000.0;
+        fclose(f);
+    }
+#endif
+}

@@ -1,0 +1,594 @@
+namespace biscuit
+
+/// Complete 11-route HTTP router implementing `SITE_CONTRACT.md` §1-§5 with zero `Date` header.
+pub struct HttpRequest {
+    pub method: str,
+    pub path: str,
+    pub query: str,
+    pub headers: Vec<(str, str)>,
+    pub body: Vec<u8>,
+    pub remote_addr: str,
+}
+
+pub struct HttpResponse {
+    pub status: u16,
+    pub headers: Vec<(str, str)>,
+    pub body: Vec<u8>,
+}
+
+priv fn resp_plain(status: u16, body_text: str, extra: Vec<(str, str)>) -> HttpResponse {
+    let body: Vec<u8> = []
+    body.push_bytes(body_text)
+    let hdrs: Vec<(str, str)> = [
+        ("Content-Type", "text/plain; charset=utf-8"),
+        ("X-Content-Type-Options", "nosniff"),
+    ]
+    for e in extra { hdrs.push(e.clone()) }
+    hdrs.push(("Content-Length", "${body.len()}"))
+    HttpResponse { status, headers: hdrs, body }
+}
+
+priv fn resp_json(status: u16, move body_bytes: Vec<u8>, extra: Vec<(str, str)>) -> HttpResponse {
+    let hdrs: Vec<(str, str)> = [
+        ("Content-Type", "application/json; charset=utf-8"),
+        ("Cache-Control", "no-store"),
+        ("X-Content-Type-Options", "nosniff"),
+    ]
+    for e in extra { hdrs.push(e.clone()) }
+    hdrs.push(("Content-Length", "${body_bytes.len()}"))
+    HttpResponse { status, headers: hdrs, body: move body_bytes }
+}
+
+priv fn resp_json_str(status: u16, json_text: str, extra: Vec<(str, str)>) -> HttpResponse {
+    let body: Vec<u8> = []
+    body.push_bytes(json_text)
+    resp_json(status, move body, extra)
+}
+
+priv fn resp_405(allow: str) -> HttpResponse {
+    resp_plain(405u16, "method not allowed\n", [("Allow", allow.clone())])
+}
+
+priv fn resp_204() -> HttpResponse {
+    HttpResponse {
+        status: 204u16,
+        headers: [
+            ("Cache-Control", "no-store"),
+            ("X-Content-Type-Options", "nosniff"),
+        ],
+        body: [],
+    }
+}
+
+priv fn resp_html_asset(
+    req: HttpRequest,
+    raw: [u8],
+    br: [u8],
+    gz: [u8],
+    etag: str,
+) -> HttpResponse {
+    let inm = header_get(req.headers, "if-none-match")
+    let base_hdrs: Vec<(str, str)> = [
+        ("Content-Type", "text/html; charset=utf-8"),
+        ("Cache-Control", "public, max-age=60"),
+        ("ETag", etag.clone()),
+        ("Vary", "Accept-Encoding"),
+        ("X-Content-Type-Options", "nosniff"),
+    ]
+    if inm == etag {
+        return HttpResponse { status: 304u16, headers: base_hdrs, body: [] }
+    }
+    let ae = header_get(req.headers, "accept-encoding")
+    let selected: Vec<u8> = []
+    if accepts_encoding(ae, "br") && br.len > 0u64 {
+        base_hdrs.push(("Content-Encoding", "br"))
+        selected.push_bytes(br)
+    } else if accepts_encoding(ae, "gzip") && gz.len > 0u64 {
+        base_hdrs.push(("Content-Encoding", "gzip"))
+        selected.push_bytes(gz)
+    } else {
+        selected.push_bytes(raw)
+    }
+    base_hdrs.push(("Content-Length", "${selected.len()}"))
+    if req.method == "HEAD" {
+        return HttpResponse { status: 200u16, headers: base_hdrs, body: [] }
+    }
+    HttpResponse { status: 200u16, headers: base_hdrs, body: selected }
+}
+
+priv fn resp_static_asset(
+    req: HttpRequest,
+    data: [u8],
+    etag: str,
+    content_type: str,
+    cache_control: str,
+) -> HttpResponse {
+    if data.len == 0u64 {
+        return resp_plain(404u16, "404 page not found\n", [])
+    }
+    if req.method != "GET" && req.method != "HEAD" {
+        return resp_405("GET, HEAD")
+    }
+    let inm = header_get(req.headers, "if-none-match")
+    let hdrs: Vec<(str, str)> = [
+        ("Content-Type", content_type.clone()),
+        ("Cache-Control", cache_control.clone()),
+        ("ETag", etag.clone()),
+        ("X-Content-Type-Options", "nosniff"),
+    ]
+    if inm == etag {
+        return HttpResponse { status: 304u16, headers: hdrs, body: [] }
+    }
+    hdrs.push(("Content-Length", "${data.len}"))
+    if req.method == "HEAD" {
+        return HttpResponse { status: 200u16, headers: hdrs, body: [] }
+    }
+    let body: Vec<u8> = []
+    body.push_bytes(data)
+    HttpResponse { status: 200u16, headers: hdrs, body }
+}
+
+priv fn resp_snapshot(
+    req: HttpRequest,
+    move raw: Vec<u8>,
+    move gz: Vec<u8>,
+    cache_control: str,
+) -> HttpResponse {
+    let ae = header_get(req.headers, "accept-encoding")
+    let hdrs: Vec<(str, str)> = [
+        ("Content-Type", "application/json; charset=utf-8"),
+        ("Cache-Control", cache_control.clone()),
+        ("Vary", "Accept-Encoding"),
+        ("X-Content-Type-Options", "nosniff"),
+    ]
+    let use_gz = accepts_encoding(ae, "gzip") && gz.len() > 0u64
+    let body = if use_gz {
+        hdrs.push(("Content-Encoding", "gzip"))
+        move gz
+    } else {
+        move raw
+    }
+    hdrs.push(("Content-Length", "${body.len()}"))
+    if req.method == "HEAD" {
+        return HttpResponse { status: 200u16, headers: hdrs, body: [] }
+    }
+    HttpResponse { status: 200u16, headers: hdrs, body: move body }
+}
+
+priv fn handle_ring_post(site: SharedSite, req: HttpRequest, ip: str) -> HttpResponse needs { std.sys.Fs, std.sys.Clock, BiscuitSys } {
+    if req.body.len() > 1024u64 {
+        return resp_json_str(400u16, "{\"error\":\"invalid JSON body\"}", [])
+    }
+    let doc = try { std.json.Value.parse_bytes(req.body.view_of())? } catch {
+        _ => return resp_json_str(400u16, "{\"error\":\"invalid JSON body\"}", []),
+    }
+    if !doc.is_object() {
+        return resp_json_str(400u16, "{\"error\":\"invalid JSON body\"}", [])
+    }
+    let now_mono = std.sys.Clock.now()
+    let now_ns = std.sys.Clock.wall().ns
+    let ring_path = std.sync.Shared.with(site.cfg, { c => c.ring_state_path.clone() })
+
+    let res_state: Option<RingState> = .None
+    let err_status: u16 = 0u16
+    let err_json: str = ""
+    let retry_sec: u64 = 0u64
+
+    let peer_host = split_remote_host(req.remote_addr)
+    let is_ai_loopback = is_loopback_ip(peer_host) && header_get(req.headers, "x-biscuit-ai") == "1"
+    std.sync.Shared.with(site.inner, { m =>
+        std.sync.Mutex.with(m, { mut inner =>
+            if !is_ai_loopback {
+                let (allowed, rem_ms, rem_s) = inner.ring_rate.check(ip, now_mono)
+                if !allowed {
+                    err_status = 429u16
+                    retry_sec = rem_s
+                    err_json = "{\"error\":\"ring updates are rate limited\",\"retryAfterMilliseconds\":${rem_ms},\"retryAfterSeconds\":${rem_s}}"
+                    return
+                }
+            }
+            if !inner.ring_supported {
+                err_status = 400u16
+                err_json = "{\"error\":\"ring device is not available\"}"
+                return
+            }
+            let color_in = match doc.get_view("color") { .Some(v) => v.as_str().unwrap_or(""), .None => "" }
+            let color = if color_in.len == 0u64 {
+                inner.ring.color.clone()
+            } else {
+                match normalize_hex_color(color_in) {
+                    .Some(c) => c,
+                    .None => {
+                        err_status = 400u16
+                        err_json = "{\"error\":\"color must be a 6-digit hex RGB value\"}"
+                        return
+                    }
+                }
+            }
+            let pat_in = match doc.get_view("pattern") { .Some(v) => v.as_str().unwrap_or(""), .None => "" }
+            let pattern = if pat_in.len == 0u64 {
+                if inner.ring.pattern.len > 0u64 { inner.ring.pattern.clone() } else { "spin" }
+            } else {
+                let p = ascii_lower_str(pat_in.trim())
+                if !ring_is_valid_pattern(p) {
+                    err_status = 400u16
+                    err_json = "{\"error\":\"pattern must be solid, spin, comet, chase, breathe, pulse, wave, aurora, or rainbow\"}"
+                    return
+                }
+                p
+            }
+            let brightness = inner.ring.brightness
+            match doc.get_view("brightness") {
+                .Some(bv) => {
+                match bv.as_i64() {
+                    .Some(bn) => {
+                    if bn != 0i64 {
+                        if bn < 15i64 || bn > 100i64 {
+                            err_status = 400u16
+                            err_json = "{\"error\":\"brightness must be between 15 and 100\"}"
+                            return
+                        }
+                        brightness = bn.to_i32()
+                    }
+                }
+                    .None => ()
+                }
+            }
+                .None => ()
+            }
+            let speed = inner.ring.speed
+            match doc.get_view("speed") {
+                .Some(sv) => {
+                match sv.as_f64() {
+                    .Some(sn) => {
+                    if sn != 0.0 {
+                        if sn < 0.35 || sn > 3.0 {
+                            err_status = 400u16
+                            err_json = "{\"error\":\"speed must be between 0.35 and 3\"}"
+                            return
+                        }
+                        speed = sn
+                    }
+                }
+                    .None => ()
+                }
+            }
+                .None => ()
+            }
+            let direction = inner.ring.direction.clone()
+            match doc.get_view("direction") {
+                .Some(dv) => {
+                let ds = dv.as_str().unwrap_or("")
+                if ds.len > 0u64 {
+                    if ds != "clockwise" && ds != "counterclockwise" {
+                        err_status = 400u16
+                        err_json = "{\"error\":\"direction must be clockwise or counterclockwise\"}"
+                        return
+                    }
+                    direction = ds
+                }
+            }
+                .None => ()
+            }
+            let secondary_color = inner.ring.secondary_color.clone()
+            match doc.get_view("secondaryColor") {
+                .Some(scv) => {
+                let scs = scv.as_str().unwrap_or("")
+                if scs.len > 0u64 {
+                    match normalize_hex_color(scs) {
+                        .Some(nc) => secondary_color = nc,
+                        .None => {
+                            err_status = 400u16
+                            err_json = "{\"error\":\"secondaryColor must be a 6-digit hex RGB value\"}"
+                            return
+                        }
+                    }
+                }
+            }
+                .None => ()
+            }
+            inner.ring = RingState {
+                color,
+                secondary_color: secondary_color.clone(),
+                pattern,
+                brightness,
+                speed,
+                direction: direction.clone(),
+                set_by: if is_ai_loopback { "biscuit ai" } else { mask_ip(ip) },
+                updated_at_ns: now_ns,
+                changes: inner.ring.changes + 1u64,
+                supported: false,
+            }
+            inner.ring_dirty_hw = true
+            refresh_ring_cache_inner(mut inner)
+            let persist = encode_ring_state_json(inner.ring, true, false)
+            atomic_write_file(ring_path, persist.view_of(), false)
+            res_state = .Some(inner.ring.clone())
+        })
+    })
+
+    if err_status != 0u16 {
+        let extra: Vec<(str, str)> = if err_status == 429u16 {
+            [("Retry-After", "${retry_sec}")]
+        } else {
+            []
+        }
+        return resp_json_str(err_status, err_json, extra)
+    }
+    let .Some(st) = res_state else {
+        return resp_json_str(500u16, "{\"error\":\"ring update failed\"}", [])
+    }
+    let body = encode_ring_state_json(st, true, true)
+    let ring_str = try { std.bytes.to_str(body.view_of())? } catch { std.Malformed { .. } => "" }
+    if ring_str.len > 0u64 {
+        let _ = site.bus.publish_live("ring", ring_str)
+    }
+    resp_json(200u16, move body, [])
+}
+
+priv fn handle_operator(site: SharedSite, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Clock, BiscuitSys } {
+    let auth = header_get(req.headers, "authorization").trim()
+    let authorized = false
+    if auth.starts_with("Bearer ") {
+        let candidate = auth[7u64 .. auth.len].trim()
+        authorized = std.sync.Shared.with(site.inner, { m =>
+            std.sync.Mutex.with(m, { inner =>
+                inner.operator_token.len > 0u64 && constant_time_eq(inner.operator_token, candidate)
+            })
+        })
+    }
+    if !authorized {
+        return resp_json_str(
+            401u16,
+            "{\"error\":\"operator token required\"}",
+            [("WWW-Authenticate", "Bearer realm=\"echo-site\"")],
+        )
+    }
+    let tail = if req.path.starts_with("/api/operator/") {
+        req.path[14u64 .. req.path.len]
+    } else {
+        ""
+    }
+    // Trim leading/trailing slashes
+    let lo: u64 = 0u64
+    let hi: u64 = tail.len
+    while lo < hi && tail.byte(lo) == 47u8 { lo += 1u64 }
+    while hi > lo && tail.byte(hi - 1u64) == 47u8 { hi -= 1u64 }
+    let action = tail[lo .. hi]
+
+    if action == "ping" {
+        let pid = sys_getpid()
+        let now_mono = std.sys.Clock.now()
+        let up = std.sync.Shared.with(site.inner, { m =>
+            std.sync.Mutex.with(m, { inner =>
+                if now_mono > inner.start_mono_ns { (now_mono - inner.start_mono_ns).to_f64() / 1_000_000_000.0 } else { 0.0 }
+            })
+        })
+        let w = std.json.Writer.with_capacity(96u64)
+        w.begin_object()
+        w.field_bool("ok", true)
+        w.field_i64("pid", pid.to_i64())
+        json_field_f64(mut w, "uptimeSeconds", up)
+        w.end_object()
+        return resp_json(200u16, std.bytes.Bytes.into_vec(w.finish_bytes()), [])
+    }
+    if action == "clear-visitors" {
+        if req.method != "POST" { return resp_405("POST") }
+        let visits_path = std.sync.Shared.with(site.cfg, { c => c.visits_path.clone() })
+        let empty_json = std.sync.Shared.with(site.inner, { m =>
+            std.sync.Mutex.with(m, { mut inner =>
+                inner.visits = VisitorStore.empty()
+                inner.active_visitors = Map.new<str, i64>()
+                encode_visitors_json(inner.visits)
+            })
+        })
+        atomic_write_file(visits_path, empty_json.view_of(), true)
+        return resp_json_str(200u16, "{\"ok\":true}", [])
+    }
+    if action == "ring-off" {
+        if req.method != "POST" { return resp_405("POST") }
+        let now_ns = std.sys.Clock.wall().ns
+        let ring_path = std.sync.Shared.with(site.cfg, { c => c.ring_state_path.clone() })
+        let (st, supp) = std.sync.Shared.with(site.inner, { m =>
+            std.sync.Mutex.with(m, { mut inner =>
+                inner.ring.color = "#000000"
+                inner.ring.set_by = "operator"
+                inner.ring.updated_at_ns = now_ns
+                inner.ring.changes += 1u64
+                inner.ring.supported = false
+                inner.ring_dirty_hw = true
+                refresh_ring_cache_inner(mut inner)
+                let persist = encode_ring_state_json(inner.ring, true, false)
+                atomic_write_file(ring_path, persist.view_of(), false)
+                (inner.ring.clone(), inner.ring_supported)
+            })
+        })
+        let body = encode_ring_state_json(st, true, supp)
+        let ring_str = try { std.bytes.to_str(body.view_of())? } catch { std.Malformed { .. } => "" }
+        if ring_str.len > 0u64 {
+            let _ = site.bus.publish_live("ring", ring_str)
+        }
+        return resp_json(200u16, move body, [])
+    }
+    if action == "restart" {
+        if req.method != "POST" { return resp_405("POST") }
+        // Request clean graceful exit so supervisor restarts cleanly.
+        site.request_shutdown()
+        return resp_json_str(200u16, "{\"status\":\"restarting\"}", [])
+    }
+    if action == "reboot" {
+        if req.method != "POST" { return resp_405("POST") }
+        site.request_shutdown()
+        return resp_json_str(200u16, "{\"status\":\"rebooting\"}", [])
+    }
+    resp_json_str(404u16, "{\"error\":\"unknown operator action\"}", [])
+}
+
+/// Dispatches any HTTP request (direct LAN or fused tunnel) with full `SITE_CONTRACT.md` parity.
+pub fn dispatch_request(site: SharedSite, req: HttpRequest) -> HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, BiscuitSys } {
+    std.sync.Shared.with(site.atomics, { a =>
+        let _ = std.sync.Atomic.fetch_add(a.requests_total, 1u64, std.sync.Ordering.Relaxed)
+    })
+
+    let path = req.path
+    if path == "/healthz" {
+        let body: Vec<u8> = []
+        body.push_bytes(b"ok\n")
+        return HttpResponse {
+            status: 200u16,
+            headers: [
+                ("Content-Type", "text/plain; charset=utf-8"),
+                ("Content-Length", "3"),
+            ],
+            body: if req.method == "HEAD" { [] } else { body },
+        }
+    }
+
+    if path == "/" {
+        if req.method != "GET" && req.method != "HEAD" { return resp_405("GET, HEAD") }
+        return resp_html_asset(req, INDEX_HTML_DATA, INDEX_BR_DATA, INDEX_GZ_DATA, INDEX_ETAG)
+    }
+
+    if path == "/ai" || path == "/ai/" {
+        if req.method != "GET" && req.method != "HEAD" { return resp_405("GET, HEAD") }
+        return resp_html_asset(req, AI_HTML_DATA, AI_BR_DATA, AI_GZ_DATA, AI_ETAG)
+    }
+
+    if path == "/build-story.html" {
+        if req.method != "GET" && req.method != "HEAD" { return resp_405("GET, HEAD") }
+        return resp_html_asset(req, STORY_HTML_DATA, STORY_BR_DATA, STORY_GZ_DATA, STORY_ETAG)
+    }
+
+    if path == "/robots.txt" {
+        return resp_static_asset(req, ROBOTS_TXT_DATA, ROBOTS_ETAG, "text/plain; charset=utf-8", "public, max-age=3600")
+    }
+    if path == "/sitemap.xml" {
+        return resp_static_asset(req, SITEMAP_XML_DATA, SITEMAP_ETAG, "application/xml; charset=utf-8", "public, max-age=3600")
+    }
+    if path == "/favicon.svg" {
+        return resp_static_asset(req, FAVICON_SVG_DATA, FAVICON_ETAG, "image/svg+xml", "public, max-age=86400")
+    }
+    if path == "/og.png" {
+        return resp_static_asset(req, OG_PNG_DATA, OG_ETAG, "image/png", "public, max-age=86400")
+    }
+
+    let ua = header_get(req.headers, "user-agent")
+    let cf_ip = header_get(req.headers, "cf-connecting-ip")
+    let ip = request_client_ip(req.remote_addr, cf_ip)
+
+    if path == "/api/pulse" {
+        if req.method != "GET" && req.method != "HEAD" { return resp_405("GET, HEAD") }
+        let now_ns = std.sys.Clock.wall().ns
+        std.sync.Shared.with(site.inner, { m =>
+            std.sync.Mutex.with(m, { mut inner => record_presence_inner(mut inner, ip, ua, now_ns) })
+        })
+        let (raw, gz) = std.sync.Shared.with(site.snap, { m =>
+            std.sync.Mutex.with(m, { sc => (sc.pulse_json.clone(), sc.pulse_gz.clone()) })
+        })
+        return resp_snapshot(req, raw, gz, "no-store")
+    }
+
+    if path == "/api/pulse-public" {
+        if req.method != "GET" && req.method != "HEAD" { return resp_405("GET, HEAD") }
+        let (raw, gz) = std.sync.Shared.with(site.snap, { m =>
+            std.sync.Mutex.with(m, { sc => (sc.pulse_json.clone(), sc.pulse_gz.clone()) })
+        })
+        return resp_snapshot(req, raw, gz, "public, max-age=2")
+    }
+
+    if path == "/api/stats" {
+        let now_mono = std.sys.Clock.now()
+        let need_build = std.sync.Shared.with(site.snap, { m =>
+            std.sync.Mutex.with(m, { mut sc =>
+                sc.last_full_demand_mono_ns = now_mono
+                sc.stats_json.len() == 0u64
+            })
+        })
+        if req.method != "GET" && req.method != "HEAD" { return resp_405("GET, HEAD") }
+        let now_ns = std.sys.Clock.wall().ns
+        std.sync.Shared.with(site.inner, { m =>
+            std.sync.Mutex.with(m, { mut inner => record_presence_inner(mut inner, ip, ua, now_ns) })
+        })
+        if need_build {
+            let pmu_empty = PmuCounters { fds: [-1i32; 4], supported: false }
+            let als_dir = std.sync.Shared.with(site.cfg, { c => c.als_dir.clone() })
+            let alscal = std.sync.Shared.with(site.cfg, { c => c.alscal_path.clone() })
+            let als = AlsSensor { dir: als_dir, cal: als_default_cal(), supported: false }
+            let _ = alscal
+            refresh_snapshots(site, als, pmu_empty, true)
+        }
+        let (raw, gz) = std.sync.Shared.with(site.snap, { m =>
+            std.sync.Mutex.with(m, { sc =>
+                if sc.stats_json.len() > 0u64 {
+                    (sc.stats_json.clone(), sc.stats_gz.clone())
+                } else {
+                    (sc.pulse_json.clone(), sc.pulse_gz.clone())
+                }
+            })
+        })
+        return resp_snapshot(req, raw, gz, "no-store")
+    }
+
+    if path == "/api/visit" {
+        if req.method != "POST" && req.method != "GET" { return resp_405("GET, POST") }
+        let now_ns = std.sys.Clock.wall().ns
+        std.sync.Shared.with(site.inner, { m =>
+            std.sync.Mutex.with(m, { mut inner => record_visit_inner(mut inner, ip, ua, now_ns) })
+        })
+        let (raw, gz) = std.sync.Shared.with(site.snap, { m =>
+            std.sync.Mutex.with(m, { sc => (sc.pulse_json.clone(), sc.pulse_gz.clone()) })
+        })
+        return resp_snapshot(req, raw, gz, "no-store")
+    }
+
+    if path == "/api/ping" {
+        if req.method != "POST" && req.method != "GET" { return resp_405("GET, POST") }
+        let now_ns = std.sys.Clock.wall().ns
+        std.sync.Shared.with(site.inner, { m =>
+            std.sync.Mutex.with(m, { mut inner => record_presence_inner(mut inner, ip, ua, now_ns) })
+        })
+        return resp_204()
+    }
+
+    if path == "/api/leave" {
+        if req.method != "POST" { return resp_405("POST") }
+        std.sync.Shared.with(site.inner, { m =>
+            std.sync.Mutex.with(m, { mut inner => remove_presence_inner(mut inner, ip, ua) })
+        })
+        return resp_204()
+    }
+
+    if path == "/api/ring" {
+        if req.method == "GET" {
+            let cached = std.sync.Shared.with(site.inner, { m =>
+                std.sync.Mutex.with(m, { inner => inner.ring_cached_json.clone() })
+            })
+            return resp_json(200u16, move cached, [])
+        }
+        if req.method == "POST" {
+            return handle_ring_post(site, req, ip)
+        }
+        return resp_405("GET, POST")
+    }
+
+    if path.starts_with("/api/ai/") {
+        return proxy_ai_request(site, req, ip)
+    }
+
+    if path == "/api/operator" {
+        return HttpResponse {
+            status: 301u16,
+            headers: [
+                ("Location", "/api/operator/"),
+                ("Content-Length", "0"),
+            ],
+            body: [],
+        }
+    }
+
+    if path.starts_with("/api/operator/") {
+        return handle_operator(site, req)
+    }
+
+    resp_plain(404u16, "404 page not found\n", [])
+}

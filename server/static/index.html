@@ -1,0 +1,2990 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#09090b">
+<meta name="description" content="Live 2016 Amazon Echo Dot (MT8163, 4× Cortex-A53, 512 MiB RAM) on Linux 7.0-rc6 arm64 over 5 GHz Wi-Fi—pure Blood/Rust/Go Cloudflare Tunnel &amp; live LED ring.">
+<meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1">
+<meta name="author" content="Ciphore">
+<link rel="canonical" href="https://biscuit.ciphore.com/">
+<meta property="og:site_name" content="Project Biscuit">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://biscuit.ciphore.com/">
+<meta property="og:title" content="Project Biscuit — This Website Is Running on a 2016 Amazon Echo Dot">
+<meta property="og:description" content="Live 2016 Amazon Echo Dot (MT8163, 4× Cortex-A53, 512 MiB RAM) on Linux 7.0-rc6 arm64 over 5 GHz Wi-Fi—pure Blood/Rust/Go Cloudflare Tunnel &amp; live LED ring.">
+<meta property="og:image" content="https://biscuit.ciphore.com/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Project Biscuit: live website served by a 2016 Amazon Echo Dot running Linux 7.0-rc6 arm64 and pure Blood clean-room Cloudflare Tunnel">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Project Biscuit — This Website Is Running on a 2016 Amazon Echo Dot">
+<meta name="twitter:description" content="Live 2016 Amazon Echo Dot (MT8163, 4× Cortex-A53, 512 MiB RAM) on Linux 7.0-rc6 arm64 over 5 GHz Wi-Fi—pure Blood/Rust/Go Cloudflare Tunnel &amp; live LED ring.">
+<meta name="twitter:image" content="https://biscuit.ciphore.com/og.png">
+<title>Project Biscuit — This Website Is Running on a 2016 Amazon Echo Dot</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "WebSite",
+      "@id": "https://biscuit.ciphore.com/#website",
+      "name": "Project Biscuit",
+      "url": "https://biscuit.ciphore.com/",
+      "description": "Live 2016 Amazon Echo Dot (MT8163, 4× Cortex-A53, 512 MiB RAM) on Linux 7.0-rc6 arm64 over 5 GHz Wi-Fi—pure Blood/Rust/Go Cloudflare Tunnel & live LED ring.",
+      "author": {
+        "@type": "Person",
+        "name": "Ciphore"
+      },
+      "publisher": {
+        "@type": "Person",
+        "name": "Ciphore"
+      }
+    },
+    {
+      "@type": "SoftwareSourceCode",
+      "@id": "https://biscuit.ciphore.com/#source",
+      "name": "Project Biscuit",
+      "url": "https://biscuit.ciphore.com/",
+      "codeRepository": "https://github.com/Ciphore/biscuit",
+      "programmingLanguage": ["Blood", "Rust", "Go"],
+      "runtimePlatform": "Linux 7.0-rc6 aarch64 on Amazon Echo Dot 2nd Gen (MediaTek MT8163)",
+      "image": "https://biscuit.ciphore.com/og.png",
+      "author": {
+        "@type": "Person",
+        "name": "Ciphore"
+      }
+    }
+  ]
+}
+</script>
+<style>
+:root{
+  color-scheme:dark;
+  --bg:#09090b;
+  --panel:#111114;
+  --panel2:#18181c;
+  --panel3:#202026;
+  --text:#fafafa;
+  --muted:#a1a1aa;
+  --dim:#71717a;
+  --line:rgba(255,255,255,.09);
+  --line-strong:rgba(255,255,255,.16);
+  --red:#ef4444;
+  --green:#22c55e;
+  --amber:#f59e0b;
+  --blue:#38bdf8;
+  --radius:12px;
+  --ring-color:#ff0000;
+  --ring-secondary:#ff6a00;
+  --ring-brightness:1;
+  --ring-duration:2.2s;
+  --ease-out-expo:cubic-bezier(.22,1,.36,1);
+  --ease-out-quart:cubic-bezier(.165,.84,.44,1);
+}
+*{box-sizing:border-box}
+html{background:var(--bg);scroll-padding-top:76px;scroll-behavior:smooth}
+body{
+  margin:0;
+  min-height:100vh;
+  color:var(--text);
+  background:
+    radial-gradient(circle at 78% -8%,color-mix(in srgb,var(--ring-color) 18%,transparent),transparent 34rem),
+    radial-gradient(circle at 12% 10%,rgb(56 189 248/.06),transparent 26rem),
+    radial-gradient(rgba(255,255,255,.034) 1px,transparent 1px),
+    var(--bg);
+  background-size:100% 100%,100% 100%,24px 24px,100% 100%;
+  font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+  font-size:14px;
+  line-height:1.45;
+  -webkit-font-smoothing:antialiased;
+}
+a{color:inherit}
+button,input{font:inherit}
+[hidden]{display:none!important}
+.container{width:min(1220px,calc(100% - 1.5rem));margin:auto}
+.num,b,.stat-value,.hero-number{font-variant-numeric:tabular-nums}
+
+/* Icons */
+.icon{
+  width:15px;
+  height:15px;
+  flex:none;
+  display:inline-block;
+  vertical-align:middle;
+}
+.icon-sm{width:13px;height:13px}
+.icon-xs{width:12px;height:12px}
+.icon path,.icon circle,.icon rect,.icon line,.icon polyline{vector-effect:non-scaling-stroke}
+
+/* Header */
+.header{
+  position:sticky;
+  top:0;
+  z-index:30;
+  border-bottom:1px solid var(--line);
+  background:rgb(9 9 11/.82);
+  backdrop-filter:blur(16px);
+  -webkit-backdrop-filter:blur(16px);
+}
+.nav{
+  height:60px;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:1rem;
+}
+.brand{display:flex;align-items:center;gap:.75rem;min-width:0}
+.logo{
+  position:relative;
+  width:34px;
+  height:34px;
+  flex:0 0 auto;
+  border-radius:50%;
+  border:4.5px solid var(--ring-color);
+  background:radial-gradient(circle at 38% 30%,#27272a,#111114 70%);
+  box-shadow:0 0 18px color-mix(in srgb,var(--ring-color) 55%,transparent),inset 0 0 7px rgb(0 0 0/.78);
+  transition:border-color .22s ease,box-shadow .22s ease;
+}
+.brand-title{font-weight:720;letter-spacing:-.02em;white-space:nowrap;font-size:14.5px}
+.brand-subtitle{color:var(--muted);font-size:12px;margin-top:-2px;white-space:nowrap}
+.nav-actions{display:flex;gap:.5rem;align-items:center}
+
+/* Buttons — strict uniform heights & optical icon padding */
+.button{
+  height:36px;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  gap:.42rem;
+  padding:0 13px;
+  border:1px solid var(--line-strong);
+  border-radius:8px;
+  background:var(--panel);
+  color:var(--text);
+  font-size:13px;
+  font-weight:620;
+  line-height:1;
+  text-decoration:none;
+  white-space:nowrap;
+  cursor:pointer;
+  -webkit-tap-highlight-color:transparent;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.05);
+  transition:transform 150ms ease-out,background-color 150ms ease,border-color 150ms ease,color 150ms ease;
+}
+.button.has-icon-start{padding-inline-start:11px;padding-inline-end:13px}
+.button.has-icon-end{padding-inline-start:13px;padding-inline-end:11px}
+.button .icon{opacity:.82;transition:transform 180ms var(--ease-out-expo),opacity 150ms ease}
+.button.primary{
+  background:var(--text);
+  color:#09090b;
+  border-color:var(--text);
+  box-shadow:0 1px 2px rgba(0,0,0,.3),inset 0 1px 0 rgba(255,255,255,.4);
+}
+.button.primary .icon{opacity:.9}
+.button.danger{color:#fca5a5;background:rgb(239 68 68/.08);border-color:rgb(239 68 68/.35)}
+.button.small{height:30px;padding:0 10px;font-size:12px;border-radius:6px;gap:.35rem}
+.button.small.has-icon-start{padding-inline-start:8px;padding-inline-end:10px}
+.button.small.has-icon-end{padding-inline-start:10px;padding-inline-end:8px}
+.button.icon-btn{width:30px;height:30px;padding:0;border-radius:7px}
+.button:not(:disabled):active{transform:scale(.96)}
+.button:disabled{opacity:.5;cursor:not-allowed}
+.button:focus-visible,.ring-toggle:focus-visible,.pattern-button:focus-visible,.swatch:focus-visible,.segmented button:focus-visible,details.card summary:focus-visible{
+  outline:2px solid color-mix(in srgb,var(--ring-color) 75%,white);
+  outline-offset:2px;
+}
+.external-icon{width:12px;height:12px;flex:none;opacity:.75}
+.operator-icon-unlocked{display:none}
+#operatorButton.unlocked .operator-icon-locked{display:none}
+#operatorButton.unlocked .operator-icon-unlocked{display:inline-block}
+@media(hover:hover){
+  .button:hover{background:var(--panel2);border-color:rgba(255,255,255,.24)}
+  .button:hover .icon{opacity:1}
+  .button.primary:hover{background:#ffffff;border-color:#ffffff}
+  .button.danger:hover{background:rgb(239 68 68/.15);border-color:rgb(239 68 68/.5)}
+}
+
+/* Badges */
+.badge{
+  display:inline-flex;
+  align-items:center;
+  gap:.35rem;
+  height:24px;
+  padding:0 .55rem;
+  border:1px solid var(--line);
+  border-radius:999px;
+  background:rgba(255,255,255,.03);
+  color:var(--muted);
+  font-size:11.5px;
+  font-weight:620;
+  line-height:1;
+  white-space:nowrap;
+}
+.badge.ring-mode-badge{
+  height:22px;
+  padding:0 .5rem;
+  font-size:11px;
+  color:var(--text);
+  border-color:color-mix(in srgb,var(--ring-color) 36%,var(--line-strong));
+  background:color-mix(in srgb,var(--ring-color) 11%,rgba(255,255,255,.03));
+  font-variant-numeric:tabular-nums;
+}
+
+/* Pill-less Live Status Indicator (Hero) */
+.hero-status-row{
+  display:flex;
+  align-items:center;
+  flex-wrap:wrap;
+  gap:.45rem .7rem;
+  margin-bottom:.1rem;
+}
+.live-status{
+  display:inline-flex;
+  align-items:center;
+  gap:.5rem;
+  color:#4ade80;
+  font-size:13px;
+  font-weight:620;
+  letter-spacing:-.01em;
+  line-height:1;
+  transition:color 180ms ease;
+}
+.live-status.hot{color:#fbbf24}
+.live-status.offline{color:#f87171}
+.engine-pill{
+  display:inline-flex;
+  align-items:center;
+  gap:.38rem;
+  min-height:22px;
+  max-width:100%;
+  padding:.18rem .58rem;
+  border:1px solid var(--line-strong);
+  border-radius:999px;
+  background:rgba(255,255,255,.035);
+  color:var(--muted);
+  font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;
+  font-size:11px;
+  font-weight:560;
+  line-height:1.2;
+  letter-spacing:-.015em;
+  font-variant-numeric:tabular-nums;
+  white-space:nowrap;
+  overflow:hidden;
+  text-overflow:ellipsis;
+}
+.engine-pill-dot{
+  width:6px;
+  height:6px;
+  border-radius:50%;
+  flex:none;
+  background:var(--blue);
+  box-shadow:0 0 8px color-mix(in srgb,var(--blue) 70%,transparent);
+}
+.engine-pill[data-engine="blood"] .engine-pill-dot{background:#f43f5e;box-shadow:0 0 8px rgb(244 63 94/.7)}
+.engine-pill[data-engine="rust"] .engine-pill-dot{background:var(--amber);box-shadow:0 0 8px rgb(245 158 11/.7)}
+.engine-pill[data-engine="go"] .engine-pill-dot{background:var(--blue);box-shadow:0 0 8px rgb(56 189 248/.7)}
+.live-dot-wrap{
+  position:relative;
+  width:8px;
+  height:8px;
+  display:inline-grid;
+  place-items:center;
+  flex:none;
+}
+.live-dot{
+  width:7px;
+  height:7px;
+  border-radius:50%;
+  background:currentColor;
+  box-shadow:0 0 10px currentColor;
+}
+.live-dot-ping{
+  position:absolute;
+  inset:0;
+  border-radius:50%;
+  background:currentColor;
+  opacity:.55;
+  animation:livePing 2.2s cubic-bezier(0,0,.2,1) infinite;
+}
+.live-status.offline .live-dot-ping{animation:none;opacity:0}
+@keyframes livePing{
+  0%{transform:scale(1);opacity:.6}
+  75%,100%{transform:scale(2.6);opacity:0}
+}
+
+/* Layout & Cards */
+.page{padding:1rem 0 2.5rem}
+.hero-grid{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(290px,.85fr);gap:.85rem;margin-bottom:.85rem}
+.card{
+  position:relative;
+  border:1px solid var(--line);
+  border-radius:var(--radius);
+  background:linear-gradient(180deg,rgb(21 21 25/.94),rgb(15 15 18/.95));
+  box-shadow:0 1px 2px rgb(0 0 0/.28),inset 0 1px 0 rgba(255,255,255,.055);
+  transition:border-color 180ms ease;
+}
+@media(hover:hover){
+  .card:hover{border-color:rgba(255,255,255,.14)}
+}
+.card-pad{padding:1rem}
+.card-head{display:flex;align-items:center;justify-content:space-between;gap:.8rem;padding:.9rem 1rem 0}
+.card-title{
+  margin:0;
+  font-size:14px;
+  font-weight:700;
+  letter-spacing:-.015em;
+  display:inline-flex;
+  align-items:center;
+  gap:.45rem;
+}
+.card-title .icon{color:var(--muted)}
+.card-note{margin:.18rem 0 0;color:var(--muted);font-size:12px}
+.card-body{padding:.75rem 1rem .9rem}
+
+/* Hero Copy */
+.hero-copy{padding:clamp(1.25rem,3vw,2rem);display:flex;flex-direction:column;justify-content:center}
+.hero-copy h1{
+  max-width:780px;
+  margin:.65rem 0 .6rem;
+  font-size:clamp(2.2rem,4.9vw,4.35rem);
+  line-height:.95;
+  letter-spacing:-.06em;
+  font-weight:780;
+  background:linear-gradient(180deg,#ffffff 35%,#d4d4d8 100%);
+  -webkit-background-clip:text;
+  background-clip:text;
+  color:transparent;
+}
+.hero-copy p{max-width:680px;margin:0;color:var(--muted);font-size:clamp(.95rem,1.45vw,1.04rem);line-height:1.55}
+.hero-actions{display:flex;flex-wrap:wrap;gap:.55rem;margin-top:1.15rem}
+.button.ai-cta{
+  border-color:rgba(56,189,248,.42);
+  background:linear-gradient(180deg,rgba(56,189,248,.14),rgba(56,189,248,.06));
+  color:#e0f2fe;
+  box-shadow:0 0 18px rgba(56,189,248,.12),inset 0 1px 0 rgba(255,255,255,.12);
+}
+.button.ai-cta .ai-cta-dot{
+  width:7px;
+  height:7px;
+  border-radius:50%;
+  flex:none;
+  background:#38bdf8;
+  box-shadow:0 0 9px rgba(56,189,248,.9);
+  animation:livePing 2.4s ease-in-out infinite;
+}
+.button.ai-cta .icon{color:#7dd3fc;opacity:.95}
+@media(hover:hover){
+  .button.ai-cta:hover{
+    background:linear-gradient(180deg,rgba(56,189,248,.22),rgba(56,189,248,.1));
+    border-color:rgba(56,189,248,.68);
+  }
+  .button.ai-cta:hover .icon{transform:translateX(2px)}
+}
+@media(max-width:480px){.ai-nav-btn{display:none}}
+
+/* Echo Dot Physical Ring Card */
+.device-card{
+  position:relative;
+  z-index:20;
+  display:flex;
+  flex-direction:column;
+  align-items:center;
+  justify-content:center;
+  padding:1.1rem .95rem;
+  overflow:visible;
+  background:
+    radial-gradient(circle at 50% 50%,color-mix(in srgb,var(--ring-color) 11%,transparent),transparent 66%),
+    linear-gradient(180deg,rgb(21 21 25/.94),rgb(14 14 17/.96));
+}
+.device-card.panel-open{z-index:55}
+
+/* Handwritten "click me" annotation pointing to the ring glow */
+.ring-handwriting{
+  position:absolute;
+  top:16px;
+  left:22px;
+  width:122px;
+  height:auto;
+  color:rgba(250,250,250,.76);
+  pointer-events:none;
+  user-select:none;
+  z-index:4;
+  transform:rotate(-5deg);
+  filter:drop-shadow(0 2px 8px rgba(0,0,0,.6));
+  transition:opacity 220ms ease-out,transform 240ms var(--ease-out-expo);
+}
+.device-card.panel-open .ring-handwriting{
+  opacity:0;
+  transform:rotate(-5deg) translateY(-6px) scale(.94);
+}
+.hw-stroke{
+  fill:none;
+  stroke:currentColor;
+  stroke-width:1.95;
+  stroke-linecap:round;
+  stroke-linejoin:round;
+}
+.hw-arrow{
+  color:color-mix(in srgb,var(--ring-color) 40%,#fafafa);
+  stroke:currentColor;
+  stroke-width:1.8;
+}
+
+/* Echo Dot Physical Top Surface Visual & Live Pattern Engine */
+.device-visual{
+  position:relative;
+  width:min(242px,64vw);
+  aspect-ratio:1;
+  display:grid;
+  place-items:center;
+  isolation:isolate;
+  border-radius:50%;
+}
+.ring-toggle{
+  border:0;
+  padding:0;
+  background:transparent;
+  color:inherit;
+  font:inherit;
+  cursor:pointer;
+  border-radius:50%;
+  touch-action:manipulation;
+  -webkit-tap-highlight-color:transparent;
+}
+/* Outer anodized speaker housing rim */
+.ring-shell{
+  position:absolute;
+  inset:0;
+  border-radius:50%;
+  background:radial-gradient(circle at 50% 0%,rgba(255,255,255,.11),rgba(255,255,255,.02) 48%,rgba(0,0,0,.55) 100%);
+  box-shadow:
+    0 22px 54px rgba(0,0,0,.62),
+    0 0 0 1px rgba(255,255,255,.08),
+    inset 0 1px 1px rgba(255,255,255,.16);
+  pointer-events:none;
+}
+/* Ambient outer halo bloom */
+.ring-halo{
+  position:absolute;
+  inset:3%;
+  border-radius:50%;
+  opacity:calc(.42 + .58 * var(--ring-brightness));
+  box-shadow:
+    0 0 28px color-mix(in srgb,var(--ring-color) 75%,transparent),
+    0 0 76px color-mix(in srgb,var(--ring-color) 34%,transparent);
+  transition:box-shadow 260ms ease,opacity 260ms ease,transform 220ms var(--ease-out-expo);
+  pointer-events:none;
+}
+/* Live LED light ring track */
+.ring-track{
+  position:absolute;
+  inset:4.5%;
+  border-radius:50%;
+  opacity:calc(.35 + .65 * var(--ring-brightness));
+  background:conic-gradient(
+    from 20deg,
+    color-mix(in srgb,var(--ring-color) 96%,white),
+    var(--ring-color),
+    color-mix(in srgb,var(--ring-color) 58%,black),
+    var(--ring-color),
+    color-mix(in srgb,var(--ring-color) 96%,white)
+  );
+  filter:blur(.35px);
+  box-shadow:inset 0 0 18px rgba(255,255,255,.22);
+  transition:opacity 220ms ease;
+  pointer-events:none;
+}
+/* Pattern visualizers mirroring the real 12-LED ring */
+.ring-toggle[data-ring-pattern="spin"] .ring-track{
+  background:conic-gradient(
+    from 0deg,
+    color-mix(in srgb,var(--ring-color) 18%,#111) 0deg,
+    color-mix(in srgb,var(--ring-color) 18%,#111) 200deg,
+    var(--ring-color) 310deg,
+    color-mix(in srgb,var(--ring-color) 80%,white) 350deg,
+    color-mix(in srgb,var(--ring-color) 18%,#111) 360deg
+  );
+  animation:ringSpin var(--ring-duration) linear infinite;
+}
+.ring-toggle[data-ring-pattern="comet"] .ring-track{
+  background:conic-gradient(
+    from 0deg,
+    color-mix(in srgb,var(--ring-color) 12%,#0c0c0f) 0deg,
+    color-mix(in srgb,var(--ring-color) 28%,#0c0c0f) 150deg,
+    var(--ring-color) 300deg,
+    color-mix(in srgb,var(--ring-color) 72%,white) 352deg,
+    color-mix(in srgb,var(--ring-color) 12%,#0c0c0f) 360deg
+  );
+  animation:ringSpin var(--ring-duration) linear infinite;
+}
+.ring-toggle[data-ring-pattern="chase"] .ring-track{
+  background:conic-gradient(
+    from 0deg,
+    var(--ring-color) 0deg 34deg,
+    color-mix(in srgb,var(--ring-color) 15%,#111) 52deg 120deg,
+    var(--ring-color) 120deg 154deg,
+    color-mix(in srgb,var(--ring-color) 15%,#111) 172deg 240deg,
+    var(--ring-color) 240deg 274deg,
+    color-mix(in srgb,var(--ring-color) 15%,#111) 292deg 360deg
+  );
+  animation:ringSpin var(--ring-duration) linear infinite;
+}
+.ring-toggle[data-ring-pattern="breathe"] .ring-track,
+.ring-toggle[data-ring-pattern="breathe"] .ring-halo{
+  animation:ringBreathe calc(var(--ring-duration) * 1.45) ease-in-out infinite;
+}
+.ring-toggle[data-ring-pattern="pulse"] .ring-track,
+.ring-toggle[data-ring-pattern="pulse"] .ring-halo{
+  animation:ringPulse calc(var(--ring-duration) * .9) cubic-bezier(.4,0,.2,1) infinite;
+}
+.ring-toggle[data-ring-pattern="wave"] .ring-track{
+  background:conic-gradient(
+    from 0deg,
+    var(--ring-color) 0deg,
+    var(--ring-secondary) 90deg,
+    var(--ring-color) 180deg,
+    var(--ring-secondary) 270deg,
+    var(--ring-color) 360deg
+  );
+  animation:ringSpin calc(var(--ring-duration) * 1.25) linear infinite;
+}
+.ring-toggle[data-ring-pattern="aurora"] .ring-track{
+  background:conic-gradient(
+    from 0deg,
+    var(--ring-color) 0deg,
+    color-mix(in srgb,var(--ring-color) 50%,var(--ring-secondary)) 95deg,
+    var(--ring-secondary) 180deg,
+    color-mix(in srgb,var(--ring-secondary) 60%,white) 250deg,
+    var(--ring-color) 360deg
+  );
+  animation:ringSpin calc(var(--ring-duration) * 1.6) linear infinite;
+}
+.ring-toggle[data-ring-pattern="rainbow"] .ring-track{
+  background:conic-gradient(from 0deg,#ff004c,#ff7a00,#ffe600,#00e676,#00e5ff,#2979ff,#9c27ff,#ff00a8,#ff004c);
+  animation:ringSpin calc(var(--ring-duration) * 1.35) linear infinite;
+}
+.ring-toggle[data-ring-direction="counterclockwise"] .ring-track{animation-direction:reverse}
+
+@keyframes ringSpin{to{transform:rotate(360deg)}}
+@keyframes ringBreathe{0%,100%{opacity:calc(.34 + .52 * var(--ring-brightness))}50%{opacity:calc(.18 + .25 * var(--ring-brightness))}}
+@keyframes ringPulse{0%,100%{opacity:calc(.38 + .62 * var(--ring-brightness))}45%{opacity:calc(.2 + .18 * var(--ring-brightness))}}
+
+/* Inner matte black Echo Dot top puck */
+.ring-puck{
+  position:absolute;
+  inset:13.5%;
+  border-radius:50%;
+  background:radial-gradient(circle at 50% 30%,#232329,#121216 55%,#09090b 100%);
+  box-shadow:
+    inset 0 2px 10px rgba(255,255,255,.07),
+    inset 0 -8px 24px rgba(0,0,0,.92),
+    0 10px 28px rgba(0,0,0,.55);
+  transition:transform 150ms ease-out,box-shadow 180ms ease;
+  pointer-events:none;
+}
+/* Subtle Echo Dot 7-mic pinholes on the puck rim */
+.ring-mics{
+  position:absolute;
+  inset:16%;
+  width:68%;
+  height:68%;
+  color:rgba(255,255,255,.13);
+  pointer-events:none;
+  transition:transform 150ms ease-out;
+}
+.ring-center{
+  position:relative;
+  z-index:2;
+  display:grid;
+  place-items:center;
+  width:58%;
+  aspect-ratio:1;
+  text-align:center;
+  transition:transform 150ms ease-out;
+}
+.hero-number{
+  display:block;
+  min-height:52px;
+  font-size:3.1rem;
+  line-height:1;
+  font-weight:760;
+  letter-spacing:-.05em;
+}
+.ring-label{
+  display:block;
+  margin-top:.28rem;
+  color:var(--muted);
+  font-size:10px;
+  font-weight:700;
+  letter-spacing:.18em;
+}
+.ring-toggle:active .ring-puck,
+.ring-toggle:active .ring-mics,
+.ring-toggle:active .ring-center{transform:scale(.96)}
+
+@media(hover:hover) and (pointer:fine){
+  .ring-toggle:hover .ring-halo{
+    transform:scale(1.03);
+    box-shadow:
+      0 0 34px color-mix(in srgb,var(--ring-color) 88%,transparent),
+      0 0 92px color-mix(in srgb,var(--ring-color) 42%,transparent);
+  }
+  .ring-toggle:hover .ring-puck{
+    box-shadow:
+      inset 0 2px 14px rgba(255,255,255,.11),
+      inset 0 -8px 24px rgba(0,0,0,.92),
+      0 12px 32px rgba(0,0,0,.62);
+  }
+}
+
+/* Mobile Ring Sheet Backdrop */
+.ring-backdrop{
+  position:fixed;
+  inset:0;
+  z-index:50;
+  background:rgba(0,0,0,.62);
+  backdrop-filter:blur(3px);
+  -webkit-backdrop-filter:blur(3px);
+  opacity:0;
+  transition:opacity 200ms ease-out;
+  touch-action:manipulation;
+  -webkit-tap-highlight-color:transparent;
+}
+.ring-backdrop.is-open{opacity:1}
+.ring-sheet-handle{display:none}
+.ring-close-btn{
+  touch-action:manipulation;
+  -webkit-tap-highlight-color:transparent;
+}
+.ring-close-label{display:none}
+body.ring-sheet-open{overflow:hidden}
+
+/* Ring Controls Popover */
+.ring-expanded{
+  position:absolute;
+  inset-inline-end:0;
+  top:calc(100% + .6rem);
+  z-index:50;
+  width:min(540px,calc(100vw - 1.5rem));
+  padding:1rem 1.05rem;
+  border:1px solid var(--line-strong);
+  border-radius:var(--radius);
+  background:
+    radial-gradient(circle at 80% -20%,color-mix(in srgb,var(--ring-color) 12%,transparent),transparent 55%),
+    #131317;
+  box-shadow:
+    0 28px 80px rgba(0,0,0,.72),
+    0 0 0 1px rgba(255,255,255,.04),
+    inset 0 1px 0 rgba(255,255,255,.08);
+  overscroll-behavior:contain;
+  transform-origin:top right;
+  opacity:0;
+  transform:translateY(-8px) scale(.97);
+  transition:opacity 160ms ease-out,transform 200ms var(--ease-out-expo);
+}
+.ring-expanded.is-open{
+  opacity:1;
+  transform:none;
+  transition:opacity 200ms ease-out,transform 240ms var(--ease-out-expo);
+}
+.ring-expanded-head{
+  display:flex;
+  align-items:flex-start;
+  justify-content:space-between;
+  gap:.8rem;
+}
+.ring-head-main{min-width:0}
+.ring-title-row{
+  display:flex;
+  align-items:center;
+  flex-wrap:wrap;
+  gap:.5rem;
+}
+.ring-expanded .ring-controls{margin-top:.8rem}
+.ring-controls{display:grid;gap:.72rem}
+.control-label{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:.4rem;
+  margin-bottom:.32rem;
+  color:var(--muted);
+  font-size:10.5px;
+  font-weight:700;
+  text-transform:uppercase;
+  letter-spacing:.08em;
+}
+.control-label-title{display:inline-flex;align-items:center;gap:.32rem}
+.control-label output{color:var(--text);font-variant-numeric:tabular-nums;font-size:11.5px;font-weight:650}
+
+/* Unified circular color swatches + chromatic picker */
+.color-row{display:flex;align-items:center;gap:.5rem;flex-wrap:wrap}
+.color-picker-wrap{
+  position:relative;
+  width:30px;
+  height:30px;
+  border-radius:50%;
+  padding:2px;
+  background:conic-gradient(#ff004c,#ff8800,#ffe600,#00e676,#00e5ff,#2979ff,#9c27ff,#ff004c);
+  box-shadow:0 0 0 1px rgba(255,255,255,.15);
+  cursor:pointer;
+  flex:none;
+  transition:transform 150ms ease-out;
+}
+.color-picker-wrap:active{transform:scale(.94)}
+.color-picker-fill{
+  width:100%;
+  height:100%;
+  border-radius:50%;
+  border:2px solid #131317;
+  background:var(--picker-color,var(--ring-color));
+  display:grid;
+  place-items:center;
+  pointer-events:none;
+}
+.color-picker-icon{
+  width:11px;
+  height:11px;
+  color:#ffffff;
+  filter:drop-shadow(0 1px 2px rgba(0,0,0,.9));
+}
+.color-divider{
+  width:1px;
+  height:18px;
+  background:var(--line-strong);
+  margin:0 .05rem;
+  flex:none;
+}
+.color-input{
+  position:absolute;
+  inset:0;
+  width:100%;
+  height:100%;
+  opacity:0;
+  cursor:pointer;
+  border:0;
+  padding:0;
+}
+.swatch{
+  position:relative;
+  width:28px;
+  height:28px;
+  padding:0;
+  border:1px solid rgba(255,255,255,.22);
+  border-radius:50%;
+  background:var(--c);
+  cursor:pointer;
+  touch-action:manipulation;
+  -webkit-tap-highlight-color:transparent;
+  box-shadow:0 0 10px color-mix(in srgb,var(--c) 38%,transparent);
+  transition:transform 150ms ease-out,box-shadow 150ms ease,border-color 150ms ease;
+}
+.swatch.active{
+  border-color:#ffffff;
+  box-shadow:0 0 0 2px #131317,0 0 0 3.5px rgba(255,255,255,.9),0 0 14px color-mix(in srgb,var(--c) 65%,transparent);
+  transform:scale(1.06);
+}
+.swatch:active{transform:scale(.92)}
+@media(hover:hover){
+  .swatch:hover{transform:scale(1.1)}
+  .color-picker-wrap:hover{transform:scale(1.08)}
+}
+
+/* Pattern grid */
+.pattern-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:.42rem}
+.pattern-button{
+  height:34px;
+  padding:0 .5rem;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  gap:.38rem;
+  border:1px solid var(--line);
+  border-radius:8px;
+  background:var(--panel2);
+  color:var(--muted);
+  font-size:11.5px;
+  font-weight:650;
+  text-transform:capitalize;
+  cursor:pointer;
+  touch-action:manipulation;
+  -webkit-tap-highlight-color:transparent;
+  transition:transform 150ms ease-out,background-color 150ms ease,border-color 150ms ease,color 150ms ease;
+}
+.pattern-button:active{transform:scale(.96)}
+.pattern-button.active{
+  color:var(--text);
+  border-color:color-mix(in srgb,var(--ring-color) 65%,white);
+  background:color-mix(in srgb,var(--ring-color) 16%,var(--panel2));
+  box-shadow:0 0 14px color-mix(in srgb,var(--ring-color) 18%,transparent);
+}
+@media(hover:hover){
+  .pattern-button:hover:not(.active){background:var(--panel3);color:var(--text);border-color:var(--line-strong)}
+}
+
+/* Custom Range Sliders */
+.sliders-grid{display:grid;grid-template-columns:1fr 1fr;gap:1.1rem}
+.slider-field{display:block}
+input[type=range]{
+  -webkit-appearance:none;
+  appearance:none;
+  width:100%;
+  height:6px;
+  margin:.2rem 0 0;
+  border-radius:99px;
+  background:linear-gradient(90deg,var(--ring-color) 0%,var(--ring-color) var(--pct,50%),rgba(255,255,255,.12) var(--pct,50%),rgba(255,255,255,.12) 100%);
+  cursor:pointer;
+  outline:none;
+}
+input[type=range]::-webkit-slider-thumb{
+  -webkit-appearance:none;
+  appearance:none;
+  width:16px;
+  height:16px;
+  border-radius:50%;
+  background:#ffffff;
+  border:2px solid #131317;
+  box-shadow:0 1px 6px rgba(0,0,0,.6),0 0 0 1px rgba(255,255,255,.28);
+  transition:transform 140ms ease-out;
+}
+input[type=range]::-moz-range-thumb{
+  width:16px;
+  height:16px;
+  border-radius:50%;
+  background:#ffffff;
+  border:2px solid #131317;
+  box-shadow:0 1px 6px rgba(0,0,0,.6),0 0 0 1px rgba(255,255,255,.28);
+  transition:transform 140ms ease-out;
+}
+@media(hover:hover){
+  input[type=range]:hover::-webkit-slider-thumb{transform:scale(1.12)}
+  input[type=range]:hover::-moz-range-thumb{transform:scale(1.12)}
+}
+
+/* Segmented control */
+.segmented{
+  display:grid;
+  grid-template-columns:1fr 1fr;
+  gap:.25rem;
+  padding:.22rem;
+  border:1px solid var(--line);
+  border-radius:8px;
+  background:rgba(0,0,0,.28);
+}
+.segmented button{
+  height:30px;
+  border:0;
+  border-radius:6px;
+  padding:0 .5rem;
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  gap:.38rem;
+  background:transparent;
+  color:var(--muted);
+  font-size:11.5px;
+  font-weight:650;
+  cursor:pointer;
+  transition:background-color 150ms ease,color 150ms ease,transform 150ms ease-out;
+}
+.segmented button:active{transform:scale(.97)}
+.segmented button.active{
+  background:var(--panel3);
+  color:var(--text);
+  box-shadow:0 1px 2px rgba(0,0,0,.35),inset 0 1px 0 rgba(255,255,255,.07);
+}
+
+/* Presets with dual-color LED indicator dots */
+.preset-row{display:flex;gap:.4rem;flex-wrap:wrap}
+.preset-dot{
+  width:8px;
+  height:8px;
+  border-radius:50%;
+  background:linear-gradient(135deg,var(--p1),var(--p2));
+  box-shadow:0 0 7px color-mix(in srgb,var(--p1) 60%,transparent);
+  flex:none;
+}
+.ring-status{
+  min-height:20px;
+  margin:.15rem 0 0;
+  padding-top:.6rem;
+  border-top:1px solid var(--line);
+  color:var(--dim);
+  font-size:11.5px;
+  font-variant-numeric:tabular-nums;
+  display:flex;
+  align-items:center;
+  gap:.45rem;
+}
+.ring-status-dot{
+  width:6px;
+  height:6px;
+  border-radius:50%;
+  background:var(--ring-color);
+  box-shadow:0 0 8px var(--ring-color);
+  flex:none;
+}
+
+/* Scoreboard KPI Grid */
+.score-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:.65rem;margin-bottom:.85rem}
+.stat-card{padding:.8rem .9rem;min-height:92px;display:flex;flex-direction:column;justify-content:center}
+.stat-label{
+  display:inline-flex;
+  align-items:center;
+  gap:.38rem;
+  color:var(--dim);
+  font-size:10.5px;
+  font-weight:720;
+  text-transform:uppercase;
+  letter-spacing:.08em;
+}
+.stat-label .icon{color:var(--dim);opacity:.88}
+.stat-value{min-height:28px;margin-top:.26rem;font-size:clamp(1.25rem,2.1vw,1.65rem);line-height:1.1;font-weight:760;letter-spacing:-.035em}
+.stat-note{min-height:17px;margin-top:.18rem;color:var(--muted);font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+/* Dashboard Grid */
+.dashboard-grid{display:grid;grid-template-columns:1fr 1fr;gap:.85rem;align-items:stretch}
+.metric-stack{display:grid;gap:.7rem}
+.bar-row{display:grid;grid-template-columns:88px 1fr 48px;align-items:center;gap:.5rem;min-height:20px;color:var(--muted);font-size:11.5px}
+.bar-row b{text-align:right;color:var(--text);font-size:11.5px}
+.track{height:6px;border-radius:99px;background:rgba(255,255,255,.08);overflow:hidden}
+.fill{height:100%;width:0;border-radius:inherit;background:linear-gradient(90deg,var(--green),#84cc16);transition:width 260ms var(--ease-out-quart)}
+.fill.net{background:linear-gradient(90deg,var(--blue),var(--amber))}
+.chart{
+  width:100%;
+  height:88px;
+  display:block;
+  border:1px solid var(--line);
+  border-radius:8px;
+  background:rgba(0,0,0,.22);
+}
+.metric-line{display:flex;align-items:center;justify-content:space-between;gap:.8rem;min-height:21px;color:var(--muted);font-size:12px}
+.dashboard-grid .metric-line span,.dashboard-grid .metric-line b{white-space:nowrap}
+.metric-line b{color:var(--text);font-weight:650;text-align:right}
+.two-col{display:grid;grid-template-columns:1fr 1fr;gap:.65rem}
+
+/* Details Accordion with Smooth Grid Collapse */
+details.card summary{
+  cursor:pointer;
+  list-style:none;
+  padding:.9rem 1rem;
+  user-select:none;
+  -webkit-tap-highlight-color:transparent;
+}
+details.card summary::-webkit-details-marker{display:none}
+.summary-row{display:flex;align-items:center;justify-content:space-between;gap:1rem}
+.summary-side{display:flex;align-items:center;gap:.55rem;flex:none}
+.summary-metrics{display:inline-flex;align-items:center;gap:.65rem;white-space:nowrap}
+.summary-metric{display:inline-flex;align-items:baseline;gap:.2rem;color:var(--text);font-size:12px;line-height:1;white-space:nowrap}
+.summary-metric span{color:var(--dim);font-size:9px;font-weight:700;letter-spacing:.06em;text-transform:uppercase}
+.summary-metric b{min-width:2.5ch;font-size:12px;font-variant-numeric:tabular-nums;font-weight:650;text-align:right}
+.summary-metric.storage b{min-width:3ch}
+.summary-metric.lux b{min-width:4.8ch}
+.summary-metric b.hot{color:#fcd34d}
+.summary-metric b.critical{color:#fca5a5}
+.chevron-icon{
+  width:15px;
+  height:15px;
+  color:var(--muted);
+  flex:none;
+  transition:transform 260ms var(--ease-out-expo),color 150ms ease;
+}
+details.card[data-expanded="true"] > summary .chevron-icon{transform:rotate(180deg);color:var(--text)}
+
+.details-collapse{
+  display:grid;
+  grid-template-rows:0fr;
+  transition:grid-template-rows 300ms var(--ease-out-expo);
+}
+details.card[data-expanded="true"] > .details-collapse{grid-template-rows:1fr}
+.details-collapse-inner{overflow:hidden;min-height:0}
+.details-body{
+  padding:0 1rem 1rem;
+  opacity:0;
+  transform:translateY(-4px);
+  transition:opacity 200ms ease-out,transform 240ms var(--ease-out-expo);
+}
+details.card[data-expanded="true"] > .details-collapse .details-body{opacity:1;transform:none}
+
+.section{margin-top:.85rem}
+
+/* Silicon & Runtime panel inside Deep Telemetry */
+.silicon-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.65rem;padding-top:.15rem}
+.silicon-panel{
+  min-width:0;
+  padding:.68rem .78rem;
+  border:1px solid var(--line);
+  border-radius:9px;
+  background:rgba(0,0,0,.22);
+}
+.silicon-head{display:flex;align-items:center;justify-content:space-between;gap:.45rem;margin-bottom:.42rem}
+.silicon-head .card-title{font-size:12.5px}
+.mono-tag{
+  font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;
+  font-size:10px;
+  font-weight:550;
+  color:var(--dim);
+  white-space:nowrap;
+  overflow:hidden;
+  text-overflow:ellipsis;
+}
+.silicon-list{display:grid;gap:.16rem}
+.silicon-list .metric-line{font-size:11.5px;min-height:19px;gap:.55rem}
+.silicon-list .metric-line b{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:11px;font-weight:600;font-variant-numeric:tabular-nums}
+.silicon-divider{border-top:1px solid var(--line);padding-top:.65rem}
+
+/* 3-Way Engine Shootout Bento Card — Flush Borderless Rows */
+#shootout .card-body{padding:.45rem 0 0}
+.shootout-table{display:grid;gap:0}
+.shootout-col-head{
+  display:grid;
+  grid-template-columns:minmax(205px,1.28fr) repeat(3,minmax(0,1fr));
+  gap:.85rem;
+  padding:.35rem 1rem .55rem;
+  color:var(--dim);
+  font-size:10px;
+  font-weight:700;
+  text-transform:uppercase;
+  letter-spacing:.08em;
+}
+.shootout-row{
+  --eng-color:var(--blue);
+  display:grid;
+  grid-template-columns:minmax(205px,1.28fr) repeat(3,minmax(0,1fr));
+  align-items:center;
+  gap:.85rem;
+  padding:.82rem 1rem;
+  border:0;
+  border-top:1px solid var(--line);
+  border-radius:0;
+  background:transparent;
+  transition:background-color 180ms ease,box-shadow 180ms ease;
+}
+.shootout-row[data-engine="rust"]{--eng-color:var(--amber)}
+.shootout-row[data-engine="blood"]{--eng-color:#f43f5e}
+@media(hover:hover) and (pointer:fine){
+  .shootout-row:hover{background:rgba(255,255,255,.02)}
+}
+.shootout-row.is-active{
+  box-shadow:inset 3px 0 0 var(--eng-color);
+  background:linear-gradient(90deg,color-mix(in srgb,var(--eng-color) 7.5%,transparent),transparent 58%);
+}
+.shootout-name-col{min-width:0}
+.shootout-title-line{display:flex;align-items:center;flex-wrap:wrap;gap:.38rem}
+.shootout-dot{
+  width:7px;
+  height:7px;
+  border-radius:50%;
+  flex:none;
+  background:var(--eng-color);
+  box-shadow:0 0 8px color-mix(in srgb,var(--eng-color) 65%,transparent);
+}
+.shootout-name{font-size:13px;font-weight:700;letter-spacing:-.015em}
+.shootout-live-tag{
+  display:none;
+  padding:1px 6px;
+  border-radius:999px;
+  border:1px solid rgb(74 222 128/.4);
+  background:rgb(34 197 94/.12);
+  color:#4ade80;
+  font-size:9.5px;
+  font-weight:720;
+  letter-spacing:.06em;
+  text-transform:uppercase;
+}
+.shootout-row.is-active .shootout-live-tag{display:inline-flex;align-items:center}
+.shootout-sub{margin-top:.16rem;color:var(--muted);font-size:11px;line-height:1.38}
+.shootout-meta{
+  margin-top:.22rem;
+  color:var(--dim);
+  font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;
+  font-size:10.5px;
+  font-variant-numeric:tabular-nums;
+  line-height:1.35;
+}
+.shootout-meta b{color:var(--text);font-weight:650}
+.shootout-metrics{display:contents}
+.shootout-cell{min-width:0}
+.shootout-cell-top{
+  display:flex;
+  align-items:baseline;
+  justify-content:space-between;
+  gap:.35rem;
+  margin-bottom:.28rem;
+  font-variant-numeric:tabular-nums;
+}
+.shootout-cell-label{display:none;color:var(--dim);font-size:9.5px;font-weight:700;text-transform:uppercase;letter-spacing:.06em}
+.shootout-cell-val{font-size:12.5px;font-weight:700;letter-spacing:-.02em;white-space:nowrap}
+.shootout-cell-gain{color:var(--muted);font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:10.5px;white-space:nowrap}
+.shootout-cell-gain.best{color:#4ade80;font-weight:650}
+.shootout-track{height:6px;border-radius:99px;background:rgba(255,255,255,.075);overflow:hidden}
+.shootout-fill{
+  height:100%;
+  min-width:4px;
+  border-radius:inherit;
+  background:linear-gradient(90deg,color-mix(in srgb,var(--eng-color) 82%,white 18%),var(--eng-color));
+  transition:width 420ms var(--ease-out-quart);
+}
+.shootout-footnote{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  flex-wrap:wrap;
+  gap:.35rem .75rem;
+  margin-top:0;
+  padding:.62rem 1rem;
+  border-top:1px solid var(--line);
+  color:var(--dim);
+  font-size:11px;
+}
+
+/* 5-Way Concurrency Shootout Bento Card — Flush Borderless Rows */
+#concurrency .card-body{padding:.45rem 0 0}
+.conc-table{display:grid;gap:0}
+.conc-col-head{
+  display:grid;
+  grid-template-columns:minmax(205px,1.25fr) repeat(3,minmax(0,1fr));
+  gap:.85rem;
+  padding:.35rem 1rem .55rem;
+  color:var(--dim);
+  font-size:10px;
+  font-weight:700;
+  text-transform:uppercase;
+  letter-spacing:.08em;
+}
+.conc-row{
+  --conc-color:var(--dim);
+  display:grid;
+  grid-template-columns:minmax(205px,1.25fr) repeat(3,minmax(0,1fr));
+  align-items:center;
+  gap:.85rem;
+  padding:.72rem 1rem;
+  border:0;
+  border-top:1px solid var(--line);
+  background:transparent;
+  transition:background-color 180ms ease;
+}
+.conc-row[data-arch="myaku"]{--conc-color:#c084fc}
+.conc-row[data-arch="go"]{--conc-color:var(--blue)}
+.conc-row[data-arch="rust"]{--conc-color:var(--amber)}
+.conc-row[data-arch="blood-v42"]{--conc-color:#f43f5e}
+@media(hover:hover) and (pointer:fine){
+  .conc-row:hover{background:rgba(255,255,255,.02)}
+}
+.conc-name-col{min-width:0}
+.conc-title-line{display:flex;align-items:center;flex-wrap:wrap;gap:.38rem}
+.conc-dot{
+  width:7px;
+  height:7px;
+  border-radius:50%;
+  flex:none;
+  background:var(--conc-color);
+  box-shadow:0 0 8px color-mix(in srgb,var(--conc-color) 58%,transparent);
+}
+.conc-name{font-size:13px;font-weight:700;letter-spacing:-.015em}
+.conc-sub{margin-top:.14rem;color:var(--muted);font-size:11px;line-height:1.36}
+.conc-metrics{display:contents}
+.conc-cell{min-width:0;font-variant-numeric:tabular-nums}
+.conc-cell-label{display:none;color:var(--dim);font-size:9.5px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;margin-bottom:.12rem}
+.conc-val{font-size:12.5px;font-weight:700;letter-spacing:-.02em;white-space:nowrap}
+.conc-note{margin-top:.1rem;color:var(--muted);font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:10.5px;line-height:1.32;white-space:nowrap}
+.conc-note.best,.conc-val.best{color:#4ade80}
+.conc-note.warn{color:#f87171}
+.conc-row-hl{
+  box-shadow:inset 3px 0 0 var(--conc-color);
+  background:linear-gradient(90deg,color-mix(in srgb,var(--conc-color) 6.5%,transparent),transparent 54%);
+}
+.conc-tag{
+  display:inline-flex;
+  align-items:center;
+  padding:1px 6px;
+  border-radius:999px;
+  border:1px solid color-mix(in srgb,var(--conc-color) 42%,transparent);
+  background:color-mix(in srgb,var(--conc-color) 12%,transparent);
+  color:color-mix(in srgb,var(--conc-color) 82%,white 18%);
+  font-size:9px;
+  font-weight:720;
+  letter-spacing:.05em;
+  text-transform:uppercase;
+}
+.conc-footnote{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  flex-wrap:wrap;
+  gap:.35rem .75rem;
+  padding:.62rem 1rem;
+  border-top:1px solid var(--line);
+  color:var(--dim);
+  font-size:11px;
+}
+.conc-footnote b{color:var(--text);font-weight:640}
+
+/* Flush Rejected Optimizations Drawer */
+details.rejected-drawer{
+  margin-top:0;
+  border:0;
+  border-top:1px solid var(--line);
+  border-radius:0;
+  background:transparent;
+}
+details.rejected-drawer > summary{
+  cursor:pointer;
+  list-style:none;
+  padding:.68rem 1rem;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:.6rem;
+  font-size:12px;
+  font-weight:650;
+  color:var(--muted);
+  user-select:none;
+  -webkit-tap-highlight-color:transparent;
+  transition:color 150ms ease;
+}
+details.rejected-drawer > summary::-webkit-details-marker{display:none}
+details.rejected-drawer > summary:focus-visible{outline:2px solid color-mix(in srgb,var(--ring-color) 75%,white);outline-offset:-2px;border-radius:0 0 var(--radius) var(--radius)}
+@media(hover:hover){details.rejected-drawer > summary:hover{color:var(--text)}}
+details.rejected-drawer[data-expanded="true"] > summary{color:var(--text)}
+details.rejected-drawer[data-expanded="true"] > summary .chevron-icon{transform:rotate(180deg);color:var(--text)}
+details.rejected-drawer > .details-collapse{grid-template-rows:0fr}
+details.rejected-drawer[data-expanded="true"] > .details-collapse{grid-template-rows:1fr}
+details.rejected-drawer > .details-collapse .details-body{padding:0 1rem .92rem}
+details.rejected-drawer[data-expanded="true"] > .details-collapse .details-body{opacity:1;transform:none}
+.shootout-header{flex-wrap:wrap;row-gap:.45rem}
+.rejected-grid{
+  display:grid;
+  grid-template-columns:repeat(2,minmax(0,1fr));
+  gap:.42rem .75rem;
+  padding-top:.1rem;
+  border-top:1px solid var(--line);
+}
+.rejected-item{font-size:11.5px;line-height:1.42;color:var(--muted);padding-top:.38rem}
+.rejected-item strong{color:var(--text);font-weight:640}
+
+/* Specifications Grid */
+.spec-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:.6rem}
+.spec{padding:.55rem .6rem;border-radius:8px;background:transparent}
+.spec > span{display:block;color:var(--dim);font-size:10px;font-weight:680;text-transform:uppercase;letter-spacing:.08em}
+.spec b{display:block;margin-top:.18rem;font-size:12.5px;font-weight:640}
+.spec-link{display:inline-flex;align-items:center;gap:.25rem;text-decoration:underline;text-decoration-color:rgba(255,255,255,.28);text-underline-offset:3px;transition:text-decoration-color 150ms ease}
+@media(hover:hover){.spec-link:hover{text-decoration-color:var(--text)}}
+
+/* Timeline with 5-Item Default + Smooth Zero-Jump Expand/Collapse */
+.timeline-wrap{position:relative;margin-top:.55rem}
+.timeline{position:relative;display:grid;gap:.7rem}
+.event{display:grid;grid-template-columns:92px 1fr;gap:.65rem}
+.event time{color:var(--dim);font-size:11px;font-weight:700;padding-top:1px}
+.event div{padding-left:.75rem;border-left:2px solid var(--line)}
+.event.done div{border-color:color-mix(in srgb,var(--green) 80%,transparent)}
+.event.current div{border-color:var(--red)}
+.event strong{display:block;font-size:12.5px;font-weight:680;letter-spacing:-.01em}
+.event p{margin:.15rem 0 0;color:var(--muted);font-size:11.5px;line-height:1.48}
+
+.timeline-preview{position:relative}
+.timeline-preview .timeline{padding-bottom:6px}
+.timeline-fade{
+  position:absolute;
+  left:0;
+  right:0;
+  bottom:0;
+  height:36px;
+  background:linear-gradient(to bottom,rgba(15,15,18,0),rgba(15,15,18,.62));
+  pointer-events:none;
+  opacity:1;
+  transition:opacity 240ms ease-out;
+}
+.timeline-wrap[data-expanded="true"] .timeline-fade{opacity:0}
+
+.timeline-drawer{
+  display:grid;
+  grid-template-rows:0fr;
+  transition:grid-template-rows 400ms var(--ease-out-expo);
+}
+.timeline-wrap[data-expanded="true"] .timeline-drawer{grid-template-rows:1fr}
+.timeline-drawer-inner{overflow:hidden;min-height:0}
+.timeline-extra{
+  padding-top:.7rem;
+  opacity:0;
+  transform:translateY(-8px);
+  transition:opacity 220ms ease-out,transform 320ms var(--ease-out-expo);
+}
+.timeline-wrap[data-expanded="true"] .timeline-extra{
+  opacity:1;
+  transform:none;
+  transition:opacity 280ms ease-out 50ms,transform 360ms var(--ease-out-expo) 30ms;
+}
+
+.timeline-footer{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:.75rem;
+  margin-top:.85rem;
+  padding-top:.75rem;
+  border-top:1px solid var(--line);
+}
+.timeline-count{color:var(--dim);font-size:11.5px;font-variant-numeric:tabular-nums}
+.timeline-toggle-chevron{transition:transform 280ms var(--ease-out-expo)}
+.timeline-wrap[data-expanded="true"] .timeline-toggle-chevron{transform:rotate(180deg)}
+
+/* Footer & Toast */
+.footer{padding:1.1rem 0 0;color:var(--dim);font-size:11.5px}
+.footer-main{
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  flex-wrap:wrap;
+  gap:.4rem 1rem;
+}
+.footer-links{
+  display:inline-flex;
+  align-items:center;
+  gap:.5rem;
+  white-space:nowrap;
+}
+.footer-links a{
+  color:var(--muted);
+  text-decoration:none;
+  transition:color 150ms ease;
+}
+@media(hover:hover){.footer-links a:hover{color:var(--text);text-decoration:underline;text-underline-offset:3px}}
+.footer-sep{color:var(--line-strong)}
+.operator-row{display:flex;gap:.45rem;flex-wrap:wrap;margin-top:.65rem}
+.toast{
+  position:fixed;
+  left:50%;
+  bottom:1.1rem;
+  z-index:80;
+  transform:translate(-50%,12px);
+  max-width:min(420px,calc(100vw - 2rem));
+  padding:.6rem .9rem;
+  border:1px solid var(--line-strong);
+  border-radius:9px;
+  background:#18181c;
+  color:var(--text);
+  font-size:13px;
+  font-weight:520;
+  box-shadow:0 16px 40px rgba(0,0,0,.55);
+  opacity:0;
+  transition:opacity 160ms ease,transform 180ms var(--ease-out-expo);
+  pointer-events:none;
+}
+.toast.show{opacity:1;transform:translate(-50%,0)}
+
+#deepTelemetry .metric-line span,#deepTelemetry .metric-line b{white-space:normal}
+#deepTelemetry .metric-line b{overflow-wrap:anywhere}
+
+/* ==========================================================================
+   Choreographed Page-Load Bento Block Assembly Animation
+   Hidden state lives solely in `from` with `animation-fill-mode: backwards`
+   so finished blocks release composited transforms/filters cleanly.
+   ========================================================================== */
+@keyframes headerEnter{
+  from{opacity:0;transform:translate3d(0,-10px,0)}
+  to{opacity:1;transform:none}
+}
+@keyframes bentoAssemble{
+  from{
+    opacity:0;
+    transform:translate3d(var(--ex,0px),var(--ey,16px),0) scale(var(--es,.985));
+    filter:blur(4px);
+  }
+  to{
+    opacity:1;
+    transform:none;
+    filter:none;
+  }
+}
+@keyframes ringIgnite{
+  from{opacity:0;transform:scale(.88)}
+  to{opacity:1;transform:none}
+}
+@keyframes drawHandwriting{
+  from{stroke-dashoffset:var(--len,120);opacity:0}
+  12%{opacity:1}
+  to{stroke-dashoffset:0;opacity:1}
+}
+@keyframes fadeOnly{
+  from{opacity:0}
+  to{opacity:1}
+}
+
+.header{animation:fadeOnly 200ms ease-out backwards}
+.bento-block{animation:fadeOnly 220ms ease-out var(--delay,0ms) backwards}
+
+@media(prefers-reduced-motion:no-preference){
+  .header{
+    animation:headerEnter 360ms var(--ease-out-expo) 0ms backwards;
+  }
+  .bento-block{
+    animation:bentoAssemble 460ms var(--ease-out-expo) var(--delay,0ms) backwards;
+  }
+  .device-visual{
+    animation:ringIgnite 520ms var(--ease-out-expo) 150ms backwards;
+  }
+  .hw-stroke{
+    stroke-dasharray:var(--len,120);
+    stroke-dashoffset:0;
+    animation:drawHandwriting var(--dur,320ms) var(--ease-out-quart) var(--hw-delay,640ms) backwards;
+  }
+}
+
+/* Directional bento choreography coordinates & timings */
+.bento-hero-copy{--ex:-16px;--ey:14px;--es:.985;--delay:60ms}
+.bento-hero-ring{--ex:16px;--ey:14px;--es:.985;--delay:110ms}
+.bento-kpi-1{--ex:0px;--ey:18px;--es:.965;--delay:180ms}
+.bento-kpi-2{--ex:0px;--ey:18px;--es:.965;--delay:230ms}
+.bento-kpi-3{--ex:0px;--ey:18px;--es:.965;--delay:280ms}
+.bento-kpi-4{--ex:0px;--ey:18px;--es:.965;--delay:330ms}
+.bento-cpu{--ex:-14px;--ey:18px;--es:.985;--delay:360ms}
+.bento-mem{--ex:14px;--ey:18px;--es:.985;--delay:410ms}
+.bento-telemetry{--ex:0px;--ey:16px;--es:.99;--delay:460ms}
+.bento-shootout{--ex:0px;--ey:16px;--es:.99;--delay:495ms}
+.bento-specs{--ex:0px;--ey:16px;--es:.99;--delay:530ms}
+.bento-timeline{--ex:0px;--ey:16px;--es:.99;--delay:580ms}
+
+/* Responsive Breakpoints */
+@media(max-width:1050px){
+  .hero-grid,.dashboard-grid{grid-template-columns:1fr 1fr}
+  .score-grid{grid-template-columns:repeat(2,1fr)}
+  .spec-grid{grid-template-columns:repeat(2,1fr)}
+}
+@media(max-width:900px){
+  .silicon-grid{grid-template-columns:1fr}
+  .shootout-col-head{display:none}
+  .shootout-row{grid-template-columns:1fr;gap:.55rem}
+  .shootout-metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.55rem}
+  .shootout-cell-label{display:inline}
+  .conc-col-head{display:none}
+  .conc-row{grid-template-columns:1fr;gap:.52rem}
+  .conc-metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:.52rem}
+  .conc-cell-label{display:block}
+  .conc-val,.conc-note{white-space:normal}
+  .rejected-grid{grid-template-columns:1fr}
+}
+@media(max-width:768px){
+  .ring-sheet-handle{
+    display:block;
+    width:38px;
+    height:4px;
+    border-radius:999px;
+    background:rgba(255,255,255,.22);
+    margin:0 auto .7rem;
+  }
+  .ring-expanded{
+    position:fixed;
+    left:0;
+    right:0;
+    top:auto;
+    bottom:0;
+    inset-inline-end:auto;
+    z-index:60;
+    width:100%;
+    max-height:82dvh;
+    overflow-y:auto;
+    -webkit-overflow-scrolling:touch;
+    margin:0;
+    padding:.65rem 1rem calc(1.1rem + env(safe-area-inset-bottom));
+    border:0;
+    border-top:1px solid var(--line-strong);
+    border-radius:18px 18px 0 0;
+    background:
+      radial-gradient(circle at 50% -18%,color-mix(in srgb,var(--ring-color) 14%,transparent),transparent 52%),
+      #131317;
+    box-shadow:0 -18px 60px rgba(0,0,0,.78);
+    transform-origin:bottom center;
+    transform:translateY(100%);
+    opacity:1;
+    transition:transform 260ms var(--ease-out-expo);
+  }
+  .ring-expanded.is-open{
+    transform:translateY(0);
+    opacity:1;
+  }
+  .ring-close-btn{
+    width:auto;
+    min-width:60px;
+    height:32px;
+    padding:0 12px;
+    border-radius:999px;
+    background:var(--panel2);
+    border-color:var(--line-strong);
+  }
+  .ring-close-btn .icon{display:none}
+  .ring-close-label{display:inline;font-size:12px;font-weight:680}
+}
+@media(max-width:700px){
+  .container{width:calc(100% - 1rem)}
+  .nav{height:54px;gap:.5rem}
+  .nav-actions{gap:.38rem}
+  .brand-subtitle{display:none}
+  .brand-title{font-size:13.5px}
+  .button{height:32px;padding:0 10px;font-size:12px}
+  .button.has-icon-start{padding-inline-start:8px;padding-inline-end:10px}
+  .button.has-icon-end{padding-inline-start:10px;padding-inline-end:8px}
+  .page{padding-top:.65rem}
+  .hero-grid,.dashboard-grid{grid-template-columns:1fr;gap:.65rem}
+  .hero-copy{padding:1rem}
+  .hero-copy h1{font-size:2.3rem}
+  .hero-copy p{font-size:13px}
+  .engine-pill{font-size:10px;padding:.16rem .48rem}
+  .device-card{padding:.9rem .75rem}
+  .device-visual{width:min(182px,56vw)}
+  .ring-handwriting{top:10px;left:12px;width:96px}
+  .hero-number{font-size:2.35rem;min-height:42px}
+  .score-grid{grid-template-columns:repeat(2,1fr);gap:.45rem}
+  .stat-card{min-height:74px;padding:.6rem .65rem}
+  .stat-value{font-size:1.1rem;min-height:22px}
+  .stat-note{font-size:10px}
+  .card-head,.card-body,details.card summary,.details-body{padding-left:.75rem;padding-right:.75rem}
+  #shootout .card-body,#concurrency .card-body{padding:.35rem 0 0}
+  .shootout-row,.shootout-footnote,.conc-row,.conc-footnote,details.rejected-drawer > summary{padding-left:.75rem;padding-right:.75rem}
+  details.rejected-drawer > .details-collapse .details-body{padding:0 .75rem .8rem}
+  .pattern-grid{grid-template-columns:repeat(3,1fr)}
+  .two-col,.spec-grid{grid-template-columns:1fr 1fr}
+  .sliders-grid{grid-template-columns:1fr;gap:.7rem}
+  .event{grid-template-columns:72px 1fr}
+  .chart{height:72px}
+  #deepTelemetry .card-note{display:none}
+  #deepTelemetry .summary-row{gap:.45rem}
+  #deepTelemetry .summary-side{gap:.3rem}
+  #deepTelemetry .summary-metrics{gap:.32rem}
+  #deepTelemetry .summary-metric{gap:.11rem}
+  #deepTelemetry .summary-metric span{font-size:8px;letter-spacing:.025em}
+  #deepTelemetry .summary-metric b{font-size:10px;min-width:2.2ch}
+  #deepTelemetry .summary-metric.storage b{min-width:2.7ch}
+  #deepTelemetry .summary-metric.lux b{min-width:4.2ch}
+}
+@media(max-width:640px){
+  .shootout-metrics{grid-template-columns:repeat(3,minmax(0,1fr));gap:.5rem}
+  .shootout-cell-top{flex-direction:column;align-items:flex-start;gap:.08rem;margin-bottom:.25rem}
+  .shootout-row{padding:.75rem .75rem}
+}
+@media(max-width:480px){
+  .github-nav-btn{width:32px;padding:0!important;justify-content:center}
+  .github-nav-label{display:none}
+  .shootout-metrics{grid-template-columns:1fr;gap:.48rem}
+  .shootout-cell-top{flex-direction:row;align-items:baseline;justify-content:space-between}
+  .conc-metrics{grid-template-columns:1fr;gap:.42rem}
+  .conc-cell{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:.12rem .5rem}
+  .conc-cell-label{margin-bottom:0;margin-right:auto}
+  .conc-note{margin-top:0;width:100%;text-align:right}
+}
+@media(max-width:440px){
+  #deepTelemetry .summary-side > .badge{display:none}
+}
+@media(max-width:380px){
+  .engine-pill{white-space:normal;border-radius:10px;line-height:1.35}
+}
+@media(max-width:365px){
+  #deepTelemetry .summary-row{flex-wrap:wrap;row-gap:.45rem}
+  #deepTelemetry .summary-side{margin-left:auto}
+}
+@media(prefers-reduced-motion:reduce){
+  html{scroll-behavior:auto}
+  .live-dot-ping,.ring-toggle .ring-track,.ring-toggle .ring-halo,.hw-stroke{animation:none!important}
+  .bento-block,.header,.device-visual{animation-duration:1ms!important;animation-delay:0ms!important}
+  .timeline-drawer,.timeline-extra,.details-collapse,.details-body,.ring-expanded,.ring-backdrop,.ring-handwriting,.button,.swatch,.pattern-button,.chevron-icon,.timeline-toggle-chevron,.fill,.shootout-fill{transition-duration:1ms!important}
+}
+</style>
+</head>
+<body>
+<header class="header">
+  <div class="container nav">
+    <div class="brand">
+      <div class="logo" id="brandRing"></div>
+      <div>
+        <div class="brand-title">Echo Dot Server</div>
+        <div class="brand-subtitle">RS03QR · biscuit · live stress test</div>
+      </div>
+    </div>
+    <div class="nav-actions">
+      <a class="button ai-cta ai-nav-btn has-icon-start" href="/ai" aria-label="Chat with Biscuit AI">
+        <span class="ai-cta-dot" aria-hidden="true"></span>
+        <span>AI</span>
+      </a>
+      <a class="button has-icon-start github-nav-btn" href="https://github.com/Ciphore/biscuit" target="_blank" rel="noopener noreferrer" aria-label="View source on GitHub">
+        <svg class="icon icon-sm" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg>
+        <span class="github-nav-label">GitHub</span>
+      </a>
+      <button class="button primary has-icon-start" id="shareButton" type="button">
+        <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg>
+        <span>Share</span>
+      </button>
+      <button class="button has-icon-start" id="operatorButton" type="button">
+        <svg class="icon icon-sm operator-icon-locked" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+        <svg class="icon icon-sm operator-icon-unlocked" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>
+        <span id="operatorLabel">Operator</span>
+      </button>
+    </div>
+  </div>
+</header>
+
+<main class="container page">
+<section class="hero-grid">
+  <article class="card hero-copy bento-block bento-hero-copy">
+    <div class="hero-status-row">
+      <div class="live-status" id="statusBadge" role="status" aria-live="polite">
+        <span class="live-dot-wrap" aria-hidden="true"><span class="live-dot-ping"></span><span class="live-dot"></span></span>
+        <span id="liveStatus">connecting</span>
+      </div>
+      <span class="engine-pill" id="enginePill" hidden><span class="engine-pill-dot" aria-hidden="true"></span><span id="enginePillText"></span></span>
+    </div>
+    <h1>This website is running on a 2016 Echo Dot.</h1>
+    <p>Every visit, ping, and ring change is handled by a quad-core smart speaker that was never meant to be a web server. Share the link and help find its breaking point.</p>
+    <div class="hero-actions">
+      <a class="button ai-cta has-icon-start has-icon-end" href="/ai">
+        <span class="ai-cta-dot" aria-hidden="true"></span>
+        <span>Chat with Biscuit AI</span>
+        <svg class="icon icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
+      </a>
+      <button class="button primary has-icon-start" id="shareButton2" type="button">
+        <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+        <span>Copy or share the link</span>
+      </button>
+      <a class="button has-icon-start" href="#progress" id="timelineJumpLink">
+        <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+        <span>Optimization timeline</span>
+      </a>
+      <a class="button has-icon-start" href="https://github.com/Ciphore/biscuit" target="_blank" rel="noopener noreferrer">
+        <svg class="icon icon-sm" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg>
+        <span>Source on GitHub</span>
+      </a>
+    </div>
+  </article>
+
+  <article class="card device-card bento-block bento-hero-ring" id="deviceCard">
+    <svg class="ring-handwriting" viewBox="0 0 134 78" aria-hidden="true">
+      <!-- Hand-lettered "click me" -->
+      <path class="hw-stroke" style="--len:36;--dur:240ms;--hw-delay:620ms" d="M 18 19 C 11 16, 8 24, 11 29 C 13 33, 19 32, 22 28"/>
+      <path class="hw-stroke" style="--len:46;--dur:220ms;--hw-delay:700ms" d="M 27 29 C 31 20, 34 10, 33 6 C 32 5, 29 14, 29 25 C 29 31, 32 32, 35 28"/>
+      <path class="hw-stroke" style="--len:16;--dur:140ms;--hw-delay:770ms" d="M 41 19 C 40 24, 40 28, 41 31"/>
+      <path class="hw-stroke" style="--len:6;--dur:90ms;--hw-delay:820ms" d="M 42 12.5 L 42.6 13.4"/>
+      <path class="hw-stroke" style="--len:34;--dur:210ms;--hw-delay:850ms" d="M 55 19 C 49 16, 46 23, 48 29 C 50 32, 55 32, 58 28"/>
+      <path class="hw-stroke" style="--len:34;--dur:180ms;--hw-delay:910ms" d="M 65 7 C 64 15, 63 23, 63 31"/>
+      <path class="hw-stroke" style="--len:34;--dur:200ms;--hw-delay:970ms" d="M 73 17.5 C 69 21, 66 23, 63.8 24.2 C 67 25.5, 70.5 28.5, 74.5 31"/>
+      <path class="hw-stroke" style="--len:56;--dur:270ms;--hw-delay:1050ms" d="M 86 19.5 L 85.2 30.5 M 86 23 C 87.8 18.5, 92.2 18.5, 93.8 21.5 C 94.8 23.5, 94.5 27.5, 94.5 30.5 C 96.3 22.5, 100.5 18.5, 103.5 21 C 105.3 22.5, 105.5 27, 106.5 30.5"/>
+      <path class="hw-stroke" style="--len:46;--dur:230ms;--hw-delay:1150ms" d="M 113 26 C 119 25, 124 22, 123 19 C 122 17, 116 18, 114 23 C 112 28, 115 32, 121 31 C 124 30, 126 28, 127 27"/>
+      <!-- Curved hand-drawn arrow pointing down-right into the glowing LED ring -->
+      <path class="hw-stroke hw-arrow" style="--len:86;--dur:360ms;--hw-delay:1240ms" d="M 52 39 C 52 53, 64 63, 91 67"/>
+      <path class="hw-stroke hw-arrow" style="--len:28;--dur:200ms;--hw-delay:1480ms" d="M 84 60 L 93 67.5 L 82.5 72"/>
+    </svg>
+
+    <button class="device-visual ring-toggle" id="ringToggle" type="button" data-ring-pattern="comet" data-ring-direction="clockwise" aria-expanded="false" aria-controls="ringControlsPanel" aria-label="Customize physical light ring">
+      <span class="ring-shell" aria-hidden="true"></span>
+      <span class="ring-halo" aria-hidden="true"></span>
+      <span class="ring-track" aria-hidden="true"></span>
+      <span class="ring-puck" aria-hidden="true"></span>
+      <svg class="ring-mics" viewBox="0 0 100 100" fill="currentColor" aria-hidden="true">
+        <circle cx="50" cy="6" r="1.35"/>
+        <circle cx="88.1" cy="28" r="1.35"/>
+        <circle cx="88.1" cy="72" r="1.35"/>
+        <circle cx="50" cy="94" r="1.35"/>
+        <circle cx="11.9" cy="72" r="1.35"/>
+        <circle cx="11.9" cy="28" r="1.35"/>
+      </svg>
+      <span class="ring-center">
+        <span>
+          <span class="hero-number" id="deviceActive">--</span>
+          <span class="ring-label">PEOPLE INSIDE</span>
+        </span>
+      </span>
+    </button>
+
+    <div class="ring-expanded" id="ringControlsPanel" role="dialog" aria-label="Physical light ring controls" hidden>
+      <div class="ring-sheet-handle" aria-hidden="true"></div>
+      <div class="ring-expanded-head">
+        <div class="ring-head-main">
+          <div class="ring-title-row">
+            <h2 class="card-title">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/></svg>
+              <span>Physical light ring</span>
+            </h2>
+            <span class="badge ring-mode-badge" id="ringMode">--</span>
+          </div>
+          <p class="card-note">These controls write directly to the speaker’s 12 RGB LEDs.</p>
+        </div>
+        <button class="button icon-btn ring-close-btn" type="button" id="ringCloseButton" aria-label="Close physical light ring controls">
+          <svg class="icon icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          <span class="ring-close-label">Done</span>
+        </button>
+      </div>
+
+      <div class="ring-controls">
+        <div>
+          <div class="control-label">
+            <span class="control-label-title">
+              <svg class="icon icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/></svg>
+              <span>primary color</span>
+            </span>
+          </div>
+          <div class="color-row">
+            <label class="color-picker-wrap" title="Custom primary color">
+              <div class="color-picker-fill" id="primaryPickerFill"><svg class="color-picker-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m2 22 1-1h3l9-9"/><path d="M3 21v-3l9-9"/><path d="m15 6 3.4-3.4a2.1 2.1 0 1 1 3 3L18 9l.4.4a2.1 2.1 0 1 1-3 3l-3.8-3.8a2.1 2.1 0 1 1 3-3l.4.4Z"/></svg></div>
+              <input class="color-input" type="color" id="ringColorInput" aria-label="Ring primary color" value="#ff0000">
+            </label>
+            <span class="color-divider" aria-hidden="true"></span>
+            <button class="swatch" type="button" style="--c:#ff0000" data-color="#ff0000" aria-label="red"></button>
+            <button class="swatch" type="button" style="--c:#ff6a00" data-color="#ff6a00" aria-label="amber"></button>
+            <button class="swatch" type="button" style="--c:#00ff00" data-color="#00ff00" aria-label="green"></button>
+            <button class="swatch" type="button" style="--c:#00e5ff" data-color="#00e5ff" aria-label="cyan"></button>
+            <button class="swatch" type="button" style="--c:#0000ff" data-color="#0000ff" aria-label="blue"></button>
+            <button class="swatch" type="button" style="--c:#7a00ff" data-color="#7a00ff" aria-label="violet"></button>
+            <button class="swatch" type="button" style="--c:#ff00a8" data-color="#ff00a8" aria-label="pink"></button>
+            <button class="swatch" type="button" style="--c:#ffffff" data-color="#ffffff" aria-label="white"></button>
+          </div>
+        </div>
+
+        <div>
+          <div class="control-label">
+            <span class="control-label-title"><span>secondary color</span></span>
+            <span>aurora blend</span>
+          </div>
+          <div class="color-row">
+            <label class="color-picker-wrap" title="Custom secondary color">
+              <div class="color-picker-fill" id="secondaryPickerFill"><svg class="color-picker-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m2 22 1-1h3l9-9"/><path d="M3 21v-3l9-9"/><path d="m15 6 3.4-3.4a2.1 2.1 0 1 1 3 3L18 9l.4.4a2.1 2.1 0 1 1-3 3l-3.8-3.8a2.1 2.1 0 1 1 3-3l.4.4Z"/></svg></div>
+              <input class="color-input" type="color" id="ringSecondaryInput" aria-label="Ring secondary color" value="#ff6a00">
+            </label>
+            <span class="color-divider" aria-hidden="true"></span>
+            <button class="swatch" type="button" style="--c:#ff6a00" data-secondary="#ff6a00" aria-label="amber secondary"></button>
+            <button class="swatch" type="button" style="--c:#00e5ff" data-secondary="#00e5ff" aria-label="cyan secondary"></button>
+            <button class="swatch" type="button" style="--c:#7a00ff" data-secondary="#7a00ff" aria-label="violet secondary"></button>
+            <button class="swatch" type="button" style="--c:#ffffff" data-secondary="#ffffff" aria-label="white secondary"></button>
+          </div>
+        </div>
+
+        <div>
+          <div class="control-label">
+            <span class="control-label-title">
+              <svg class="icon icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.912 5.813a2 2 0 0 0 1.275 1.275L21 12l-5.813 1.912a2 2 0 0 0-1.275 1.275L12 21l-1.912-5.813a2 2 0 0 0-1.275-1.275L3 12l5.813-1.912a2 2 0 0 0 1.275-1.275L12 3z"/></svg>
+              <span>pattern</span>
+            </span>
+          </div>
+          <div class="pattern-grid">
+            <button class="pattern-button" type="button" data-pattern="solid">solid</button>
+            <button class="pattern-button" type="button" data-pattern="spin">spin</button>
+            <button class="pattern-button" type="button" data-pattern="comet">comet</button>
+            <button class="pattern-button" type="button" data-pattern="chase">chase</button>
+            <button class="pattern-button" type="button" data-pattern="breathe">breathe</button>
+            <button class="pattern-button" type="button" data-pattern="pulse">pulse</button>
+            <button class="pattern-button" type="button" data-pattern="wave">wave</button>
+            <button class="pattern-button" type="button" data-pattern="aurora">aurora</button>
+            <button class="pattern-button" type="button" data-pattern="rainbow">rainbow</button>
+          </div>
+        </div>
+
+        <div class="sliders-grid">
+          <label class="slider-field">
+            <span class="control-label">
+              <span class="control-label-title">
+                <svg class="icon icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+                <span>brightness</span>
+              </span>
+              <output id="brightnessOut">100%</output>
+            </span>
+            <input type="range" aria-label="Ring brightness" id="brightnessInput" min="15" max="100" value="100">
+          </label>
+          <label class="slider-field">
+            <span class="control-label">
+              <span class="control-label-title">
+                <svg class="icon icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></svg>
+                <span>speed</span>
+              </span>
+              <output id="speedOut">1.0×</output>
+            </span>
+            <input type="range" aria-label="Ring speed" id="speedInput" min="0.35" max="3" step="0.05" value="1">
+          </label>
+        </div>
+
+        <div>
+          <div class="control-label"><span class="control-label-title"><span>direction</span></span></div>
+          <div class="segmented">
+            <button type="button" data-direction="clockwise" class="active">
+              <svg class="icon icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
+              <span>Clockwise</span>
+            </button>
+            <button type="button" data-direction="counterclockwise">
+              <svg class="icon icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>
+              <span>Counter</span>
+            </button>
+          </div>
+        </div>
+
+        <div>
+          <div class="control-label"><span class="control-label-title"><span>presets</span></span></div>
+          <div class="preset-row">
+            <button class="button small has-icon-start" type="button" data-preset="emergency"><span class="preset-dot" style="--p1:#ff0000;--p2:#ff6a00"></span><span>emergency</span></button>
+            <button class="button small has-icon-start" type="button" data-preset="ocean"><span class="preset-dot" style="--p1:#0000ff;--p2:#00e5ff"></span><span>ocean</span></button>
+            <button class="button small has-icon-start" type="button" data-preset="matrix"><span class="preset-dot" style="--p1:#00ff00;--p2:#008f00"></span><span>matrix</span></button>
+            <button class="button small has-icon-start" type="button" data-preset="sunset"><span class="preset-dot" style="--p1:#ff00a8;--p2:#ff6a00"></span><span>sunset</span></button>
+            <button class="button small has-icon-start" type="button" data-preset="whiteout"><span class="preset-dot" style="--p1:#ffffff;--p2:#dbeafe"></span><span>whiteout</span></button>
+          </div>
+        </div>
+
+        <p class="ring-status"><span class="ring-status-dot" aria-hidden="true"></span><span id="ringStatus">Waiting for ring state.</span></p>
+      </div>
+    </div>
+  </article>
+</section>
+
+<section class="score-grid">
+  <article class="card stat-card bento-block bento-kpi-1">
+    <div class="stat-label">
+      <svg class="icon icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+      <span>peak visitors</span>
+    </div>
+    <div class="stat-value" id="peakActive">--</div>
+    <div class="stat-note" id="peakActiveNote">waiting</div>
+  </article>
+
+  <article class="card stat-card bento-block bento-kpi-2">
+    <div class="stat-label">
+      <svg class="icon icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+      <span>requests/sec</span>
+    </div>
+    <div class="stat-value" id="rpsNow">--</div>
+    <div class="stat-note" id="rpsNote">--</div>
+  </article>
+
+  <article class="card stat-card bento-block bento-kpi-3">
+    <div class="stat-label">
+      <svg class="icon icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
+      <span>last crash</span>
+    </div>
+    <div class="stat-value" id="crashTime">--</div>
+    <div class="stat-note" id="crashNote">--</div>
+  </article>
+
+  <article class="card stat-card bento-block bento-kpi-4">
+    <div class="stat-label">
+      <svg class="icon icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+      <span>total visits</span>
+    </div>
+    <div class="stat-value" id="visitTotal">--</div>
+    <div class="stat-note" id="uniqueNote">--</div>
+  </article>
+</section>
+
+<section class="dashboard-grid">
+  <article class="card bento-block bento-cpu">
+    <div class="card-head">
+      <div>
+        <h2 class="card-title">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M15 2v2"/><path d="M15 20v2"/><path d="M2 15h2"/><path d="M2 9h2"/><path d="M20 15h2"/><path d="M20 9h2"/><path d="M9 2v2"/><path d="M9 20v2"/></svg>
+          <span>Processor</span>
+        </h2>
+        <p class="card-note" id="cpuBadge">4 cores @ 1.5 GHz</p>
+      </div>
+      <span class="badge" id="speakerLoad">--</span>
+    </div>
+    <div class="card-body metric-stack">
+      <canvas class="chart" id="cpuChart" aria-label="CPU history"></canvas>
+      <div id="coreBars"></div>
+    </div>
+  </article>
+
+  <article class="card bento-block bento-mem">
+    <div class="card-head">
+      <div>
+        <h2 class="card-title">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+          <span>Memory + network</span>
+        </h2>
+        <p class="card-note">compressed telemetry over Cloudflare Tunnel</p>
+      </div>
+      <span class="badge" id="clock">--</span>
+    </div>
+    <div class="card-body metric-stack">
+      <canvas class="chart" id="netChart" aria-label="network history"></canvas>
+      <div class="bar-row"><span>memory</span><div class="track"><div class="fill" id="memFill"></div></div><b id="memPct">--</b></div>
+      <div class="metric-line"><span>total</span><b id="memTotalBytes">--</b></div>
+      <div class="metric-line"><span>available</span><b id="memAvail">--</b></div>
+      <div class="metric-line"><span>rx</span><b id="netRx">--</b></div>
+      <div class="metric-line"><span>tx</span><b id="netTx">--</b></div>
+    </div>
+  </article>
+</section>
+
+<details class="card section bento-block bento-telemetry" id="deepTelemetry" data-expanded="false">
+  <summary>
+    <div class="summary-row">
+      <div>
+        <h2 class="card-title">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4v10.54a4 4 0 1 1-4 0V4a2 2 0 0 1 4 0Z"/></svg>
+          <span>Deep telemetry</span>
+        </h2>
+        <p class="card-note">Silicon counters, ambient lux, storage, and boot identity.</p>
+      </div>
+      <span class="summary-side">
+        <span class="summary-metrics">
+          <span class="summary-metric"><span>CPU</span><b id="cpuThermalSummary">--</b></span>
+          <span class="summary-metric"><span>GPU</span><b id="gpuThermalSummary">--</b></span>
+          <span class="summary-metric"><span>SOC</span><b id="socThermalSummary">--</b></span>
+          <span class="summary-metric lux" id="luxSummaryWrap" hidden><span>LUX</span><b id="luxSummary">--</b></span>
+          <span class="summary-metric storage"><span id="storageSummaryLabel">data</span><b id="storageSummary">--</b></span>
+        </span>
+        <span class="badge">details</span>
+        <svg class="chevron-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+      </span>
+    </div>
+  </summary>
+  <div class="details-collapse">
+    <div class="details-collapse-inner">
+      <div class="details-body metric-stack">
+        <div class="silicon-grid" id="siliconSection" hidden>
+          <div class="silicon-panel">
+            <div class="silicon-head">
+              <h3 class="card-title">Engine</h3>
+              <span class="mono-tag" id="siliconEngineTag">clean-room-h2</span>
+            </div>
+            <div class="silicon-list" id="siliconEngineList"></div>
+          </div>
+          <div class="silicon-panel">
+            <div class="silicon-head">
+              <h3 class="card-title">Cortex-A53 PMUv3</h3>
+              <span class="mono-tag">perf_event_open</span>
+            </div>
+            <div class="silicon-list" id="siliconPmuList"></div>
+          </div>
+          <div class="silicon-panel">
+            <div class="silicon-head">
+              <h3 class="card-title">Ambient Light</h3>
+              <span class="mono-tag">TSL2584TSV</span>
+            </div>
+            <div class="silicon-list" id="siliconAmbientList"></div>
+          </div>
+        </div>
+        <div class="two-col silicon-divider" id="identityStorageGrid">
+          <div><h3 class="card-title">Identity</h3><div id="identityList"></div></div>
+          <div><h3 class="card-title">Storage</h3><div id="storageBars"></div></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</details>
+
+<section class="card section bento-block bento-shootout" id="shootout">
+  <div class="card-head shootout-header">
+    <div>
+      <h2 class="card-title">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
+        <span>3-Way Engine Shootout: Go vs. Rust vs. Blood</span>
+      </h2>
+      <p class="card-note">Same 2016 Echo Dot · same 5 GHz Wi-Fi · same Cloudflare Tunnel · 18-run A-B-C-C-B-A reverse-order public shootout.</p>
+    </div>
+    <span class="badge" id="shootoutLiveBadge" hidden></span>
+  </div>
+  <div class="card-body">
+    <div class="shootout-table">
+      <div class="shootout-col-head" aria-hidden="true">
+        <span>Engine</span>
+        <span>Mixed CPU / req</span>
+        <span>Peak RSS</span>
+        <span>healthz1536 avg</span>
+      </div>
+
+      <div class="shootout-row" data-engine="go">
+        <div class="shootout-name-col">
+          <div class="shootout-title-line">
+            <span class="shootout-dot" aria-hidden="true"></span>
+            <span class="shootout-name">Patched Go 1.27.4</span>
+            <span class="shootout-live-tag">live</span>
+          </div>
+          <div class="shootout-sub">cloudflared + custom 16 KiB stack runtime</div>
+          <div class="shootout-meta">24.9 MiB bin · 0.321 ms /healthz · 60.1 °C max SoC · 0 err</div>
+        </div>
+        <div class="shootout-metrics">
+          <div class="shootout-cell">
+            <div class="shootout-cell-top"><span class="shootout-cell-label">Mixed CPU/req</span><span class="shootout-cell-val">0.546 ms</span><span class="shootout-cell-gain">baseline</span></div>
+            <div class="shootout-track"><div class="shootout-fill" style="width:100%"></div></div>
+          </div>
+          <div class="shootout-cell">
+            <div class="shootout-cell-top"><span class="shootout-cell-label">Peak RSS</span><span class="shootout-cell-val">107.4 MiB</span><span class="shootout-cell-gain">baseline</span></div>
+            <div class="shootout-track"><div class="shootout-fill" style="width:100%"></div></div>
+          </div>
+          <div class="shootout-cell">
+            <div class="shootout-cell-top"><span class="shootout-cell-label">healthz1536 avg</span><span class="shootout-cell-val">5,390 req/s</span><span class="shootout-cell-gain">0 err</span></div>
+            <div class="shootout-track"><div class="shootout-fill" style="width:95.1%"></div></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="shootout-row" data-engine="rust">
+        <div class="shootout-name-col">
+          <div class="shootout-title-line">
+            <span class="shootout-dot" aria-hidden="true"></span>
+            <span class="shootout-name">Clean-Room Rust v3</span>
+            <span class="shootout-live-tag">live</span>
+          </div>
+          <div class="shootout-sub">Fat-LTO + Hardware-PGO · tokio + rustls/ring + h2</div>
+          <div class="shootout-meta">3.0 MiB bin · 0.083 ms /healthz (<b>3.9×</b>) · 75.8k cyc/req · 709 MiB/s AES-GCM</div>
+        </div>
+        <div class="shootout-metrics">
+          <div class="shootout-cell">
+            <div class="shootout-cell-top"><span class="shootout-cell-label">Mixed CPU/req</span><span class="shootout-cell-val">0.149 ms</span><span class="shootout-cell-gain best">3.7× less</span></div>
+            <div class="shootout-track"><div class="shootout-fill" style="width:27.3%"></div></div>
+          </div>
+          <div class="shootout-cell">
+            <div class="shootout-cell-top"><span class="shootout-cell-label">Peak RSS</span><span class="shootout-cell-val">6.5 MiB</span><span class="shootout-cell-gain best">16.7× less</span></div>
+            <div class="shootout-track"><div class="shootout-fill" style="width:6.0%"></div></div>
+          </div>
+          <div class="shootout-cell">
+            <div class="shootout-cell-top"><span class="shootout-cell-label">healthz1536 avg</span><span class="shootout-cell-val">5,111 req/s</span><span class="shootout-cell-gain">0 err</span></div>
+            <div class="shootout-track"><div class="shootout-fill" style="width:90.2%"></div></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="shootout-row" data-engine="blood">
+        <div class="shootout-name-col">
+          <div class="shootout-title-line">
+            <span class="shootout-dot" aria-hidden="true"></span>
+            <span class="shootout-name">Clean-Room Blood v4.1</span>
+            <span class="shootout-live-tag">live</span>
+          </div>
+          <div class="shootout-sub">Full-LTO + Hardware-PGO + Primed-HPACK · 0 C, 0 Go, 0 GC</div>
+          <div class="shootout-meta"><b>2.2 MiB</b> bin (<b>11.4×</b>) · <b>0.042 ms</b> /healthz (<b>7.6×</b>) · <b>30.0k</b> cyc/req · 51.3 °C max SoC</div>
+        </div>
+        <div class="shootout-metrics">
+          <div class="shootout-cell">
+            <div class="shootout-cell-top"><span class="shootout-cell-label">Mixed CPU/req</span><span class="shootout-cell-val">0.095 ms</span><span class="shootout-cell-gain best">5.7× less</span></div>
+            <div class="shootout-track"><div class="shootout-fill" style="width:17.4%"></div></div>
+          </div>
+          <div class="shootout-cell">
+            <div class="shootout-cell-top"><span class="shootout-cell-label">Peak RSS</span><span class="shootout-cell-val">3.3 MiB</span><span class="shootout-cell-gain best">32× less</span></div>
+            <div class="shootout-track"><div class="shootout-fill" style="width:3.1%"></div></div>
+          </div>
+          <div class="shootout-cell">
+            <div class="shootout-cell-top"><span class="shootout-cell-label">healthz1536 avg</span><span class="shootout-cell-val">5,669 req/s</span><span class="shootout-cell-gain best">5,842 peak · 0 err</span></div>
+            <div class="shootout-track"><div class="shootout-fill" style="width:100%"></div></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="shootout-footnote">
+      <span>Shorter bars win on CPU/req &amp; RSS; longer wins on paired avg req/s (all multipliers vs. patched Go 1.27.4).</span>
+      <span>3-min 1,000 req/s live soak: 180,000/180,000 OK · 0.082 ms/req · 3.2 MiB flat RSS · 7.5% total CPU.</span>
+    </div>
+
+    <details class="rejected-drawer" id="rejectedDrawer" data-expanded="false">
+      <summary>
+        <span>15 optimizations we tested and rejected</span>
+        <svg class="chevron-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+      </summary>
+      <div class="details-collapse">
+        <div class="details-collapse-inner">
+          <div class="details-body">
+            <div class="rejected-grid">
+              <div class="rejected-item"><strong>1. QUIC / PQC tunnel:</strong> higher packet and crypto overhead on weak Cortex-A53 cores; HTTP/2 won decisively.</div>
+              <div class="rejected-item"><strong>2. ChaCha20-only TLS 1.3:</strong> Cloudflare’s tunnel edge rejected the handshake; rolled back immediately.</div>
+              <div class="rejected-item"><strong>3. h2c Unix-socket origin:</strong> collapsed traffic to one connection and ran slower and noisier than HTTP/1.1 keep-alive.</div>
+              <div class="rejected-item"><strong>4. TCP BBR without fq:</strong> lost to cubic on this MT6625L Wi-Fi stack in controlled runs.</div>
+              <div class="rejected-item"><strong>5. fq root qdisc:</strong> extra scheduling overhead without measurable throughput gain; reverted.</div>
+              <div class="rejected-item"><strong>6. Wi-Fi IRQ / CPU pinning:</strong> moving IRQ 83 and pinning workers produced no durable CPU reduction.</div>
+              <div class="rejected-item"><strong>7. GOGC=800:</strong> exhausted 512 MiB RAM and triggered OOM-kills under burst load; reverted to GOGC=300.</div>
+              <div class="rejected-item"><strong>8. Go PGO:</strong> profile-guided builds did not deliver a meaningful net gain beyond custom 16 KiB stacks.</div>
+              <div class="rejected-item"><strong>9. Stronger 2.4 GHz Wi-Fi:</strong> higher RSSI still trailed 5 GHz in throughput and stability tests.</div>
+              <div class="rejected-item"><strong>10. io_uring multishot pbuf:</strong> on only 4 persistent HA tunnel sockets, coalesced epoll matched or beat io_uring without extra complexity.</div>
+              <div class="rejected-item"><strong>11. wlan0 RPS softirq offload (rps_cpus=e):</strong> added +0.33% softirq IPI overhead and +23.5 ms p99; reverted.</div>
+              <div class="rejected-item"><strong>12. 8 HA tunnel connections (vs 4):</strong> triggered EDUPCONN edge collisions, −13.5% RPS, and +19.1% CPU; reverted.</div>
+              <div class="rejected-item"><strong>13. 15 KiB TLS write coalescing (vs 12 KiB):</strong> −7.1% RPS and +54 ms p99; reverted.</div>
+              <div class="rejected-item"><strong>14. TCP_QUICKACK:</strong> +36.6% TX packets choked half-duplex 5 GHz Wi-Fi (−5.3% RPS); reverted.</div>
+              <div class="rejected-item"><strong>15. SO_BUSY_POLL (50 µs):</strong> statistically indistinguishable noise (+0.4% RPS); reverted.</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </details>
+  </div>
+</section>
+
+<section class="card section bento-block bento-shootout" id="concurrency">
+  <div class="card-head shootout-header">
+    <div>
+      <h2 class="card-title">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+        <span>5-Way Concurrency Shootout: 1,000 Spectators &amp; Async Waits</span>
+      </h2>
+      <p class="card-note">Same 2016 Echo Dot (4× Cortex-A53, 512 MiB RAM) · OS threads vs. Myaku-ARM64 fibers vs. Go vs. Tokio vs. Blood v4.2 zero-stack epoll.</p>
+    </div>
+    <a class="button small has-icon-end" href="https://github.com/Ciphore/biscuit/tree/main/myaku-arm64" rel="noreferrer">
+      <span>Myaku-ARM64</span>
+      <svg class="external-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7"/><path d="M8 7h9v9"/></svg>
+    </a>
+  </div>
+  <div class="card-body">
+    <div class="conc-table">
+      <div class="conc-col-head" aria-hidden="true">
+        <span>Runtime</span>
+        <span>Live SSE</span>
+        <span>RSS (delta / conn)</span>
+        <span>Async Wait / Load</span>
+      </div>
+
+      <div class="conc-row" data-arch="os">
+        <div class="conc-name-col">
+          <div class="conc-title-line">
+            <span class="conc-dot" aria-hidden="true"></span>
+            <span class="conc-name">Stock Blood</span>
+          </div>
+          <div class="conc-sub">OS threads · same binary · 255 threads</div>
+        </div>
+        <div class="conc-metrics">
+          <div class="conc-cell">
+            <span class="conc-cell-label">Live SSE</span>
+            <div class="conc-val">251 / 1,000</div>
+            <div class="conc-note warn">stalled at 255 thr</div>
+          </div>
+          <div class="conc-cell">
+            <span class="conc-cell-label">RSS</span>
+            <div class="conc-val">29.5 MiB</div>
+            <div class="conc-note">30,240 kB peak</div>
+          </div>
+          <div class="conc-cell">
+            <span class="conc-cell-label">200 ms wait</span>
+            <div class="conc-val">901.6 req/s</div>
+            <div class="conc-note warn">749 errors</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="conc-row conc-row-hl" data-arch="myaku">
+        <div class="conc-name-col">
+          <div class="conc-title-line">
+            <span class="conc-dot" aria-hidden="true"></span>
+            <span class="conc-name">Myaku-ARM64</span>
+            <span class="conc-tag">port</span>
+          </div>
+          <div class="conc-sub">Stackful fibers · same binary · 5 threads</div>
+        </div>
+        <div class="conc-metrics">
+          <div class="conc-cell">
+            <span class="conc-cell-label">Live SSE</span>
+            <div class="conc-val best">1,000 / 1,000</div>
+            <div class="conc-note">1.00s · 0 EOF</div>
+          </div>
+          <div class="conc-cell">
+            <span class="conc-cell-label">RSS</span>
+            <div class="conc-val">13.5 MiB</div>
+            <div class="conc-note">+14.3 KB / 500c</div>
+          </div>
+          <div class="conc-cell">
+            <span class="conc-cell-label">200 ms wait</span>
+            <div class="conc-val">1,910.4 req/s</div>
+            <div class="conc-note best">0 err · 19.1 MiB</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="conc-row" data-arch="go">
+        <div class="conc-name-col">
+          <div class="conc-title-line">
+            <span class="conc-dot" aria-hidden="true"></span>
+            <span class="conc-name">Go 1.27</span>
+          </div>
+          <div class="conc-sub">Goroutines · 8 threads</div>
+        </div>
+        <div class="conc-metrics">
+          <div class="conc-cell">
+            <span class="conc-cell-label">Live SSE</span>
+            <div class="conc-val">1,000 / 1,000</div>
+            <div class="conc-note">1.00s · 0 EOF</div>
+          </div>
+          <div class="conc-cell">
+            <span class="conc-cell-label">RSS</span>
+            <div class="conc-val">32.7 MiB</div>
+            <div class="conc-note">+30.5 KB / 500c</div>
+          </div>
+          <div class="conc-cell">
+            <span class="conc-cell-label">200 ms wait</span>
+            <div class="conc-val">2,098.7 req/s</div>
+            <div class="conc-note">0 err · 48.3 MiB</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="conc-row" data-arch="rust">
+        <div class="conc-name-col">
+          <div class="conc-title-line">
+            <span class="conc-dot" aria-hidden="true"></span>
+            <span class="conc-name">Rust / Tokio</span>
+          </div>
+          <div class="conc-sub">Stackless async · 5 threads</div>
+        </div>
+        <div class="conc-metrics">
+          <div class="conc-cell">
+            <span class="conc-cell-label">Live SSE</span>
+            <div class="conc-val">1,000 / 1,000</div>
+            <div class="conc-note">1.11s · 0 EOF</div>
+          </div>
+          <div class="conc-cell">
+            <span class="conc-cell-label">RSS</span>
+            <div class="conc-val">5.4 MiB</div>
+            <div class="conc-note">+5.0 KB / 500c</div>
+          </div>
+          <div class="conc-cell">
+            <span class="conc-cell-label">200 ms wait</span>
+            <div class="conc-val">2,073.6 req/s</div>
+            <div class="conc-note">0 err · 5.4 MiB</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="conc-row conc-row-hl" data-arch="blood-v42">
+        <div class="conc-name-col">
+          <div class="conc-title-line">
+            <span class="conc-dot" aria-hidden="true"></span>
+            <span class="conc-name">Blood v4.2</span>
+            <span class="conc-tag">prod :8081</span>
+          </div>
+          <div class="conc-sub">Zero-stack epoll · + 4 CF H2 tunnels · 0 added thr</div>
+        </div>
+        <div class="conc-metrics">
+          <div class="conc-cell">
+            <span class="conc-cell-label">Live SSE</span>
+            <div class="conc-val best">500 / 500</div>
+            <div class="conc-note">0.46s · 1.4 KB JSON</div>
+          </div>
+          <div class="conc-cell">
+            <span class="conc-cell-label">RSS</span>
+            <div class="conc-val best">4.41 → 5.45 MiB</div>
+            <div class="conc-note best">+2.14 KB / spec</div>
+          </div>
+          <div class="conc-cell">
+            <span class="conc-cell-label">prod /healthz</span>
+            <div class="conc-val best">5,789.8 req/s</div>
+            <div class="conc-note best">0.042 ms/req · 0 err</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="conc-footnote">
+      <span>At 500c <b>/api/wait?ms=50</b>: Myaku-ARM64 hit <b>2,207.1 req/s</b> with <b>327.4 ms p99</b> (best p99 vs Go 374.3 ms &amp; Rust 370.1 ms).</span>
+      <span>Native selftest: <b>10,000</b> stackful fibers in <b>20 ms</b> (500k/s) · <b>0</b> LSE insns.</span>
+    </div>
+  </div>
+</section>
+
+<section class="card section bento-block bento-specs">
+  <div class="card-head">
+    <div>
+      <h2 class="card-title">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 12h.01"/><path d="M10 12h.01"/><path d="M14 12h4"/></svg>
+        <span>Device specifications</span>
+      </h2>
+      <p class="card-note">The hardware carrying this page.</p>
+    </div>
+    <a class="button small has-icon-end" href="https://www.amazon.com/dp/B01DFKC2SO" rel="noreferrer">
+      <span>Amazon listing</span>
+      <svg class="external-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7"/><path d="M8 7h9v9"/></svg>
+    </a>
+  </div>
+  <div class="card-body spec-grid">
+    <div class="spec"><span>device</span><b>Echo Dot 2 · RS03QR · biscuit</b></div>
+    <div class="spec"><span>processor</span><b>MediaTek MT8163 · 4× Cortex-A53</b></div>
+    <div class="spec"><span>clock</span><b>1.5 GHz · undervolted aarch64</b></div>
+    <div class="spec"><span>memory</span><b>512 MiB RAM</b></div>
+    <div class="spec"><span>engine</span><b>Blood / Rust · static aarch64 musl</b></div>
+    <div class="spec"><span>sensors</span><b>TSL2584TSV lux · ARMv8 PMUv3</b></div>
+    <div class="spec"><span>watchdog</span><b>mtk-wdt · 31s hardware</b></div>
+    <div class="spec"><span>ring</span><b>IS31FL3236 · 12 RGB segments</b></div>
+    <div class="spec"><span>storage</span><b>eMMC · A/B TECHO5 rootfs slots</b></div>
+    <div class="spec"><span>network</span><b>5 GHz Wi-Fi · Cloudflare Tunnel</b></div>
+    <div class="spec"><span>kernel</span><b>Linux 7.0-rc6 · mainline aarch64</b></div>
+    <div class="spec"><span>teardown</span><b><a class="spec-link" href="https://www.ifixit.com/Device/Amazon_Echo_Dot_2nd_Generation" rel="noreferrer"><span>iFixit hardware guide</span><svg class="external-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7"/><path d="M8 7h9v9"/></svg></a></b></div>
+  </div>
+</section>
+
+<details class="card section bento-block bento-timeline" id="progress" data-expanded="true" open>
+  <summary>
+    <div class="summary-row">
+      <div>
+        <h2 class="card-title">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><line x1="3" y1="12" x2="9" y2="12"/><line x1="15" y1="12" x2="21" y2="12"/></svg>
+          <span>Migration methodology + optimization timeline</span>
+        </h2>
+        <p class="card-note">Progress report updated with major deployments.</p>
+      </div>
+      <span class="summary-side">
+        <span class="badge">39 milestones</span>
+        <svg class="chevron-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+      </span>
+    </div>
+  </summary>
+  <div class="details-collapse">
+    <div class="details-collapse-inner">
+      <div class="details-body">
+        <div class="timeline-wrap" id="timelineWrap" data-expanded="false">
+          <div class="timeline-preview">
+            <div class="timeline">
+              <div class="event done"><time>baseline</time><div><strong>Rooted Fire OS</strong><p>Amazon’s userspace carried the first server. It worked, but background middleware, memory pressure, and fragile access paths made performance noisy.</p></div></div>
+              <div class="event done"><time>migration</time><div><strong>Custom minimal Linux server image</strong><p>Cognition SWE-2.1 assembled, stripped, and optimized a TECHO5/Alpine-style Linux root filesystem. Fire OS middleware was removed while rollback assets were preserved.</p></div></div>
+              <div class="event done"><time>server</time><div><strong>Embedded Go telemetry server</strong><p>A static ARMv7 binary serves precompressed HTML, compact pulse JSON, visitor presence, crash telemetry, and direct I²C ring control with no runtime stack.</p></div></div>
+              <div class="event done"><time>network</time><div><strong>Cloudflare Tunnel over HTTP/2</strong><p>HTTP/2 beat QUIC/PQC on the weak ARM cores. Unix-socket origin proxying removed loopback TCP overhead, and the tunnel was consolidated to one process with four HA connections.</p></div></div>
+              <div class="event done"><time>edge</time><div><strong>Cloudflare absorbed the viral shell</strong><p>Cache rules now serve the HTML shell and public pulse from the edge, while visitor beacons, presence pings, and ring writes still exercise the Echo.</p></div></div>
+            </div>
+            <div class="timeline-fade" aria-hidden="true"></div>
+          </div>
+
+          <div class="timeline-drawer" id="timelineDrawer" aria-hidden="true">
+            <div class="timeline-drawer-inner">
+              <div class="timeline timeline-extra">
+                <div class="event done"><time>tunnel</time><div><strong>Custom optimized cloudflared</strong><p>Profiling exposed disabled debug logs being serialized anyway. A patched ARMv7 connector skips that work, lazily builds request log context, filters useless origin headers, and uses tuned GC settings.</p></div></div>
+                <div class="event done"><time>interface</time><div><strong>Compact control-room interface</strong><p>The dashboard was compressed, physical ring customization was expanded and later moved into a client-side popover, the progress report became embedded rather than lazy-loaded, and the glowing device visual was preserved.</p></div></div>
+                <div class="event done"><time>scaling</time><div><strong>Adaptive crowd throttling</strong><p>Pulse polling and presence pings back off automatically as the crowd grows. The first visit beacon returns the initial pulse, eliminating a bootstrap request, and deep process/storage telemetry is demand-aware instead of being scanned when nobody is watching. Ring retries became millisecond-accurate and pulse payloads were slimmed further.</p></div></div>
+                <div class="event done"><time>rejected</time><div><strong>h2c origin experiment</strong><p>Replacing HTTP/1.1-over-Unix-socket with h2c collapsed connections and was slower or noisier. It was benchmarked, rolled back, and is not part of the production path.</p></div></div>
+                <div class="event done"><time>aarch64</time><div><strong>ARMv8 silicon proof</strong><p>An exact-device postmarketOS-derived Linux 7.0-rc6 aarch64 kernel reached userspace. CPU features confirmed aes, pmull, sha1, and sha2 instructions that the old 32-bit ARMv7 kernel cannot expose.</p></div></div>
+                <div class="event done"><time>usb</time><div><strong>Live mainline debugging achieved</strong><p>The unmodified pmaports boot path proved the kernel and USB hardware. A patched diagnostic initramfs added SSH over USB-NCM, making connectivity bring-up inspectable instead of guesswork.</p></div></div>
+                <div class="event done"><time>wifi</time><div><strong>Mainline Wi-Fi brought up end-to-end</strong><p>CONSYS accepted both ROM patches, the MT6625L firmware downloaded, wlan0 associated, DHCP obtained a LAN address, and LAN plus Internet connectivity worked on the aarch64 kernel.</p></div></div>
+                <div class="event done"><time>arm64</time><div><strong>Native arm64 production services benchmarked</strong><p>Native arm64 echod and cloudflared served the public site through four tunnel connections. In controlled same-kernel tests they reached about 2.14k health requests per second versus about 1.63k for the optimized ARMv7 pair, a 31% improvement.</p></div></div>
+                <div class="event done"><time>boot</time><div><strong>Persistent mainline boot validated</strong><p>The Echo now boots the aarch64 path unattended: CONSYS firmware, Wi-Fi association, DHCP, clock restoration, USB rescue access, native arm64 echod, and four tunnel connections all come up automatically.</p></div></div>
+                <div class="event done"><time>ring</time><div><strong>Physical ring restored on mainline</strong><p>The upstream kernel exposes all thirty-six IS31FL3236A PWM channels. A direct userspace I²C writer now maps the vendor frame format onto those channels, preserving solid, spin, comet, chase, breathe, pulse, wave, aurora, and rainbow effects on the aarch64 system.</p></div></div>
+                <div class="event done"><time>boot</time><div><strong>No-buttons cold boot validated</strong><p>A true power-cycle without buttons returns to the mainline aarch64 system automatically. Wi-Fi, DHCP, native services, all four tunnel connections, public health, and the persisted comet ring state recover without fastboot or SSH intervention.</p></div></div>
+                <div class="event done"><time>fastpath</time><div><strong>Purpose-built Unix origin fast path</strong><p>cloudflared now uses a small keep-alive HTTP/1.1 Unix-socket client and echod uses a matching Unix-socket server. Header filtering, allocation reduction, no-op tracing elision, and cached status metrics cut connector cost from about 0.97 to roughly 0.71–0.76 CPU-ms/request and server cost to about 0.20, with best total cost around 0.91–0.95.</p></div></div>
+                <div class="event done"><time>buttons</time><div><strong>Physical volume buttons restored</strong><p>The mainline kernel delivered volume keys through gpio-keys, but aarch64 input events are 24 bytes rather than the ARMv7 16-byte format. The parser now understands both layouts, and physical button presses visibly change ring pattern and color again.</p></div></div>
+                <div class="event done"><time>systems</time><div><strong>Kernel/runtime tuning and batched ring writes</strong><p>The performance governor holds all cores at 1.3 GHz through bursts, sustained load stayed near 46°C, and GC tuning reduced collection frequency within safe memory headroom. The ring now writes all 36 PWM channels in one auto-incrementing I²C transaction, cutting ring interrupt rate about 18×. The connector also drains stale pooled sockets after origin restarts; a restart probe returned 20/20 public successes.</p></div></div>
+                <div class="event done"><time>fastunix</time><div><strong>Purpose-built aarch64 connector matured</strong><p>fastunix11/12 refined the Unix-socket transport, removed internal Date formatting and content sniffing, and established the final runtime split: cloudflared uses two Go worker threads and echod uses one. A controlled 60-second run reached about 2.85k public health requests per second with zero errors at roughly 0.66 CPU-ms/request.</p></div></div>
+                <div class="event done"><time>overclock</time><div><strong>Measured 1.5 GHz undervolted overclock</strong><p>Hardware evidence showed this is the 1.3 GHz MT8163V/B bin, so the project did not pretend 1.5 GHz was factory guaranteed. The first validated step was 1.4 GHz/1.350 V; normal-voltage 1.5 GHz throttled and was rejected. A reversible multi-OPP kernel now boots at the proven 1.4 GHz fallback, then raises the runtime ceiling only after userspace and networking start. The selected mild-undervolted 1.5 GHz/1.375 V step passed five minutes of four-core AES-GCM, SHA-256, and gzip correctness stress with zero mismatches while staying below the passive thermal threshold.</p></div></div>
+                <div class="event done"><time>wifi</time><div><strong>Network myths tested and rejected</strong><p>BBR, the fq root qdisc, receive Block-Ack changes, IRQ affinity moves, explicit antenna selection, and the stronger 2.4 GHz signal all lost to careful measurement or caused instability. Production remains on 5 GHz Wi-Fi with cubic. TCP retransmission under load was only about 0.003%, so loss is not the hidden bottleneck.</p></div></div>
+                <div class="event done"><time>direct</time><div><strong>Direct HTTPS tested without replacing the tunnel</strong><p>The Echo can terminate valid TLS directly for biscuit.ciphore.com on TCP 8443 while preserving the Unix socket and tunnel. Warm direct keep-alive tests were extremely cheap, but cold distributed requests moved TLS cost onto the Echo, so the hostname returned to Cloudflare rather than treating direct exposure as the production direction.</p></div></div>
+                <div class="event done"><time>now</time><div><strong>High-concurrency fastunix14 and custom-runtime validation</strong><p>The 384-client benchmark was found to be concurrency-limited, so testing moved to 768 controlled clients. fastunix13/14 removed hot-path header canonicalization and needless request-header mutation. The largest final win came from a custom Go runtime whose 16 KiB starting goroutine stacks eliminated per-request stack copying; the reverse-order standard-runtime comparison cost about 0.587 CPU-ms/request. A 60-second patched-runtime run held about 3.70k public health requests per second with zero errors at roughly 0.531 CPU-ms/request.</p></div></div>
+                <div class="event done"><time>memory</time><div><strong>Scheduler and garbage-collection folklore rejected</strong><p>Pinning cloudflared and echod to separate cores did not reduce CPU cost, so both were returned to the normal scheduler. Aggressive GOGC=800 exhausted memory and the connector was OOM-killed under load; intermediate GOGC/memory-limit combinations were stable but inconsistent and not worth the extra pressure. Production remains unpinned with the simpler validated GOGC=300 and GOMAXPROCS split.</p></div></div>
+                <div class="event done"><time>resilience</time><div><strong>Worst-case flood made recoverable</strong><p>Open-loop testing attempted 5k, 10k, then 15k health requests per second. Unlimited tunnel streams let cloudflared balloon to 239MiB and die; the hardened connector now caps edge concurrency at 512 streams per HA connection. It survived the same sequence without an OOM, and normal responses returned in about 12 seconds. A lightweight supervisor now restarts either public-service daemon after a crash.</p></div></div>
+                <div class="event done"><time>crowds</time><div><strong>Visitor heartbeat cost stays flat as the crowd grows</strong><p>On this Dot, a presence update with 25,000 active identities took 2.55 ms when every ping checked every visitor for expiry. Moving that check to the dashboard count reduced the update to about 6 µs in an isolated benchmark. Ring controls keep the latest pending change and retry a busy ring once.</p></div></div>
+                <div class="event done"><time>transport</time><div><strong>Mixed requests tested over USB</strong><p>A private HTTP/2 client on the USB link sent the same mix of visits, heartbeats, telemetry reads and simulated ring writes to two builds. The integrated connector was then validated through the real managed tunnel. Public fixed-rate tests used about 37-38% less service CPU per request, mixed traffic passed without errors, direct LAN access was preserved, recovery was supervised, and the fused process became the production architecture.</p></div></div>
+                <div class="event done"><time>soak</time><div><strong>Thirty-minute public mixed soak passed</strong><p>The fused production server answered 1,170,001 mixed requests in exactly 30 minutes with zero errors at 650 responses per second. Memory plateaued rather than leaking, temperatures stayed near 50°C, and follow-up allocator work reduced request allocation churn by about 16%.</p></div></div>
+                <div class="event done"><time>capacity</time><div><strong>Measure capacity, not just efficiency</strong><p>Benchmarking moved past tuning the Go runtime toward finding the true ceiling on this silicon — which motivated clean-room native rewrites and apples-to-apples shootout testing.</p></div></div>
+                <div class="event done"><time>protocol</time><div><strong>Clean-room Cloudflare HTTP/2 + Cap’n Proto protocol</strong><p>Implemented the Cloudflare Tunnel wire protocol from scratch with zero codegen, role-inverted HTTP/2 stream handling, and RawStdBase64 header framing — retiring the 24.9 MiB Go connector.</p></div></div>
+                <div class="event done"><time>rust</time><div><strong>Clean-room Rust engine</strong><p>A 3.3 MiB static aarch64 musl binary (tokio + rustls/ring + h2) hit 709 MiB/s ARMv8 AES-GCM (202× vs ARMv7), ran a zero-spawn inline fast path, and peaked at 5,643 req/s at 0.115–0.128 CPU-ms/req.</p></div></div>
+                <div class="event done"><time>blood</time><div><strong>Clean-room pure-Blood v0.0.26 engine</strong><p>Built purely in Blood with 0 C, 0 Go, and 0 GC as a 2.1 MiB static musl binary. Sans-I/O coalesced TLS cut peak RSS to 3.6 MiB, cost 65.8 µs/req, and held 5,257 req/s with zero errors.</p></div></div>
+                <div class="event done"><time>shootout</time><div><strong>12-run reverse-order 3-way shootout + io_uring A/B</strong><p>An A-B-C-C-B-A public shootout compared patched Go, Rust, and Blood on identical hardware and 5 GHz Wi-Fi. Paired testing confirmed coalesced epoll matched or beat io_uring multishot pbuf on 4 persistent HA sockets.</p></div></div>
+                <div class="event done"><time>silicon</time><div><strong>Live silicon telemetry and hardware watchdog</strong><p>Added live Cortex-A53 hardware PMUv3 counters via perf_event_open, IDME-calibrated TSL2584TSV room lux with ring self-illumination subtraction, and opt-in mtk-wdt 31s hardware watchdog protection.</p></div></div>
+                <div class="event done"><time>pgo+hpack</time><div><strong>Primed Cloudflare HPACK dynamic table + zero-alloc RX/TX + Hardware PGO</strong><p>Catching Cloudflare origintunneld’s end_stream=false header quirk unlocked primed HPACK dynamic-table responses, slashing TX wire bytes 2.96× (252→85 B/req). Combined with Full-LTO and Cortex-A53 Hardware PGO, Blood v4.1 swept the 18-run A-B-C-C-B-A shootout at 5,842 req/s peak (5,669 avg), 0.042 ms CPU/req, 30.0k cycles/req, and 3.3 MiB RSS, then passed a 3-min 1,000 req/s public soak (180,000/180,000 OK, 7.5% total CPU, 49.1 °C).</p></div></div>
+                <div class="event done"><time>ceiling</time><div><strong>Wi-Fi airtime wall proven, 5 more tweaks rejected, open-sourced</strong><p>Stepped mixed load reached 3,449 ok/s (0 err) at 18.8% CPU and 51.0 °C, proving MT6625L 5 GHz Wi-Fi/SDIO airtime (~1.7–2.0 MiB/s) is the physical wall while 80% of the CPU sits idle. Tested and rejected RPS, 8 HA conns, 15 KiB coalescing, TCP_QUICKACK, and SO_BUSY_POLL. Open-sourced at github.com/Ciphore/biscuit.</p></div></div>
+                <div class="event done"><time>sse+v4.2</time><div><strong>Blood v4.2 zero-stack HTTP/2 + LAN SSE broadcast reactor</strong><p>Added eventfd-backed (&lt;50 µs wakeup) live SSE broadcasting (/api/live) and a single loopback bridge to biscuit-llm-arm64 (/api/ai/stream) with zero stack allocation per spectator. On 500 live 1.4 KB Pulse streams, RSS grew only 4.41→5.45 MiB (+2.14 KB/spectator, 0 extra OS threads, 2,500/2,500 events). Public /healthz parity held 5,789.8 req/s (71,501/71,501 OK, 0.0421 CPU-ms/req, 79.1 B/req TX, 45.9 °C max SoC) with Full-LTO and zero PGO regression.</p></div></div>
+                <div class="event current"><time>myaku</time><div><strong>World-first Myaku-ARM64 port + 5-way concurrency shootout</strong><p>Ported NathanFlurry/myaku (stackful M:N work-stealing fibers) from Linux x86-64 to Cortex-A53 static musl (164 B AAPCS64 switch, tpidr_el0 TLS reload, 16 B epoll_event, SYS_PREADV2/PWRITEV2, and widening fiber_id from 35-bit to 36-bit pages for ARM64 48-bit VAs). Native Echo Dot selftest passed 6/6 (10,000 fibers in 20 ms, 0 TLS/FP faults). At 1,000 clients, Myaku-ARM64 delivered 1,000/1,000 SSE in 13.5 MiB (vs Go 32.7 MiB and Stock Blood stalling at 251/1,000) and 1,910.4 req/s on 200 ms waits in 19.1 MiB (2.5× less RAM than Go’s 48.3 MiB, 2.12× faster than Stock Blood’s 901.6 req/s with 749 errors).</p></div></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="timeline-footer">
+            <span class="timeline-count" id="timelineCount">Showing 5 of 39 milestones</span>
+            <button class="button small has-icon-end" type="button" id="timelineToggle" aria-expanded="false" aria-controls="timelineDrawer">
+              <span id="timelineToggleLabel">Show 34 more</span>
+              <svg class="icon icon-xs timeline-toggle-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</details>
+
+<footer class="footer">
+  <div class="footer-main">
+    <span>Live data first; everything else is evidence. Visitor counters ignore obvious synthetic load-test clients.</span>
+    <span class="footer-links">
+      <a href="/ai">Biscuit AI</a>
+      <span class="footer-sep" aria-hidden="true">·</span>
+      <a href="https://biscuit.ciphore.com/">biscuit.ciphore.com</a>
+      <span class="footer-sep" aria-hidden="true">·</span>
+      <a href="https://github.com/Ciphore/biscuit" target="_blank" rel="noopener noreferrer">github.com/Ciphore/biscuit</a>
+    </span>
+  </div>
+  <div class="operator-row operator-only" hidden>
+    <button class="button small danger" id="clearVisitorsButton" type="button">Clear visitors</button>
+    <button class="button small danger" id="restartButton" type="button">Restart server</button>
+    <button class="button small danger" id="rebootButton" type="button">Reboot Echo</button>
+    <button class="button small" id="ringOffButton" type="button">Ring off</button>
+  </div>
+</footer>
+</main>
+<div class="ring-backdrop" id="ringBackdrop" hidden></div>
+
+<script>
+const $=id=>document.getElementById(id),shareUrl="https://biscuit.ciphore.com/",cpuHistory=[],rxHistory=[],txHistory=[],maxHistory=72;
+let firstRender=true,bootstrapped=false,pulseDelay=3000,pingDelay=28000,pulseTimer,fullTimer,pingTimer,operatorToken=localStorage.getItem("echoSiteOperatorToken")||"",ring={color:"#ff0000",secondaryColor:"#ff6a00",pattern:"comet",brightness:100,speed:1,direction:"clockwise"},ringTimer,ringInFlight=false,pendingRing=null,ringRetryAfter=0,ringCloseTimer=null,ringPanelOpen=false;
+const esc=v=>String(v??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const fmtNumber=v=>new Intl.NumberFormat().format(Number(v)||0);
+const fmtKB=k=>{k=Number(k)||0;return k>=1048576?(k/1048576).toFixed(1)+" GiB":k>=1024?(k/1024).toFixed(1)+" MiB":k+" KiB"};
+const fmtBytes=b=>fmtKB((Number(b)||0)/1024);
+const fmtRate=v=>{v=Number(v)||0;return v>=1048576?(v/1048576).toFixed(1)+" MB/s":v>=1024?(v/1024).toFixed(1)+" KB/s":v.toFixed(0)+" B/s"};
+const fmtRps=v=>Number(v||0).toFixed(v>=100?0:v>=10?1:2);
+const pct=v=>(Number(v)||0).toFixed(0)+"%";
+const clamp=(v,lo,hi)=>Math.max(lo,Math.min(hi,v));
+const validTime=v=>{const d=new Date(v);return Number.isNaN(+d)?null:d};
+const fmtTime=v=>{const d=validTime(v);return d?d.toLocaleTimeString([],{hour:"2-digit",minute:"2-digit",second:"2-digit"}):"--"};
+const fmtUptime=s=>{s=Math.max(0,Number(s)||0);const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return d?`${d}d ${h}h`:h?`${h}h ${m}m`:`${m}m ${Math.floor(s%60)}s`};
+const validHex=c=>/^#[0-9a-f]{6}$/i.test(c||"");
+const setText=(id,text)=>{const el=$(id);if(el&&el.textContent!==text)el.textContent=text};
+const reducedMotion=()=>matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+function toast(message){
+  let el=document.querySelector(".toast");
+  if(!el){el=document.createElement("div");el.className="toast";document.body.appendChild(el)}
+  el.textContent=message;
+  el.classList.add("show");
+  clearTimeout(el.timer);
+  el.timer=setTimeout(()=>el.classList.remove("show"),2400);
+}
+
+async function jsonFetch(path,options={}){
+  const response=await fetch(path,{cache:"no-store",...options});
+  let body=null;
+  try{body=await response.json()}catch{}
+  if(!response.ok){
+    const error=new Error(body?.error||`HTTP ${response.status}`);
+    error.status=response.status;
+    error.body=body;
+    throw error;
+  }
+  return body;
+}
+
+function drawChart(canvas,seriesList){
+  if(!canvas)return;
+  const ctx=canvas.getContext("2d"),dpr=window.devicePixelRatio||1,rect=canvas.getBoundingClientRect();
+  const width=Math.max(1,Math.floor(rect.width*dpr)),height=Math.max(1,Math.floor(rect.height*dpr));
+  if(canvas.width!==width||canvas.height!==height){canvas.width=width;canvas.height=height}
+  ctx.clearRect(0,0,width,height);
+  ctx.strokeStyle="rgba(255,255,255,.065)";
+  ctx.lineWidth=1;
+  for(let i=1;i<4;i++){
+    const y=Math.round(height*i/4)+.5;
+    ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(width,y);ctx.stroke();
+  }
+  const maxValue=Math.max(1,...seriesList.flatMap(s=>s.values));
+  const padY=6*dpr;
+  for(const series of seriesList){
+    const values=series.values;
+    if(values.length<2)continue;
+    const pts=values.map((v,i)=>({
+      x:width*i/(values.length-1),
+      y:height-padY-clamp(v/maxValue,0,1)*(height-padY*2)
+    }));
+    const grad=ctx.createLinearGradient(0,0,0,height);
+    grad.addColorStop(0,series.fill||"rgba(255,255,255,.12)");
+    grad.addColorStop(1,"rgba(0,0,0,0)");
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x,height);
+    pts.forEach(p=>ctx.lineTo(p.x,p.y));
+    ctx.lineTo(pts[pts.length-1].x,height);
+    ctx.closePath();
+    ctx.fillStyle=grad;
+    ctx.fill();
+
+    ctx.beginPath();
+    pts.forEach((p,i)=>i?ctx.lineTo(p.x,p.y):ctx.moveTo(p.x,p.y));
+    ctx.strokeStyle=series.color;
+    ctx.lineWidth=2*dpr;
+    ctx.lineJoin="round";
+    ctx.lineCap="round";
+    ctx.stroke();
+
+    const last=pts[pts.length-1];
+    ctx.beginPath();
+    ctx.arc(last.x-2*dpr,last.y,2.8*dpr,0,Math.PI*2);
+    ctx.fillStyle=series.color;
+    ctx.fill();
+  }
+}
+
+function crashText(runtime){
+  if(!runtime||!runtime.crashCount||Number(runtime.secondsSinceLastCrash)<0)return"never";
+  return fmtUptime(runtime.secondsSinceLastCrash)+" ago";
+}
+
+function setRangeFill(input){
+  if(!input)return;
+  const min=Number(input.min)||0,max=Number(input.max)||100,val=Number(input.value)||0;
+  input.style.setProperty("--pct",clamp((val-min)/(max-min)*100,0,100)+"%");
+}
+
+function renderRing(state){
+  if(!state)return;
+  ring={
+    ...ring,
+    ...state,
+    color:validHex(state.color)?state.color.toLowerCase():ring.color,
+    secondaryColor:validHex(state.secondaryColor)?state.secondaryColor.toLowerCase():ring.secondaryColor,
+    pattern:state.pattern||ring.pattern,
+    brightness:Number(state.brightness)||100,
+    speed:Number(state.speed)||1,
+    direction:state.direction||"clockwise"
+  };
+  const rootStyle=document.documentElement.style;
+  rootStyle.setProperty("--ring-color",ring.color);
+  rootStyle.setProperty("--ring-secondary",ring.secondaryColor);
+  rootStyle.setProperty("--ring-brightness",clamp(ring.brightness/100,.15,1).toFixed(2));
+  rootStyle.setProperty("--ring-duration",(2.2/clamp(ring.speed,.35,3)).toFixed(2)+"s");
+
+  const toggle=$("ringToggle");
+  if(toggle){
+    toggle.dataset.ringPattern=ring.pattern;
+    toggle.dataset.ringDirection=ring.direction;
+  }
+  const pFill=$("primaryPickerFill"),sFill=$("secondaryPickerFill");
+  if(pFill)pFill.style.setProperty("--picker-color",ring.color);
+  if(sFill)sFill.style.setProperty("--picker-color",ring.secondaryColor);
+
+  if(document.activeElement!==$("ringColorInput"))$("ringColorInput").value=ring.color;
+  if(document.activeElement!==$("ringSecondaryInput"))$("ringSecondaryInput").value=ring.secondaryColor;
+  if(document.activeElement!==$("brightnessInput"))$("brightnessInput").value=ring.brightness;
+  if(document.activeElement!==$("speedInput"))$("speedInput").value=ring.speed;
+  setRangeFill($("brightnessInput"));
+  setRangeFill($("speedInput"));
+
+  setText("brightnessOut",Math.round(ring.brightness)+"%");
+  setText("speedOut",Number(ring.speed).toFixed(2).replace(/0$/,"")+"×");
+  document.querySelectorAll("#ringControlsPanel [data-color]").forEach(b=>b.classList.toggle("active",b.dataset.color.toLowerCase()===ring.color));
+  document.querySelectorAll("#ringControlsPanel [data-secondary]").forEach(b=>b.classList.toggle("active",b.dataset.secondary.toLowerCase()===ring.secondaryColor));
+  document.querySelectorAll("#ringControlsPanel [data-pattern]").forEach(b=>b.classList.toggle("active",b.dataset.pattern===ring.pattern));
+  document.querySelectorAll("#ringControlsPanel [data-direction]").forEach(b=>b.classList.toggle("active",b.dataset.direction===ring.direction));
+  setText("ringMode",`${ring.pattern} · ${Math.round(ring.brightness)}%`);
+  const when=validTime(ring.updatedAt)?fmtTime(ring.updatedAt):"--";
+  setText("ringStatus",ring.supported===false?"Ring hardware unavailable.":`${ring.color} · ${ring.pattern} · ${ring.direction} · change #${ring.changes||0} · ${when}`);
+}
+
+function scheduleRingSend(delay){
+  clearTimeout(ringTimer);
+  ringTimer=setTimeout(sendRingUpdate,Math.max(delay,ringRetryAfter-Date.now()));
+}
+function queueRingUpdate(delay=260){
+  pendingRing={body:JSON.stringify(ring),retries:0};
+  scheduleRingSend(delay);
+}
+async function sendRingUpdate(){
+  ringTimer=null;
+  if(ringInFlight||!pendingRing)return;
+  const command=pendingRing;
+  pendingRing=null;
+  ringInFlight=true;
+  try{
+    const state=await jsonFetch("/api/ring",{method:"POST",headers:{"Content-Type":"application/json"},body:command.body});
+    if(!pendingRing)renderRing(state);
+  }catch(error){
+    if(error.status===429){
+      const wait=error.body?.retryAfterMilliseconds??(error.body?.retryAfterSeconds??1)*1000;
+      ringRetryAfter=Date.now()+Math.max(1,Number(wait)||1)+Math.random()*100;
+      if(!pendingRing&&command.retries===0){command.retries++;pendingRing=command}
+      else if(!pendingRing)toast("The ring is busy. Try your change again.");
+    }else toast(`Ring update failed: ${error.message}`);
+  }finally{
+    ringInFlight=false;
+    if(pendingRing&&(!ringTimer||ringRetryAfter>Date.now()))scheduleRingSend(0);
+  }
+}
+
+function zoneTemp(zones,names,fallback){const list=zones||[];return list.find(t=>names.includes(t.type))||(fallback?list[0]:null)||{}}
+function fmtCompactTemp(zone){const c=Number(zone.celsius);return Number.isFinite(c)?Math.round(c)+"°":"--"}
+function heatClass(id,celsius){const el=$(id);if(el){el.classList.toggle("hot",celsius>=45&&celsius<55);el.classList.toggle("critical",celsius>=55)}}
+
+function setLiveBadge(stateText,mode){
+  setText("liveStatus",stateText);
+  const badge=$("statusBadge");
+  if(!badge)return;
+  badge.classList.toggle("hot",mode==="hot");
+  badge.classList.toggle("offline",mode==="offline");
+}
+
+function engineDisplayName(name){
+  const n=String(name||"").toLowerCase();
+  return n==="blood"?"Blood":n==="rust"?"Rust":n==="go"?"Go":name?n.charAt(0).toUpperCase()+n.slice(1):"";
+}
+function fmtLux(v){const n=Math.max(0,Number(v)||0);return(n>=10?Math.round(n):n.toFixed(1).replace(/\.0$/,""))+" lx"}
+function fmtRaw(v){const n=Number(v);return Number.isFinite(n)?(Number.isInteger(n)?String(n):n.toFixed(1)):"--"}
+function renderEnginePill(eng){
+  const pill=$("enginePill");
+  if(!pill)return;
+  if(!eng||!eng.name){pill.hidden=true;return}
+  const label=engineDisplayName(eng.name);
+  const parts=[eng.version?`${label} ${eng.version}`:label];
+  const binB=Number(eng.binaryBytes||0);
+  if(binB>0)parts.push(`${(binB/1048576).toFixed(1)} MiB`);
+  const rssK=Number(eng.rssKB||0);
+  if(rssK>0)parts.push(`${(rssK/1024).toFixed(1)} MiB RSS`);
+  if(eng.gc===false)parts.push("0 GC");
+  else if(eng.gc===true)parts.push("GC");
+  pill.dataset.engine=String(eng.name).toLowerCase();
+  setText("enginePillText",parts.join(" · "));
+  pill.hidden=false;
+}
+function renderShootoutActive(eng){
+  const key=String(eng?.name||"").toLowerCase();
+  const badge=$("shootoutLiveBadge");
+  let matched=false;
+  document.querySelectorAll(".shootout-row[data-engine]").forEach(row=>{
+    const hit=Boolean(key&&row.dataset.engine===key);
+    row.classList.toggle("is-active",hit);
+    if(hit)matched=true;
+  });
+  if(badge){
+    badge.hidden=!matched;
+    if(matched)setText("shootoutLiveBadge",`Live: ${engineDisplayName(key)}`);
+  }
+}
+function renderSiliconRows(id,rows){
+  const el=$(id);
+  if(!el)return;
+  const html=rows.map(([k,v])=>`<div class="metric-line"><span>${esc(k)}</span><b>${esc(v)}</b></div>`).join("");
+  if(el.innerHTML!==html)el.innerHTML=html;
+}
+function renderSilicon(data){
+  const sec=$("siliconSection"),idGrid=$("identityStorageGrid");
+  if(!sec)return;
+  const eng=data.engine,pmu=data.pmu,amb=data.ambient,wd=data.watchdog;
+  const hasAny=Boolean(eng||pmu||amb||wd);
+  sec.hidden=!hasAny;
+  if(idGrid)idGrid.classList.toggle("silicon-divider",hasAny);
+  if(!hasAny)return;
+  setText("siliconEngineTag",eng?.transport||"runtime");
+  const eRows=[];
+  if(eng?.name)eRows.push(["engine",eng.version?`${engineDisplayName(eng.name)} ${eng.version}`:engineDisplayName(eng.name)]);
+  if(Number(eng?.binaryBytes)>0)eRows.push(["binary",(Number(eng.binaryBytes)/1048576).toFixed(1)+" MiB"]);
+  if(Number(eng?.rssKB)>0)eRows.push(["live RSS",(Number(eng.rssKB)/1024).toFixed(1)+" MiB"]);
+  if(eng?.haConnections!=null)eRows.push(["HA tunnels",String(eng.haConnections)]);
+  if(eng?.gc!=null)eRows.push(["GC",eng.gc?"active":"none"]);
+  if(eng?.ioUring!=null)eRows.push(["io_uring",eng.ioUring?"enabled":"off (epoll)"]);
+  if(wd)eRows.push(["watchdog",`mtk-wdt ${wd.timeoutSec||31}s · ${wd.enabled?"active":"standby"}`]);
+  renderSiliconRows("siliconEngineList",eRows.length?eRows:[["status","unavailable"]]);
+
+  const pRows=pmu?.supported?[
+    ["IPC",Number(pmu.ipc||0).toFixed(2)+" insn/cyc"],
+    ["cycles/req",fmtNumber(Math.round(Number(pmu.cyclesPerReq||0)))],
+    ["cache misses",fmtNumber(pmu.cacheMisses)],
+    ["branch misses",fmtNumber(pmu.branchMisses)]
+  ]:[["status","unavailable"]];
+  renderSiliconRows("siliconPmuList",pRows);
+
+  const aRows=amb?.supported?[
+    ["room lux",fmtLux(amb.lux)+(amb.ringCompensated?" (ring-compensated)":"")],
+    ["raw CH0",fmtRaw(amb.rawCh0)],
+    ["raw CH1",fmtRaw(amb.rawCh1)]
+  ]:[["status","unavailable"]];
+  renderSiliconRows("siliconAmbientList",aRows);
+}
+
+function renderLive(data){
+  const cpu=data.cpu||{},mem=data.memory||{},net=data.network||{},visitors=data.visitors||{},runtime=data.runtime||{},http=data.http||{},amb=data.ambient||{};
+  const cpuPct=Number(cpu.overallPercent||0),memPct=Number(mem.usedPercent||0);
+  const cpuTemp=zoneTemp(data.thermal,["mtktscpu","cpu-thermal"],true),gpuTemp=zoneTemp(data.thermal,["gpu-thermal"]),socTemp=zoneTemp(data.thermal,["soc-thermal"]);
+  const storage=(data.storage||[]).find(m=>m.path==="/data")||(data.storage||[])[0]||{};
+  const active=Number(visitors.activeVisitors||0),rx=Number(net.rxBytesSec||0),tx=Number(net.txBytesSec||0),rps=Number(http.requestsPerSecond||0);
+  pulseDelay=active>=500?15000:active>=100?10000:active>=25?6000:3000;
+  pingDelay=active>=500?60000:active>=100?45000:active>=25?35000:28000;
+  setText("deviceActive",fmtNumber(active));
+  setText("cpuThermalSummary",fmtCompactTemp(cpuTemp));
+  setText("gpuThermalSummary",fmtCompactTemp(gpuTemp));
+  setText("socThermalSummary",fmtCompactTemp(socTemp));
+  heatClass("cpuThermalSummary",Number(cpuTemp.celsius)||0);
+  heatClass("gpuThermalSummary",Number(gpuTemp.celsius)||0);
+  heatClass("socThermalSummary",Number(socTemp.celsius)||0);
+  const luxWrap=$("luxSummaryWrap");
+  if(luxWrap){
+    luxWrap.hidden=!amb.supported;
+    if(amb.supported)setText("luxSummary",fmtLux(amb.lux));
+  }
+  setText("storageSummaryLabel",(storage.path||"data").replace(/^\//,"")||"root");
+  setText("storageSummary",Number.isFinite(Number(storage.usePercent))?Math.round(Number(storage.usePercent))+"%":"--");
+  renderEnginePill(data.engine);
+  renderShootoutActive(data.engine);
+  if($("deepTelemetry")?.open)renderSilicon(data);
+  setText("peakActive",fmtNumber(runtime.peakActiveVisitors));
+  setText("peakActiveNote",validTime(runtime.peakActiveVisitorsAt)?"at "+fmtTime(runtime.peakActiveVisitorsAt):"waiting");
+  setText("rpsNow",fmtRps(rps));
+  setText("rpsNote",`peak ${fmtRps(runtime.peakRequestsPerSecond)}/s`);
+  setText("crashTime",crashText(runtime));
+  setText("crashNote",runtime.crashCount?`${fmtNumber(runtime.crashCount)} crash${runtime.crashCount===1?"":"es"}`:runtime.serverStarts===1?"1 server start":`${fmtNumber(runtime.serverStarts)} server starts`);
+  setText("visitTotal",fmtNumber(visitors.totalVisits));
+  setText("uniqueNote",`${fmtNumber(visitors.uniqueVisitors)} unique visitors`);
+  setText("speakerLoad",pct(cpuPct));
+  setText("cpuBadge",`${cpu.cores||4} cores @ ${fmtGHz(cpu.maxFrequencyMHz||1500)} GHz`);
+  renderCores(cpu);
+  $("memFill").style.width=clamp(memPct,0,100)+"%";
+  setText("memPct",pct(memPct));
+  setText("memTotalBytes",fmtKB(mem.totalKB));
+  setText("memAvail",fmtKB(mem.availableKB));
+  setText("netRx",fmtRate(rx));
+  setText("netTx",fmtRate(tx));
+  setText("clock",fmtTime(data.timestamp));
+  if(!pendingRing&&!ringInFlight)renderRing(data.ring);
+  cpuHistory.push(cpuPct);if(cpuHistory.length>maxHistory)cpuHistory.shift();
+  rxHistory.push(rx);if(rxHistory.length>maxHistory)rxHistory.shift();
+  txHistory.push(tx);if(txHistory.length>maxHistory)txHistory.shift();
+  drawChart($("cpuChart"),[{values:cpuHistory.map(v=>v/100),color:"#22c55e",fill:"rgba(34,197,94,.2)"}]);
+  drawChart($("netChart"),[
+    {values:rxHistory,color:"#38bdf8",fill:"rgba(56,189,248,.16)"},
+    {values:txHistory,color:"#f59e0b",fill:"rgba(245,158,11,.13)"}
+  ]);
+  const hot=active>=10||rps>=20;
+  setLiveBadge(hot?"carrying crowd":"online",hot?"hot":"live");
+  firstRender=false;
+}
+
+function fmtGHz(mhz){return(Number(mhz||0)/1000).toFixed(1).replace(/\.0$/,"")}
+function renderCores(cpu){
+  const values=cpu.perCorePercent||[],freqs=cpu.frequenciesMHz||[];
+  if(!$("coreBars").children.length){
+    $("coreBars").innerHTML=values.map((_,i)=>`<div class="bar-row"><span id="coreLabel${i}">cpu${i}</span><div class="track"><div class="fill" id="coreFill${i}"></div></div><b id="corePct${i}">--</b></div>`).join("");
+  }
+  values.forEach((v,i)=>{
+    setText(`coreLabel${i}`,`cpu${i} · ${fmtGHz(freqs[i])}GHz`);
+    const fill=$(`coreFill${i}`);
+    if(fill)fill.style.width=clamp(v,0,100)+"%";
+    setText(`corePct${i}`,pct(v));
+  });
+}
+
+function renderFull(data){
+  renderLive(data);
+  renderSilicon(data);
+  $("storageBars").innerHTML=(data.storage||[]).map(m=>`<div class="bar-row"><span>${esc(m.path)}</span><div class="track"><div class="fill" style="width:${clamp(m.usePercent,0,100)}%"></div></div><b>${pct(m.usePercent)}</b></div><div class="metric-line"><span>${fmtBytes(m.usedBytes)} used</span><b>${esc(m.fsType||"")}</b></div>`).join("");
+  const d=data.device||{};
+  const rows=[["machine",d.deviceClass||"Echo Dot 2"],["kernel",d.kernel||"--"],["abi",d.abi||"--"],["boot slot",d.bootSlot||"--"],["system uptime",fmtUptime(data.uptimeSeconds)],["server uptime",fmtUptime(data.serverUptimeSeconds)]];
+  $("identityList").innerHTML=rows.map(([k,v])=>`<div class="metric-line"><span>${esc(k)}</span><b>${esc(v)}</b></div>`).join("");
+}
+
+async function pulseTick(){if(document.hidden)return;try{renderLive(await jsonFetch("/api/pulse-public"))}catch{setLiveBadge("offline","offline")}}
+async function fullTick(){if(document.hidden||!$("deepTelemetry")?.open)return;try{renderFull(await jsonFetch("/api/stats"))}catch{if(!bootstrapped)setLiveBadge("offline","offline")}}
+
+function setOperatorUnlocked(unlocked){
+  document.querySelectorAll(".operator-only").forEach(el=>el.hidden=!unlocked);
+  setText("operatorLabel",unlocked?"Lock":"Operator");
+  $("operatorButton").classList.toggle("unlocked",unlocked);
+}
+async function verifyOperator(){
+  if(!operatorToken)return false;
+  try{
+    await jsonFetch("/api/operator/ping",{method:"POST",headers:{Authorization:`Bearer ${operatorToken}`}});
+    setOperatorUnlocked(true);
+    return true;
+  }catch(error){
+    if(error.status===401){operatorToken="";localStorage.removeItem("echoSiteOperatorToken");setOperatorUnlocked(false)}
+    return false;
+  }
+}
+async function operatorAction(action,confirmMessage){
+  if(confirmMessage&&!confirm(confirmMessage))return;
+  try{
+    await jsonFetch(`/api/operator/${action}`,{method:"POST",headers:{Authorization:`Bearer ${operatorToken}`}});
+    toast(`${action} requested`);
+    if(action==="clear-visitors"||action==="ring-off")fullTick();
+  }catch(error){
+    if(error.status===401){setOperatorUnlocked(false);operatorToken="";localStorage.removeItem("echoSiteOperatorToken");toast("Operator token rejected")}
+    else toast(`${action} failed: ${error.message}`);
+  }
+}
+
+async function copyText(text){
+  if(navigator.clipboard&&window.isSecureContext){await navigator.clipboard.writeText(text);return true}
+  const area=document.createElement("textarea");
+  area.value=text;area.style.position="fixed";area.style.opacity="0";
+  document.body.appendChild(area);area.select();
+  const ok=document.execCommand("copy");
+  area.remove();
+  return ok;
+}
+async function shareSite(){
+  const text="This website is being served by a hacked 2016 Echo Dot. Join the stress test:";
+  if(navigator.share){
+    try{await navigator.share({title:"This server is an Echo Dot",text,url:shareUrl});toast("Share sheet opened");return}
+    catch(error){if(error?.name==="AbortError")return}
+  }
+  if(await copyText(shareUrl))toast("Link copied — send it to everyone");
+  else toast(shareUrl);
+}
+
+$("shareButton").addEventListener("click",shareSite);
+$("shareButton2").addEventListener("click",shareSite);
+$("operatorButton").addEventListener("click",async()=>{
+  if(operatorToken&&!$("restartButton").hidden){
+    if(confirm("Forget the operator token on this browser?")){operatorToken="";localStorage.removeItem("echoSiteOperatorToken");setOperatorUnlocked(false)}
+    return;
+  }
+  const entered=prompt("Operator token");
+  if(!entered)return;
+  operatorToken=entered.trim();
+  localStorage.setItem("echoSiteOperatorToken",operatorToken);
+  if(await verifyOperator())toast("Operator controls unlocked");
+  else toast("Operator token rejected");
+});
+$("clearVisitorsButton").addEventListener("click",()=>operatorAction("clear-visitors","Clear all visitor counters?"));
+$("restartButton").addEventListener("click",()=>operatorAction("restart","Restart the echo-site server process?"));
+$("rebootButton").addEventListener("click",()=>operatorAction("reboot","Reboot the entire Echo Dot?"));
+$("ringOffButton").addEventListener("click",()=>operatorAction("ring-off"));
+
+/* Deterministic interruptible Ring Controls Popover / Mobile Bottom Sheet */
+const ringSheetQuery=matchMedia("(max-width: 768px)");
+const isMobileRingSheet=()=>ringSheetQuery.matches;
+const syncRingSheetScroll=()=>{
+  document.body.classList.toggle("ring-sheet-open",ringPanelOpen&&isMobileRingSheet());
+};
+const setRingControlsOpen=open=>{
+  const next=Boolean(open);
+  const panel=$("ringControlsPanel"),toggle=$("ringToggle"),card=$("deviceCard"),backdrop=$("ringBackdrop");
+  clearTimeout(ringCloseTimer);
+  ringCloseTimer=null;
+  ringPanelOpen=next;
+  toggle.setAttribute("aria-expanded",String(next));
+  toggle.setAttribute("aria-label",next?"Hide physical light ring controls":"Customize physical light ring");
+  if(card)card.classList.toggle("panel-open",next);
+  if(next){
+    const useSheet=isMobileRingSheet();
+    panel.hidden=false;
+    if(backdrop){
+      backdrop.hidden=!useSheet;
+      if(useSheet){
+        backdrop.classList.remove("is-open");
+        void backdrop.offsetWidth;
+        backdrop.classList.add("is-open");
+      }
+    }
+    syncRingSheetScroll();
+    panel.classList.remove("is-open");
+    void panel.offsetWidth;
+    panel.classList.add("is-open");
+    document.addEventListener("click",closeRingControlsOutside);
+    document.addEventListener("keydown",closeRingControlsOnEscape);
+  }else{
+    panel.classList.remove("is-open");
+    if(backdrop)backdrop.classList.remove("is-open");
+    syncRingSheetScroll();
+    document.removeEventListener("click",closeRingControlsOutside);
+    document.removeEventListener("keydown",closeRingControlsOnEscape);
+    if(reducedMotion()){
+      panel.hidden=true;
+      if(backdrop)backdrop.hidden=true;
+    }else{
+      const wait=isMobileRingSheet()?270:190;
+      ringCloseTimer=setTimeout(()=>{
+        ringCloseTimer=null;
+        if(!ringPanelOpen){
+          panel.hidden=true;
+          if(backdrop)backdrop.hidden=true;
+        }
+      },wait);
+    }
+  }
+};
+const closeRingControlsOutside=e=>{
+  if(!ringPanelOpen)return;
+  const panel=$("ringControlsPanel"),toggle=$("ringToggle");
+  if(!panel.contains(e.target)&&!toggle.contains(e.target))setRingControlsOpen(false);
+};
+const closeRingControlsOnEscape=e=>{
+  if(e.key==="Escape"&&ringPanelOpen){setRingControlsOpen(false);$("ringToggle").focus()}
+};
+ringSheetQuery.addEventListener?.("change",()=>{
+  const backdrop=$("ringBackdrop");
+  if(ringPanelOpen&&backdrop){
+    const useSheet=isMobileRingSheet();
+    backdrop.hidden=!useSheet;
+    backdrop.classList.toggle("is-open",useSheet);
+  }
+  syncRingSheetScroll();
+});
+
+$("ringToggle").addEventListener("click",e=>{
+  e.stopPropagation();
+  setRingControlsOpen(!ringPanelOpen);
+});
+$("ringBackdrop").addEventListener("click",e=>{
+  e.stopPropagation();
+  setRingControlsOpen(false);
+});
+$("ringControlsPanel").addEventListener("click",e=>e.stopPropagation());
+$("ringCloseButton").addEventListener("click",e=>{e.stopPropagation();setRingControlsOpen(false);$("ringToggle").focus()});
+$("ringColorInput").addEventListener("input",e=>{ring.color=e.target.value;renderRing(ring);queueRingUpdate(450)});
+$("ringSecondaryInput").addEventListener("input",e=>{ring.secondaryColor=e.target.value;renderRing(ring);queueRingUpdate(450)});
+document.querySelectorAll("#ringControlsPanel [data-color]").forEach(b=>b.addEventListener("click",()=>{ring.color=b.dataset.color;renderRing(ring);queueRingUpdate(0)}));
+document.querySelectorAll("#ringControlsPanel [data-secondary]").forEach(b=>b.addEventListener("click",()=>{ring.secondaryColor=b.dataset.secondary;renderRing(ring);queueRingUpdate(0)}));
+document.querySelectorAll("#ringControlsPanel [data-pattern]").forEach(b=>b.addEventListener("click",()=>{ring.pattern=b.dataset.pattern;renderRing(ring);queueRingUpdate(0)}));
+document.querySelectorAll("#ringControlsPanel [data-direction]").forEach(b=>b.addEventListener("click",()=>{ring.direction=b.dataset.direction;renderRing(ring);queueRingUpdate(0)}));
+$("brightnessInput").addEventListener("input",e=>{ring.brightness=Number(e.target.value);setRangeFill(e.target);setText("brightnessOut",ring.brightness+"%");document.documentElement.style.setProperty("--ring-brightness",clamp(ring.brightness/100,.15,1).toFixed(2));setText("ringMode",`${ring.pattern} · ${Math.round(ring.brightness)}%`);queueRingUpdate(450)});
+$("speedInput").addEventListener("input",e=>{ring.speed=Number(e.target.value);setRangeFill(e.target);setText("speedOut",ring.speed.toFixed(2).replace(/0$/,"")+"×");document.documentElement.style.setProperty("--ring-duration",(2.2/clamp(ring.speed,.35,3)).toFixed(2)+"s");queueRingUpdate(450)});
+const presets={emergency:["#ff0000","#ff6a00","comet",84,1.7],ocean:["#0000ff","#00e5ff","aurora",78,1],matrix:["#00ff00","#008f00","chase",80,1.5],sunset:["#ff00a8","#ff6a00","wave",82,1],whiteout:["#ffffff","#dbeafe","breathe",60,.8]};
+document.querySelectorAll("[data-preset]").forEach(b=>b.addEventListener("click",()=>{const p=presets[b.dataset.preset];if(!p)return;[ring.color,ring.secondaryColor,ring.pattern,ring.brightness,ring.speed]=p;renderRing(ring);queueRingUpdate(0)}));
+
+/* Smooth interruptible <details> accordions */
+function wireSmoothDetails(detailsEl){
+  if(!detailsEl)return;
+  const summary=detailsEl.querySelector(":scope > summary");
+  let closeTimer=null;
+  detailsEl.dataset.expanded=String(detailsEl.open);
+  summary.addEventListener("click",e=>{
+    e.preventDefault();
+    clearTimeout(closeTimer);
+    if(detailsEl.dataset.expanded==="true"){
+      detailsEl.dataset.expanded="false";
+      if(reducedMotion()){detailsEl.open=false;return}
+      closeTimer=setTimeout(()=>{if(detailsEl.dataset.expanded==="false")detailsEl.open=false},310);
+    }else{
+      detailsEl.open=true;
+      requestAnimationFrame(()=>requestAnimationFrame(()=>{detailsEl.dataset.expanded="true"}));
+    }
+  });
+}
+
+/* Smooth Timeline Show More / Show Less */
+const timelineWrap=$("timelineWrap"),timelineDrawer=$("timelineDrawer"),timelineToggle=$("timelineToggle");
+if(timelineToggle&&timelineWrap&&timelineDrawer){
+  timelineToggle.addEventListener("click",()=>{
+    const expanding=timelineWrap.dataset.expanded!=="true";
+    timelineWrap.dataset.expanded=String(expanding);
+    timelineDrawer.setAttribute("aria-hidden",String(!expanding));
+    timelineToggle.setAttribute("aria-expanded",String(expanding));
+    setText("timelineToggleLabel",expanding?"Show less":"Show 34 more");
+    setText("timelineCount",expanding?"Showing all 39 milestones":"Showing 5 of 39 milestones");
+    if(!expanding){
+      const progressCard=$("progress");
+      if(progressCard&&progressCard.getBoundingClientRect().top<70){
+        progressCard.scrollIntoView({behavior:reducedMotion()?"auto":"smooth",block:"start"});
+      }
+    }
+  });
+}
+
+/* Hero timeline jump link opens #progress if collapsed */
+const jumpLink=$("timelineJumpLink");
+if(jumpLink){
+  jumpLink.addEventListener("click",()=>{
+    const p=$("progress");
+    if(p&&p.dataset.expanded!=="true"){
+      p.open=true;
+      requestAnimationFrame(()=>requestAnimationFrame(()=>{p.dataset.expanded="true"}));
+    }
+  });
+}
+
+function schedulePulse(){clearTimeout(pulseTimer);pulseTimer=setTimeout(async()=>{await pulseTick();schedulePulse()},pulseDelay*(.82+Math.random()*.36))}
+async function pingTick(){if(document.hidden)return;try{await fetch("/api/ping",{method:"POST",cache:"no-store",keepalive:true})}catch{}}
+function schedulePing(){clearTimeout(pingTimer);pingTimer=setTimeout(async()=>{await pingTick();schedulePing()},pingDelay*(.92+Math.random()*.16))}
+function scheduleFull(){clearTimeout(fullTimer);fullTimer=setTimeout(async()=>{await fullTick();scheduleFull()},30000*(.9+Math.random()*.2))}
+
+if(matchMedia("(max-width: 700px)").matches){
+  $("deepTelemetry").open=false;
+  $("progress").open=false;
+}else{
+  $("deepTelemetry").open=false;
+  $("progress").open=true;
+}
+wireSmoothDetails($("deepTelemetry"));
+wireSmoothDetails($("progress"));
+wireSmoothDetails($("rejectedDrawer"));
+$("deepTelemetry").addEventListener("toggle",()=>{if($("deepTelemetry").open)fullTick()});
+
+function leaveBeacon(){try{if(navigator.sendBeacon)navigator.sendBeacon("/api/leave");else fetch("/api/leave",{method:"POST",cache:"no-store",keepalive:true})}catch{}}
+setOperatorUnlocked(false);
+verifyOperator();
+const bootVisit=fetch("/api/visit",{method:"POST",cache:"no-store",keepalive:true}).then(r=>{if(!r.ok)throw new Error("visit failed");return r.json()}).then(renderLive).catch(()=>pulseTick());
+Promise.allSettled([bootVisit,fullTick()]).then(()=>{bootstrapped=true;schedulePulse();scheduleFull();schedulePing()});
+document.addEventListener("visibilitychange",()=>{if(document.hidden)leaveBeacon();else{pingTick();pulseTick();fullTick()}});
+window.addEventListener("pagehide",leaveBeacon);
+</script>
+</body>
+</html>

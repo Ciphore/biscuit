@@ -1,0 +1,1591 @@
+#include "daemon.h"
+#include "tools.h"
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <netdb.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+
+#define DAEMON_RING_SIZE    512
+#define DAEMON_EVENT_JSON   1024
+#define DAEMON_QUEUE_CAP    64
+#define DAEMON_SPEC_CAP     128
+#define DAEMON_MAX_CONNS    32
+#define DAEMON_MAX_SSE      16
+#define DAEMON_SSE_OUT_CAP  32768
+#define DAEMON_REQ_CAP      8192
+#define DAEMON_RESP_CAP     65536
+
+#define SSE_STATUS_INTERVAL_MS    2000LL
+#define SSE_KEEPALIVE_INTERVAL_MS 15000LL
+#define SSE_STALL_DROP_MS         5000LL
+
+#define LEASE_MAX_MS        90000LL
+#define LEASE_IDLE_EVICT_MS 20000LL
+#define LEASE_MAX_PROMPTS   3
+#define QUEUE_STALE_MS      15000LL
+#define SPEC_ACTIVE_MS      10000LL
+
+#define THERMAL_BRAKE_C     76.0
+#define THERMAL_PAUSE_C     82.0
+#define THERMAL_RESUME_C    72.0
+
+#define MUTE_LED_PATH "/sys/class/leds/biscuit:mute:red/brightness"
+
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+
+/* -------------------------------------------------------------------------
+ * Compact SHA-256 (zero dependencies) for salted privacy-preserving IP hashes
+ * ------------------------------------------------------------------------- */
+static inline uint32_t rotr32(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
+
+static void sha256_bytes(const uint8_t *data, size_t len, uint8_t out[32]) {
+    static const uint32_t K[64] = {
+        0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+        0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+        0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+        0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+        0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+        0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+        0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+        0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+    };
+    uint32_t H[8] = {
+        0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,
+        0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19
+    };
+    size_t padded_len = ((len + 9 + 63) / 64) * 64;
+    uint8_t stack_buf[256];
+    uint8_t *buf = (padded_len <= sizeof(stack_buf)) ? stack_buf : (uint8_t *)calloc(1, padded_len);
+    if (!buf) { memset(out, 0, 32); return; }
+    memset(buf, 0, padded_len);
+    if (len > 0) memcpy(buf, data, len);
+    buf[len] = 0x80;
+    uint64_t bit_len = (uint64_t)len * 8ULL;
+    for (int i = 0; i < 8; i++) buf[padded_len - 1 - i] = (uint8_t)(bit_len >> (i * 8));
+
+    for (size_t off = 0; off < padded_len; off += 64) {
+        uint32_t W[64];
+        for (int i = 0; i < 16; i++) {
+            const uint8_t *p = buf + off + i * 4;
+            W[i] = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+        }
+        for (int i = 16; i < 64; i++) {
+            uint32_t s0 = rotr32(W[i-15],7) ^ rotr32(W[i-15],18) ^ (W[i-15] >> 3);
+            uint32_t s1 = rotr32(W[i-2],17) ^ rotr32(W[i-2],19) ^ (W[i-2] >> 10);
+            W[i] = W[i-16] + s0 + W[i-7] + s1;
+        }
+        uint32_t a=H[0],b=H[1],c=H[2],d=H[3],e=H[4],f=H[5],g=H[6],h=H[7];
+        for (int i = 0; i < 64; i++) {
+            uint32_t S1 = rotr32(e,6) ^ rotr32(e,11) ^ rotr32(e,25);
+            uint32_t ch = (e & f) ^ ((~e) & g);
+            uint32_t t1 = h + S1 + ch + K[i] + W[i];
+            uint32_t S0 = rotr32(a,2) ^ rotr32(a,13) ^ rotr32(a,22);
+            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            uint32_t t2 = S0 + maj;
+            h=g; g=f; f=e; e=d+t1; d=c; c=b; b=a; a=t1+t2;
+        }
+        H[0]+=a; H[1]+=b; H[2]+=c; H[3]+=d; H[4]+=e; H[5]+=f; H[6]+=g; H[7]+=h;
+    }
+    if (buf != stack_buf) free(buf);
+    for (int i = 0; i < 8; i++) {
+        out[i*4+0] = (uint8_t)(H[i] >> 24);
+        out[i*4+1] = (uint8_t)(H[i] >> 16);
+        out[i*4+2] = (uint8_t)(H[i] >> 8);
+        out[i*4+3] = (uint8_t)(H[i]);
+    }
+}
+
+static int64_t now_mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000LL);
+}
+
+static void set_mute_led(int brightness) {
+#if defined(__linux__)
+    int fd = open(MUTE_LED_PATH, O_WRONLY);
+    if (fd < 0) return;
+    if (brightness < 0) brightness = 0;
+    if (brightness > 255) brightness = 255;
+    char buf[16];
+    int n = snprintf(buf, sizeof(buf), "%d\n", brightness);
+    if (n > 0) {
+        ssize_t ignored = write(fd, buf, (size_t)n);
+        (void)ignored;
+    }
+    close(fd);
+#else
+    (void)brightness;
+#endif
+}
+
+static void read_mem_mib(int *free_mib, int *total_mib) {
+    *free_mib = 0;
+    *total_mib = 512;
+#if defined(__linux__)
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (!f) return;
+    char line[128];
+    long avail = 0, tot = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (sscanf(line, "MemAvailable: %ld kB", &avail) == 1) continue;
+        if (sscanf(line, "MemTotal: %ld kB", &tot) == 1) continue;
+    }
+    fclose(f);
+    if (avail > 0) *free_mib = (int)(avail / 1024);
+    if (tot > 0) *total_mib = (int)(tot / 1024);
+#endif
+}
+
+typedef struct {
+    uint64_t seq;
+    char     json[DAEMON_EVENT_JSON];
+} daemon_event_t;
+
+typedef struct {
+    char    hash[25]; /* 12 bytes hex */
+    int64_t joined_ms;
+    int64_t last_seen_ms;
+} queue_slot_t;
+
+typedef struct {
+    char    hash[25];
+    int64_t last_seen_ms;
+} spec_slot_t;
+
+typedef struct {
+    biscuit_engine_t     *engine;
+    biscuit_daemon_cfg_t  cfg;
+    uint8_t               salt[16];
+
+    pthread_mutex_t lock;
+    pthread_cond_t  gen_cv;
+    pthread_t       gen_thread;
+
+    /* Shared ring buffer (lock held only for microsecond appends/copies) */
+    daemon_event_t events[DAEMON_RING_SIZE];
+    uint64_t       next_seq;
+
+    /* Lease & Turnstile queue */
+    char         active_hash[25];
+    int64_t      active_started_ms;
+    int64_t      active_last_active_ms;
+    int64_t      active_last_seen_ms;
+    int          prompts_used;
+    queue_slot_t queue[DAEMON_QUEUE_CAP];
+    int          queue_len;
+    spec_slot_t  specs[DAEMON_SPEC_CAP];
+
+    /* Generation coordination */
+    int  generating;
+    int  need_kv_reset;
+    int  pending_prompt;
+    int  cancel_gen;
+    char prompt_buf[512];
+    int  thermal_cooldown;
+
+    /* Live ablation config */
+    int act_mode;
+    int fsm_enabled;
+
+    /* Cached vitals (updated safely on gen thread or periodic poll) */
+    double  cpu_c;
+    double  soc_c;
+    int     ram_free_mib;
+    int     ram_total_mib;
+    int64_t vitals_ms;
+
+    /* Real-time SSE wakeup pipe + status version */
+    int      wake_pipe[2];
+    uint64_t status_ver;
+} daemon_state_t;
+
+typedef struct {
+    int      fd;
+    uint64_t last_seq;
+    uint64_t last_status_ver;
+    int64_t  last_status_ms;
+    int64_t  last_write_ms;
+    int64_t  last_tx_ms;
+    char     vhash[25];
+    char     client_id[96];
+    char     out[DAEMON_SSE_OUT_CAP];
+    size_t   out_off;
+    size_t   out_len;
+} sse_client_t;
+
+static volatile sig_atomic_t g_stop = 0;
+
+static void handle_signal(int sig) {
+    (void)sig;
+    g_stop = 1;
+    set_mute_led(0);
+}
+
+static void hash_visitor(const daemon_state_t *d, const char *ip, const char *client_id, char out_hex[25]) {
+    uint8_t buf[160];
+    size_t pos = 0;
+    memcpy(buf, d->salt, 16);
+    pos = 16;
+    const char *src = (ip && ip[0]) ? ip : ((client_id && client_id[0]) ? client_id : "local");
+    size_t sl = strlen(src);
+    if (sl > 120) sl = 120;
+    memcpy(buf + pos, src, sl);
+    pos += sl;
+    uint8_t dig[32];
+    sha256_bytes(buf, pos, dig);
+    static const char hx[] = "0123456789abcdef";
+    for (int i = 0; i < 12; i++) {
+        out_hex[i * 2 + 0] = hx[dig[i] >> 4];
+        out_hex[i * 2 + 1] = hx[dig[i] & 0x0F];
+    }
+    out_hex[24] = '\0';
+}
+
+static void wake_poll_loop(daemon_state_t *d) {
+    if (d->wake_pipe[1] >= 0) {
+        char b = 1;
+        ssize_t ignored = write(d->wake_pipe[1], &b, 1);
+        (void)ignored;
+    }
+}
+
+static void bump_status_locked(daemon_state_t *d) {
+    d->status_ver++;
+    wake_poll_loop(d);
+}
+
+static void append_event_locked(daemon_state_t *d, const char *json_body_without_seq) {
+    uint64_t seq = ++d->next_seq;
+    daemon_event_t *slot = &d->events[(seq - 1) % DAEMON_RING_SIZE];
+    slot->seq = seq;
+    int64_t ts = now_mono_ms();
+    snprintf(slot->json, sizeof(slot->json), "{\"seq\":%llu,\"ts_ms\":%lld,%s}",
+             (unsigned long long)seq, (long long)ts, json_body_without_seq);
+    wake_poll_loop(d);
+}
+
+static void record_spectator_locked(daemon_state_t *d, const char *vhash, int64_t now_ms) {
+    int free_idx = -1;
+    int oldest_idx = 0;
+    int64_t oldest_ts = d->specs[0].last_seen_ms;
+    for (int i = 0; i < DAEMON_SPEC_CAP; i++) {
+        if (d->specs[i].hash[0] && strcmp(d->specs[i].hash, vhash) == 0) {
+            d->specs[i].last_seen_ms = now_ms;
+            return;
+        }
+        if (free_idx < 0 && (!d->specs[i].hash[0] || now_ms - d->specs[i].last_seen_ms > SPEC_ACTIVE_MS)) {
+            free_idx = i;
+        }
+        if (d->specs[i].last_seen_ms < oldest_ts) {
+            oldest_ts = d->specs[i].last_seen_ms;
+            oldest_idx = i;
+        }
+    }
+    int dst = (free_idx >= 0) ? free_idx : oldest_idx;
+    strcpy(d->specs[dst].hash, vhash);
+    d->specs[dst].last_seen_ms = now_ms;
+}
+
+static int count_spectators_locked(const daemon_state_t *d, int64_t now_ms) {
+    int c = 0;
+    for (int i = 0; i < DAEMON_SPEC_CAP; i++) {
+        if (d->specs[i].hash[0] && now_ms - d->specs[i].last_seen_ms <= SPEC_ACTIVE_MS) c++;
+    }
+    return c;
+}
+
+static void refresh_vitals_locked(daemon_state_t *d, int64_t now_ms) {
+    if (now_ms - d->vitals_ms < 500) return;
+    engine_read_thermals(&d->cpu_c, &d->soc_c);
+    read_mem_mib(&d->ram_free_mib, &d->ram_total_mib);
+    d->vitals_ms = now_ms;
+}
+
+static void maintenance_locked(daemon_state_t *d, int64_t now_ms) {
+    /* 1. Prune closed/stale queued tabs */
+    int w = 0;
+    for (int i = 0; i < d->queue_len; i++) {
+        if (now_ms - d->queue[i].last_seen_ms <= QUEUE_STALE_MS) {
+            if (w != i) d->queue[w] = d->queue[i];
+            w++;
+        }
+    }
+    if (w != d->queue_len) {
+        d->queue_len = w;
+        bump_status_locked(d);
+    }
+
+    /* 2. Check active lease expiry / eviction (never evict mid-generation) */
+    if (d->active_hash[0] && !d->generating && !d->pending_prompt) {
+        const char *reason = NULL;
+        if (now_ms - d->active_started_ms >= LEASE_MAX_MS) reason = "lease_expired";
+        else if (d->prompts_used >= LEASE_MAX_PROMPTS) reason = "prompt_limit";
+        else if (d->queue_len > 0 && now_ms - d->active_last_active_ms >= LEASE_IDLE_EVICT_MS) reason = "idle_evicted";
+        if (reason) {
+            char ev[256];
+            snprintf(ev, sizeof(ev), "\"type\":\"lease_change\",\"event\":\"released\",\"reason\":\"%s\",\"queue_len\":%d",
+                     reason, d->queue_len);
+            d->active_hash[0] = '\0';
+            d->prompts_used = 0;
+            d->status_ver++;
+            append_event_locked(d, ev);
+        }
+    }
+
+    /* 3. Promote next queued visitor if seat is free */
+    if (!d->active_hash[0] && d->queue_len > 0) {
+        strcpy(d->active_hash, d->queue[0].hash);
+        d->active_started_ms = now_ms;
+        d->active_last_active_ms = now_ms;
+        d->active_last_seen_ms = now_ms;
+        d->prompts_used = 0;
+        for (int i = 1; i < d->queue_len; i++) d->queue[i - 1] = d->queue[i];
+        d->queue_len--;
+        d->need_kv_reset = 1;
+        pthread_cond_signal(&d->gen_cv);
+        char ev[256];
+        snprintf(ev, sizeof(ev), "\"type\":\"lease_change\",\"event\":\"granted\",\"queue_len\":%d", d->queue_len);
+        d->status_ver++;
+        append_event_locked(d, ev);
+    }
+}
+
+static int find_in_queue_locked(const daemon_state_t *d, const char *vhash) {
+    for (int i = 0; i < d->queue_len; i++) {
+        if (strcmp(d->queue[i].hash, vhash) == 0) return i;
+    }
+    return -1;
+}
+
+static void emit_token_event(daemon_state_t *d, const biscuit_token_event_t *te) {
+    char esc_txt[160];
+    biscuit_json_escape(te->text, esc_txt, sizeof(esc_txt));
+    char top5_json[640];
+    size_t tp = 0;
+    tp += (size_t)snprintf(top5_json + tp, sizeof(top5_json) - tp, "[");
+    for (int i = 0; i < BISCUIT_TOP_N; i++) {
+        if (te->top5[i].prob <= 0.0f && i > 0) break;
+        char et[96];
+        biscuit_json_escape(te->top5[i].text, et, sizeof(et));
+        int w = snprintf(
+            top5_json + tp, sizeof(top5_json) - tp,
+            "%s{\"id\":%u,\"t\":\"%s\",\"p\":%.4f,\"lp\":%.3f}",
+            i > 0 ? "," : "", te->top5[i].id, et, te->top5[i].prob, te->top5[i].logprob
+        );
+        if (w < 0 || tp + (size_t)w + 2 >= sizeof(top5_json)) break;
+        tp += (size_t)w;
+    }
+    snprintf(top5_json + tp, sizeof(top5_json) - tp, "]");
+
+    char body[DAEMON_EVENT_JSON - 64];
+    snprintf(
+        body, sizeof(body),
+        "\"type\":\"token\",\"id\":%u,\"text\":\"%s\",\"top5\":%s,"
+        "\"entropy\":%.3f,\"fsm_state\":\"%s\",\"fsm_allowed\":%d,"
+        "\"ms\":%.2f,\"cycles\":%llu,\"instrs\":%llu,\"gbps\":%.2f",
+        te->token_id, esc_txt, top5_json,
+        te->entropy_bits, te->fsm_state, te->fsm_allowed,
+        te->decode_ms,
+        (unsigned long long)te->pmu_cycles,
+        (unsigned long long)te->pmu_instrs,
+        te->eff_gbps
+    );
+    pthread_mutex_lock(&d->lock);
+    append_event_locked(d, body);
+    pthread_mutex_unlock(&d->lock);
+}
+
+/* Dedicated generation thread (keeps HTTP/Unix control thread <0.5 ms!) */
+static int run_turn_gen_timed(
+    daemon_state_t *d,
+    const biscuit_gen_cfg_t *gcfg,
+    double last_ms,
+    uint64_t last_cyc,
+    uint64_t last_ins,
+    char *out_text,
+    size_t out_cap,
+    int *out_tokens
+) {
+    biscuit_engine_t *e = d->engine;
+    const bsct_header_t *h = &e->model.header;
+    size_t tpos = 0;
+    int emitted = 0;
+    out_text[0] = '\0';
+    tok_utf8_reset(&e->utf8_st);
+    fsm_reset(&e->fsm);
+
+    pool_begin_burst(&e->pool);
+    int led_step = 0;
+    for (int step = 0; step < gcfg->max_tokens; step++) {
+        if (g_stop) break;
+        pthread_mutex_lock(&d->lock);
+        int cancel = d->cancel_gen;
+        pthread_mutex_unlock(&d->lock);
+        if (cancel) break;
+
+        biscuit_token_event_t te;
+        uint32_t next_id = engine_sample_next(e, gcfg, last_ms, last_cyc, last_ins, &te);
+        emitted++;
+
+        size_t dl = strlen(te.text);
+        if (tpos + dl + 1 < out_cap) {
+            memcpy(out_text + tpos, te.text, dl);
+            tpos += dl;
+            out_text[tpos] = '\0';
+        }
+        emit_token_event(d, &te);
+
+        int phase = (led_step++ * 18) % 320;
+        set_mute_led(20 + (phase <= 160 ? phase : 320 - phase));
+
+        if (next_id == h->eos_id || next_id == h->eot_id || next_id == h->efc_id ||
+            (gcfg->fsm_enabled && fsm_should_stop(&e->fsm))) {
+            break;
+        }
+        if (e->cur_pos + 1 >= h->max_seq_len) break;
+
+        double cpu_c = -1.0, soc_c = -1.0;
+        engine_read_thermals(&cpu_c, &soc_c);
+        if (soc_c >= THERMAL_BRAKE_C) usleep(10000);
+        if (soc_c > 0.0) {
+            pthread_mutex_lock(&d->lock);
+            d->cpu_c = cpu_c;
+            d->soc_c = soc_c;
+            d->vitals_ms = now_mono_ms();
+            pthread_mutex_unlock(&d->lock);
+        }
+
+        if (engine_forward_token(e, next_id, e->cur_pos, 1, &last_ms, &last_cyc, &last_ins) != 0) break;
+        e->cur_pos++;
+    }
+    pool_end_burst(&e->pool);
+    if (out_tokens) *out_tokens = emitted;
+    return (int)tpos;
+}
+
+static void *gen_thread_entry(void *arg) {
+    daemon_state_t *d = (daemon_state_t *)arg;
+    biscuit_engine_t *e = d->engine;
+
+    int main_cpu = (e->pool.num_threads == 4) ? 0 : 1;
+    biscuit_pin_cpu(main_cpu);
+    engine_pmu_open(e);
+
+    uint32_t tok_buf[1024];
+
+    for (;;) {
+        char prompt[512];
+        int do_reset = 0, do_prompt = 0, act_mode = 0, fsm_on = 1;
+
+        pthread_mutex_lock(&d->lock);
+        while (!g_stop && !d->need_kv_reset && !d->pending_prompt) {
+            pthread_cond_wait(&d->gen_cv, &d->lock);
+        }
+        if (g_stop) {
+            pthread_mutex_unlock(&d->lock);
+            break;
+        }
+        if (d->need_kv_reset) {
+            do_reset = 1;
+            d->need_kv_reset = 0;
+        }
+        if (d->pending_prompt) {
+            do_prompt = 1;
+            d->pending_prompt = 0;
+            d->generating = 1;
+            d->cancel_gen = 0;
+            strcpy(prompt, d->prompt_buf);
+            act_mode = d->act_mode;
+            fsm_on = d->fsm_enabled;
+            bump_status_locked(d);
+        }
+        pthread_mutex_unlock(&d->lock);
+
+        if (do_reset) {
+            engine_reset_to_prefix(e);
+        }
+        if (!do_prompt) continue;
+
+        double cpu_c = -1.0, soc_c = -1.0;
+        engine_read_thermals(&cpu_c, &soc_c);
+        if (soc_c >= THERMAL_PAUSE_C) {
+            pthread_mutex_lock(&d->lock);
+            d->thermal_cooldown = 1;
+            d->cpu_c = cpu_c;
+            d->soc_c = soc_c;
+            d->generating = 0;
+            d->status_ver++;
+            append_event_locked(d, "\"type\":\"status\",\"status\":\"thermal_cooldown\",\"msg\":\"Cooling down before next turn\"");
+            pthread_mutex_unlock(&d->lock);
+            set_mute_led(0);
+            continue;
+        }
+
+        e->act_mode = act_mode;
+        char esc_p[640];
+        biscuit_json_escape(prompt, esc_p, sizeof(esc_p));
+        char pev[DAEMON_EVENT_JSON - 64];
+        snprintf(pev, sizeof(pev), "\"type\":\"user_prompt\",\"text\":\"%s\"", esc_p);
+        pthread_mutex_lock(&d->lock);
+        append_event_locked(d, pev);
+        pthread_mutex_unlock(&d->lock);
+
+        char turn_str[768];
+        snprintf(turn_str, sizeof(turn_str), "<start_of_turn>user\n%s<end_of_turn>\n<start_of_turn>model\n", prompt);
+        int ntok = tok_encode(&e->tok, turn_str, strlen(turn_str), tok_buf, 1024);
+        if (ntok <= 0) ntok = 0;
+
+        /* Ensure room for prompt + reply + tool turn without overflowing max_seq_len */
+        if (e->cur_pos + (uint32_t)ntok + (uint32_t)d->cfg.max_tokens + 96u >= e->model.header.max_seq_len) {
+            engine_reset_to_prefix(e);
+        }
+
+        double pre_ms = 0.0;
+        uint64_t pre_cyc = 0, pre_ins = 0;
+        pool_begin_burst(&e->pool);
+        for (int i = 0; i < ntok; i++) {
+            int want_logits = (i == ntok - 1);
+            if (engine_forward_token(e, tok_buf[i], e->cur_pos, want_logits, &pre_ms, &pre_cyc, &pre_ins) != 0) break;
+            e->cur_pos++;
+        }
+        pool_end_burst(&e->pool);
+
+        biscuit_gen_cfg_t gcfg;
+        gcfg.act_mode = act_mode;
+        gcfg.fsm_enabled = fsm_on;
+        gcfg.temperature = d->cfg.temperature;
+        gcfg.top_p = d->cfg.top_p;
+        gcfg.repetition_penalty = d->cfg.repetition_penalty;
+        gcfg.max_tokens = d->cfg.max_tokens;
+
+        char gen_text[2048];
+        int total_toks = 0;
+        int64_t t_start = now_mono_ms();
+
+        for (int round = 0; round < 3; round++) {
+            int rtoks = 0;
+            run_turn_gen_timed(d, &gcfg, pre_ms, pre_cyc, pre_ins, gen_text, sizeof(gen_text), &rtoks);
+            total_toks += rtoks;
+
+            if (g_stop || !strstr(gen_text, "<start_function_call>")) break;
+
+            parsed_tool_call_t call;
+            if (tool_parse_call(gen_text, &call) != 0) {
+                char eerr[200];
+                biscuit_json_escape(call.error, eerr, sizeof(eerr));
+                char tev[320];
+                snprintf(tev, sizeof(tev), "\"type\":\"tool_response\",\"ok\":false,\"error\":\"%s\"", eerr);
+                pthread_mutex_lock(&d->lock);
+                append_event_locked(d, tev);
+                pthread_mutex_unlock(&d->lock);
+                break;
+            }
+
+            char esc_call[512];
+            biscuit_json_escape(gen_text, esc_call, sizeof(esc_call));
+            char cev[DAEMON_EVENT_JSON - 64];
+            snprintf(cev, sizeof(cev), "\"type\":\"tool_call\",\"name\":\"%s\",\"raw\":\"%s\"", call.name, esc_call);
+            pthread_mutex_lock(&d->lock);
+            append_event_locked(d, cev);
+            pthread_mutex_unlock(&d->lock);
+
+            char fg_resp[1024], json_resp[512];
+            int ok_rc = tool_execute(&call, d->cfg.blood_addr, fg_resp, sizeof(fg_resp), json_resp, sizeof(json_resp));
+            char rev[DAEMON_EVENT_JSON - 64];
+            snprintf(rev, sizeof(rev), "\"type\":\"tool_response\",\"name\":\"%s\",\"ok\":%s,\"result\":%s",
+                     call.name, ok_rc == 0 ? "true" : "false", json_resp[0] ? json_resp : "{}");
+            pthread_mutex_lock(&d->lock);
+            append_event_locked(d, rev);
+            pthread_mutex_unlock(&d->lock);
+
+            /* Prefill tool response (NO extra <start_of_turn>model\n per FunctionGemma contract) */
+            int rnt = tok_encode(&e->tok, fg_resp, strlen(fg_resp), tok_buf, 1024);
+            if (rnt <= 0 || e->cur_pos + (uint32_t)rnt + 8u >= e->model.header.max_seq_len) break;
+            pool_begin_burst(&e->pool);
+            for (int i = 0; i < rnt; i++) {
+                int wl = (i == rnt - 1);
+                if (engine_forward_token(e, tok_buf[i], e->cur_pos, wl, &pre_ms, &pre_cyc, &pre_ins) != 0) break;
+                e->cur_pos++;
+            }
+            pool_end_burst(&e->pool);
+        }
+
+        int64_t elapsed = now_mono_ms() - t_start;
+        char done_ev[256];
+        snprintf(done_ev, sizeof(done_ev), "\"type\":\"turn_done\",\"tokens\":%d,\"elapsed_ms\":%lld,\"pos\":%u",
+                 total_toks, (long long)elapsed, e->cur_pos);
+        set_mute_led(0);
+
+        pthread_mutex_lock(&d->lock);
+        d->generating = 0;
+        d->active_last_active_ms = now_mono_ms();
+        d->status_ver++;
+        append_event_locked(d, done_ev);
+        maintenance_locked(d, now_mono_ms());
+        pthread_mutex_unlock(&d->lock);
+    }
+
+    engine_pmu_close(e);
+    set_mute_led(0);
+    return NULL;
+}
+
+/* -------------------------------------------------------------------------
+ * Minimal HTTP request helpers (non-blocking control plane)
+ * ------------------------------------------------------------------------- */
+
+static int get_header(const char *hdrs, const char *name, char *out, size_t cap) {
+    out[0] = '\0';
+    size_t nl = strlen(name);
+    const char *p = hdrs;
+    while (*p) {
+        const char *eol = strstr(p, "\r\n");
+        size_t llen = eol ? (size_t)(eol - p) : strlen(p);
+        if (llen > nl + 1 && strncasecmp(p, name, nl) == 0 && p[nl] == ':') {
+            const char *v = p + nl + 1;
+            while (v < p + llen && (*v == ' ' || *v == '\t')) v++;
+            size_t vl = (size_t)((p + llen) - v);
+            while (vl > 0 && (v[vl - 1] == ' ' || v[vl - 1] == '\t')) vl--;
+            if (vl >= cap) vl = cap - 1;
+            memcpy(out, v, vl);
+            out[vl] = '\0';
+            return 0;
+        }
+        if (!eol) break;
+        p = eol + 2;
+    }
+    return -1;
+}
+
+static int hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static int get_query_param(const char *query, const char *key, char *out, size_t cap) {
+    out[0] = '\0';
+    if (!query) return -1;
+    size_t kl = strlen(key);
+    const char *p = query;
+    while (*p) {
+        const char *amp = strchr(p, '&');
+        size_t seg = amp ? (size_t)(amp - p) : strlen(p);
+        if (seg > kl + 1 && strncmp(p, key, kl) == 0 && p[kl] == '=') {
+            const char *v = p + kl + 1;
+            size_t vl = seg - kl - 1;
+            size_t oi = 0;
+            for (size_t i = 0; i < vl && oi + 1 < cap; i++) {
+                if (v[i] == '%' && i + 2 < vl) {
+                    int hi = hex_nibble(v[i + 1]);
+                    int lo = hex_nibble(v[i + 2]);
+                    if (hi >= 0 && lo >= 0) {
+                        out[oi++] = (char)((hi << 4) | lo);
+                        i += 2;
+                        continue;
+                    }
+                }
+                out[oi++] = v[i];
+            }
+            out[oi] = '\0';
+            return 0;
+        }
+        if (!amp) break;
+        p = amp + 1;
+    }
+    return -1;
+}
+
+static int format_status_json_locked(
+    const daemon_state_t *d,
+    int64_t now_ms,
+    const char *vhash,
+    int include_lease,
+    char *out,
+    size_t cap
+) {
+    const bsct_header_t *h = &d->engine->model.header;
+    int n = snprintf(
+        out, cap,
+        "{\"seq\":%llu,\"generating\":%s,\"thermal_cooldown\":%s,"
+        "\"act_mode\":\"%s\",\"fsm_enabled\":%s,\"spectators\":%d,"
+        "\"queue_len\":%d,\"has_active\":%s,"
+        "\"model\":{\"name\":\"%s\",\"vocab_size\":%u,\"layers\":%u,"
+        "\"body_quant\":\"%s\",\"lm_head_quant\":\"%s\",\"prefix_len\":%u,\"max_seq_len\":%u},"
+        "\"vitals\":{\"cpu_c\":%.1f,\"soc_c\":%.1f,\"ram_free_mib\":%d,\"ram_total_mib\":%d}",
+        (unsigned long long)d->next_seq,
+        d->generating ? "true" : "false",
+        d->thermal_cooldown ? "true" : "false",
+        d->act_mode == BSCT_ACT_Q5 ? "q5" : "q8",
+        d->fsm_enabled ? "true" : "false",
+        count_spectators_locked(d, now_ms),
+        d->queue_len,
+        d->active_hash[0] ? "true" : "false",
+        h->model_name, h->vocab_size, h->num_layers,
+        bsct_quant_name(h->body_quant), bsct_quant_name(h->lm_head_quant),
+        d->engine->prefix_len, h->max_seq_len,
+        d->cpu_c, d->soc_c, d->ram_free_mib, d->ram_total_mib
+    );
+    if (n < 0 || (size_t)n >= cap) return -1;
+    size_t pos = (size_t)n;
+    if (include_lease && vhash) {
+        int is_active = (d->active_hash[0] && strcmp(d->active_hash, vhash) == 0);
+        int qi = find_in_queue_locked(d, vhash);
+        int qpos = qi >= 0 ? (qi + 1) : 0;
+        int64_t rem_ms = is_active ? (LEASE_MAX_MS - (now_ms - d->active_started_ms)) : 0;
+        if (rem_ms < 0) rem_ms = 0;
+        int64_t idle_ms = is_active ? (now_ms - d->active_last_active_ms) : 0;
+        int prompts_left = is_active ? (LEASE_MAX_PROMPTS - d->prompts_used) : 0;
+        int eta_s = qpos > 0 ? (qpos * 35) : 0;
+        int w = snprintf(
+            out + pos, cap - pos,
+            ",\"lease\":{\"you_are_active\":%s,\"you_are_queued\":%s,\"queue_position\":%d,"
+            "\"queue_len\":%d,\"eta_s\":%d,\"active_remaining_s\":%lld,\"prompts_left\":%d,\"idle_s\":%lld}",
+            is_active ? "true" : "false",
+            qpos > 0 ? "true" : "false",
+            qpos, d->queue_len, eta_s,
+            (long long)(rem_ms / 1000LL), prompts_left, (long long)(idle_ms / 1000LL)
+        );
+        if (w < 0 || pos + (size_t)w >= cap) return -1;
+        pos += (size_t)w;
+    }
+    if (pos + 2 > cap) return -1;
+    out[pos++] = '}';
+    out[pos] = '\0';
+    return (int)pos;
+}
+
+static int sse_append(sse_client_t *sc, const char *data, size_t len) {
+    if (sc->out_off == sc->out_len) {
+        sc->out_off = 0;
+        sc->out_len = 0;
+    }
+    if (DAEMON_SSE_OUT_CAP - sc->out_len < len && sc->out_off > 0) {
+        size_t rem = sc->out_len - sc->out_off;
+        memmove(sc->out, sc->out + sc->out_off, rem);
+        sc->out_off = 0;
+        sc->out_len = rem;
+    }
+    if (DAEMON_SSE_OUT_CAP - sc->out_len < len) {
+        return 0;
+    }
+    memcpy(sc->out + sc->out_len, data, len);
+    sc->out_len += len;
+    return 1;
+}
+
+static int sse_flush(sse_client_t *sc, int64_t now_ms) {
+    while (sc->out_off < sc->out_len) {
+        ssize_t n = send(sc->fd, sc->out + sc->out_off, sc->out_len - sc->out_off, MSG_NOSIGNAL);
+        if (n > 0) {
+            sc->out_off += (size_t)n;
+            sc->last_write_ms = now_ms;
+        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            return 0;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            return -1;
+        }
+    }
+    sc->out_off = 0;
+    sc->out_len = 0;
+    return 0;
+}
+
+static int sse_push_status_locked(daemon_state_t *d, sse_client_t *sc, int64_t now_ms) {
+    char st[1536];
+    int slen = format_status_json_locked(d, now_ms, sc->vhash, sc->client_id[0] != '\0', st, sizeof(st));
+    if (slen < 0) return 0;
+    char frame[1664];
+    int flen = snprintf(frame, sizeof(frame), "event: status\ndata: %s\n\n", st);
+    if (flen <= 0 || (size_t)flen >= sizeof(frame)) return 0;
+    if (!sse_append(sc, frame, (size_t)flen)) return 0;
+    sc->last_status_ms = now_ms;
+    sc->last_status_ver = d->status_ver;
+    sc->last_tx_ms = now_ms;
+    return 1;
+}
+
+static int sse_pump_events_locked(daemon_state_t *d, sse_client_t *sc, int64_t now_ms) {
+    /* If daemon restarted with a lower seq counter than client's cursor, resync cleanly. */
+    if (sc->last_seq > d->next_seq) {
+        sc->last_seq = 0;
+    }
+    uint64_t oldest_avail = d->next_seq > DAEMON_RING_SIZE ? (d->next_seq - DAEMON_RING_SIZE + 1) : 1;
+    uint64_t start_seq = sc->last_seq + 1;
+    if (start_seq < oldest_avail) {
+        start_seq = oldest_avail;
+    }
+    int pushed = 0;
+    for (uint64_t s = start_seq; s <= d->next_seq; s++) {
+        const daemon_event_t *ev = &d->events[(s - 1) % DAEMON_RING_SIZE];
+        if (ev->seq != s) continue;
+        char frame[DAEMON_EVENT_JSON + 64];
+        int flen = snprintf(frame, sizeof(frame), "id: %llu\ndata: %s\n\n",
+                            (unsigned long long)ev->seq, ev->json);
+        if (flen <= 0 || (size_t)flen >= sizeof(frame)) continue;
+        if (!sse_append(sc, frame, (size_t)flen)) break;
+        sc->last_seq = s;
+        sc->last_tx_ms = now_ms;
+        pushed++;
+    }
+    return pushed;
+}
+
+static void sse_close(sse_client_t *sc) {
+    if (sc->fd >= 0) {
+        close(sc->fd);
+        sc->fd = -1;
+    }
+    sc->out_off = 0;
+    sc->out_len = 0;
+    sc->client_id[0] = '\0';
+}
+
+static void write_http_resp(int fd, int status, const char *status_txt, const char *ctype, const char *body, size_t blen) {
+    char hdr[256];
+    int hlen = snprintf(
+        hdr, sizeof(hdr),
+        "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
+        "Cache-Control: no-store\r\nConnection: close\r\n\r\n",
+        status, status_txt, ctype, blen
+    );
+    if (hlen > 0) {
+        ssize_t ignored = send(fd, hdr, (size_t)hlen, MSG_NOSIGNAL);
+        (void)ignored;
+    }
+    size_t off = 0;
+    while (off < blen) {
+        ssize_t n = send(fd, body + off, blen - off, MSG_NOSIGNAL);
+        if (n <= 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            break;
+        }
+        off += (size_t)n;
+    }
+}
+
+static int handle_http_request(daemon_state_t *d, int fd, const char *raw, sse_client_t *sse_clients) {
+    const char *hdr_end = strstr(raw, "\r\n\r\n");
+    if (!hdr_end) {
+        const char *b = "{\"error\":\"bad request\"}";
+        write_http_resp(fd, 400, "Bad Request", "application/json", b, strlen(b));
+        return 0;
+    }
+    const char *body = hdr_end + 4;
+    char method[16], target[512];
+    if (sscanf(raw, "%15s %511s", method, target) != 2) {
+        const char *b = "{\"error\":\"bad request line\"}";
+        write_http_resp(fd, 400, "Bad Request", "application/json", b, strlen(b));
+        return 0;
+    }
+    char path[256];
+    const char *q = strchr(target, '?');
+    if (q) {
+        size_t pl = (size_t)(q - target);
+        if (pl >= sizeof(path)) pl = sizeof(path) - 1;
+        memcpy(path, target, pl);
+        path[pl] = '\0';
+        q++;
+    } else {
+        snprintf(path, sizeof(path), "%s", target);
+    }
+
+    char ip_hdr[128], op_hdr[128], cid_q[96], cid_body[96];
+    get_header(raw, "X-Client-IP", ip_hdr, sizeof(ip_hdr));
+    get_header(raw, "X-Operator-Token", op_hdr, sizeof(op_hdr));
+    get_query_param(q, "client_id", cid_q, sizeof(cid_q));
+    cid_body[0] = '\0';
+    if (body[0] == '{') biscuit_json_get_str(body, "client_id", cid_body, sizeof(cid_body));
+    const char *cid = cid_q[0] ? cid_q : cid_body;
+
+    char vhash[25];
+    hash_visitor(d, ip_hdr, cid, vhash);
+    int64_t now_ms = now_mono_ms();
+
+    if (strcmp(path, "/healthz") == 0) {
+        write_http_resp(fd, 200, "OK", "text/plain", "ok\n", 3);
+        return 0;
+    }
+
+    if (strcmp(path, "/ai/stream") == 0 && strcmp(method, "GET") == 0) {
+        if (!sse_clients) {
+            const char *e = "{\"error\":\"sse unavailable\"}";
+            write_http_resp(fd, 503, "Service Unavailable", "application/json", e, strlen(e));
+            return 0;
+        }
+        int slot = -1;
+        for (int i = 0; i < DAEMON_MAX_SSE; i++) {
+            if (sse_clients[i].fd < 0) { slot = i; break; }
+        }
+        if (slot < 0) {
+            const char *e = "{\"error\":\"too many stream subscribers\"}";
+            write_http_resp(fd, 503, "Service Unavailable", "application/json", e, strlen(e));
+            return 0;
+        }
+        char since_s[32];
+        uint64_t since = 0;
+        if (get_query_param(q, "since", since_s, sizeof(since_s)) == 0) {
+            since = strtoull(since_s, NULL, 10);
+        }
+
+        int yes = 1;
+        (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
+
+        sse_client_t *sc = &sse_clients[slot];
+        memset(sc, 0, sizeof(*sc));
+        sc->fd = fd;
+        sc->last_seq = since;
+        sc->last_write_ms = now_ms;
+        sc->last_tx_ms = now_ms;
+        snprintf(sc->vhash, sizeof(sc->vhash), "%s", vhash);
+        if (cid && cid[0]) snprintf(sc->client_id, sizeof(sc->client_id), "%s", cid);
+
+        static const char sse_hdr[] =
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: text/event-stream; charset=utf-8\r\n"
+            "Cache-Control: no-cache, no-store\r\n"
+            "Connection: keep-alive\r\n"
+            "X-Accel-Buffering: no\r\n\r\n";
+        sse_append(sc, sse_hdr, sizeof(sse_hdr) - 1);
+
+        pthread_mutex_lock(&d->lock);
+        if (sc->client_id[0]) {
+            record_spectator_locked(d, vhash, now_ms);
+        }
+        refresh_vitals_locked(d, now_ms);
+        maintenance_locked(d, now_ms);
+        if (d->thermal_cooldown && d->soc_c > 0 && d->soc_c < THERMAL_RESUME_C) {
+            d->thermal_cooldown = 0;
+            d->status_ver++;
+        }
+        sse_push_status_locked(d, sc, now_ms);
+        sse_pump_events_locked(d, sc, now_ms);
+        pthread_mutex_unlock(&d->lock);
+
+        if (sse_flush(sc, now_ms) < 0) {
+            sse_close(sc);
+        }
+        return 1;
+    }
+
+    char resp[DAEMON_RESP_CAP];
+
+    if (strcmp(path, "/ai/status") == 0 && strcmp(method, "GET") == 0) {
+        pthread_mutex_lock(&d->lock);
+        refresh_vitals_locked(d, now_ms);
+        maintenance_locked(d, now_ms);
+        if (d->thermal_cooldown && d->soc_c > 0 && d->soc_c < THERMAL_RESUME_C) {
+            d->thermal_cooldown = 0;
+            bump_status_locked(d);
+        }
+        int n = format_status_json_locked(d, now_ms, vhash, 0, resp, sizeof(resp));
+        pthread_mutex_unlock(&d->lock);
+        if (n < 0) {
+            const char *e = "{\"error\":\"status format error\"}";
+            write_http_resp(fd, 500, "Internal Server Error", "application/json", e, strlen(e));
+        } else {
+            write_http_resp(fd, 200, "OK", "application/json", resp, (size_t)n);
+        }
+        return 0;
+    }
+
+    if (strcmp(path, "/ai/poll") == 0 && strcmp(method, "GET") == 0) {
+        char since_s[32];
+        uint64_t since = 0;
+        if (get_query_param(q, "since", since_s, sizeof(since_s)) == 0) {
+            since = strtoull(since_s, NULL, 10);
+        }
+        const bsct_header_t *h = &d->engine->model.header;
+
+        pthread_mutex_lock(&d->lock);
+        record_spectator_locked(d, vhash, now_ms);
+        if (d->active_hash[0] && strcmp(d->active_hash, vhash) == 0) {
+            d->active_last_seen_ms = now_ms;
+        }
+        int qi = find_in_queue_locked(d, vhash);
+        if (qi >= 0) d->queue[qi].last_seen_ms = now_ms;
+        refresh_vitals_locked(d, now_ms);
+        maintenance_locked(d, now_ms);
+        if (d->thermal_cooldown && d->soc_c > 0 && d->soc_c < THERMAL_RESUME_C) d->thermal_cooldown = 0;
+
+        int is_active = (d->active_hash[0] && strcmp(d->active_hash, vhash) == 0);
+        qi = find_in_queue_locked(d, vhash);
+        int qpos = qi >= 0 ? (qi + 1) : 0;
+        int64_t rem_ms = is_active ? (LEASE_MAX_MS - (now_ms - d->active_started_ms)) : 0;
+        if (rem_ms < 0) rem_ms = 0;
+        int64_t idle_ms = is_active ? (now_ms - d->active_last_active_ms) : 0;
+        int prompts_left = is_active ? (LEASE_MAX_PROMPTS - d->prompts_used) : 0;
+        int eta_s = qpos > 0 ? (qpos * 35) : 0;
+
+        size_t pos = (size_t)snprintf(
+            resp, sizeof(resp),
+            "{\"seq\":%llu,\"generating\":%s,\"thermal_cooldown\":%s,"
+            "\"act_mode\":\"%s\",\"fsm_enabled\":%s,\"spectators\":%d,"
+            "\"model\":{\"name\":\"%s\",\"vocab_size\":%u,\"layers\":%u,"
+            "\"body_quant\":\"%s\",\"lm_head_quant\":\"%s\",\"prefix_len\":%u,\"max_seq_len\":%u},"
+            "\"vitals\":{\"cpu_c\":%.1f,\"soc_c\":%.1f,\"ram_free_mib\":%d,\"ram_total_mib\":%d},"
+            "\"lease\":{\"you_are_active\":%s,\"you_are_queued\":%s,\"queue_position\":%d,"
+            "\"queue_len\":%d,\"eta_s\":%d,\"active_remaining_s\":%lld,\"prompts_left\":%d,\"idle_s\":%lld},"
+            "\"events\":[",
+            (unsigned long long)d->next_seq,
+            d->generating ? "true" : "false",
+            d->thermal_cooldown ? "true" : "false",
+            d->act_mode == BSCT_ACT_Q5 ? "q5" : "q8",
+            d->fsm_enabled ? "true" : "false",
+            count_spectators_locked(d, now_ms),
+            h->model_name, h->vocab_size, h->num_layers,
+            bsct_quant_name(h->body_quant), bsct_quant_name(h->lm_head_quant),
+            d->engine->prefix_len, h->max_seq_len,
+            d->cpu_c, d->soc_c, d->ram_free_mib, d->ram_total_mib,
+            is_active ? "true" : "false",
+            qpos > 0 ? "true" : "false",
+            qpos, d->queue_len, eta_s,
+            (long long)(rem_ms / 1000LL), prompts_left, (long long)(idle_ms / 1000LL)
+        );
+
+        uint64_t oldest_avail = d->next_seq > DAEMON_RING_SIZE ? (d->next_seq - DAEMON_RING_SIZE + 1) : 1;
+        uint64_t start_seq = since + 1;
+        int truncated = 0;
+        if (start_seq < oldest_avail) {
+            start_seq = oldest_avail;
+            if (since > 0) truncated = 1;
+        }
+        int emitted = 0;
+        for (uint64_t s = start_seq; s <= d->next_seq && emitted < 128; s++) {
+            const daemon_event_t *ev = &d->events[(s - 1) % DAEMON_RING_SIZE];
+            if (ev->seq != s) continue;
+            size_t el = strlen(ev->json);
+            if (pos + el + 48 >= sizeof(resp)) { truncated = 1; break; }
+            if (emitted > 0) resp[pos++] = ',';
+            memcpy(resp + pos, ev->json, el);
+            pos += el;
+            emitted++;
+        }
+        pos += (size_t)snprintf(resp + pos, sizeof(resp) - pos, "],\"truncated\":%s}", truncated ? "true" : "false");
+        pthread_mutex_unlock(&d->lock);
+        write_http_resp(fd, 200, "OK", "application/json", resp, pos);
+        return 0;
+    }
+
+    if (strcmp(path, "/ai/lease") == 0 && strcmp(method, "POST") == 0) {
+        char action[32];
+        action[0] = '\0';
+        biscuit_json_get_str(body, "action", action, sizeof(action));
+
+        pthread_mutex_lock(&d->lock);
+        record_spectator_locked(d, vhash, now_ms);
+        maintenance_locked(d, now_ms);
+
+        if (strcmp(action, "release") == 0) {
+            if (d->active_hash[0] && strcmp(d->active_hash, vhash) == 0) {
+                d->active_hash[0] = '\0';
+                d->prompts_used = 0;
+                d->cancel_gen = 1;
+                d->status_ver++;
+                append_event_locked(d, "\"type\":\"lease_change\",\"event\":\"released\",\"reason\":\"voluntary\"");
+                maintenance_locked(d, now_ms);
+            } else {
+                int qi = find_in_queue_locked(d, vhash);
+                if (qi >= 0) {
+                    for (int i = qi + 1; i < d->queue_len; i++) d->queue[i - 1] = d->queue[i];
+                    d->queue_len--;
+                    bump_status_locked(d);
+                }
+            }
+            pthread_mutex_unlock(&d->lock);
+            const char *ok = "{\"ok\":true,\"released\":true}";
+            write_http_resp(fd, 200, "OK", "application/json", ok, strlen(ok));
+            return 0;
+        }
+
+        int is_active = (d->active_hash[0] && strcmp(d->active_hash, vhash) == 0);
+        if (is_active) {
+            d->active_last_seen_ms = now_ms;
+        } else if (find_in_queue_locked(d, vhash) >= 0) {
+            d->queue[find_in_queue_locked(d, vhash)].last_seen_ms = now_ms;
+        } else if (!d->active_hash[0]) {
+            strcpy(d->active_hash, vhash);
+            d->active_started_ms = now_ms;
+            d->active_last_active_ms = now_ms;
+            d->active_last_seen_ms = now_ms;
+            d->prompts_used = 0;
+            d->need_kv_reset = 1;
+            pthread_cond_signal(&d->gen_cv);
+            char ev[160];
+            snprintf(ev, sizeof(ev), "\"type\":\"lease_change\",\"event\":\"granted\",\"queue_len\":%d", d->queue_len);
+            d->status_ver++;
+            append_event_locked(d, ev);
+            is_active = 1;
+        } else if (d->queue_len < DAEMON_QUEUE_CAP) {
+            strcpy(d->queue[d->queue_len].hash, vhash);
+            d->queue[d->queue_len].joined_ms = now_ms;
+            d->queue[d->queue_len].last_seen_ms = now_ms;
+            d->queue_len++;
+            bump_status_locked(d);
+        } else {
+            pthread_mutex_unlock(&d->lock);
+            const char *full = "{\"ok\":false,\"error\":\"queue full\"}";
+            write_http_resp(fd, 429, "Too Many Requests", "application/json", full, strlen(full));
+            return 0;
+        }
+
+        int qi = find_in_queue_locked(d, vhash);
+        int qpos = qi >= 0 ? qi + 1 : 0;
+        int64_t rem_ms = is_active ? (LEASE_MAX_MS - (now_ms - d->active_started_ms)) : 0;
+        if (rem_ms < 0) rem_ms = 0;
+        int n = snprintf(
+            resp, sizeof(resp),
+            "{\"ok\":true,\"you_are_active\":%s,\"you_are_queued\":%s,"
+            "\"queue_position\":%d,\"queue_len\":%d,\"active_remaining_s\":%lld,\"prompts_left\":%d}",
+            is_active ? "true" : "false", qpos > 0 ? "true" : "false",
+            qpos, d->queue_len, (long long)(rem_ms / 1000LL),
+            is_active ? (LEASE_MAX_PROMPTS - d->prompts_used) : 0
+        );
+        pthread_mutex_unlock(&d->lock);
+        write_http_resp(fd, 200, "OK", "application/json", resp, (size_t)n);
+        return 0;
+    }
+
+    if (strcmp(path, "/ai/prompt") == 0 && strcmp(method, "POST") == 0) {
+        char prompt[512];
+        if (biscuit_json_get_str(body, "prompt", prompt, sizeof(prompt)) != 0 || !prompt[0]) {
+            const char *e = "{\"ok\":false,\"error\":\"missing prompt\"}";
+            write_http_resp(fd, 400, "Bad Request", "application/json", e, strlen(e));
+            return 0;
+        }
+        if (strlen(prompt) > 400) prompt[400] = '\0';
+
+        pthread_mutex_lock(&d->lock);
+        maintenance_locked(d, now_ms);
+        if (!d->active_hash[0] || strcmp(d->active_hash, vhash) != 0) {
+            pthread_mutex_unlock(&d->lock);
+            const char *e = "{\"ok\":false,\"error\":\"you do not hold the active lease\"}";
+            write_http_resp(fd, 403, "Forbidden", "application/json", e, strlen(e));
+            return 0;
+        }
+        if (d->thermal_cooldown) {
+            pthread_mutex_unlock(&d->lock);
+            const char *e = "{\"ok\":false,\"error\":\"thermal_cooldown\"}";
+            write_http_resp(fd, 503, "Service Unavailable", "application/json", e, strlen(e));
+            return 0;
+        }
+        if (d->generating || d->pending_prompt) {
+            pthread_mutex_unlock(&d->lock);
+            const char *e = "{\"ok\":false,\"error\":\"generation already in progress\"}";
+            write_http_resp(fd, 409, "Conflict", "application/json", e, strlen(e));
+            return 0;
+        }
+        if (d->prompts_used >= LEASE_MAX_PROMPTS) {
+            pthread_mutex_unlock(&d->lock);
+            const char *e = "{\"ok\":false,\"error\":\"prompt limit reached\"}";
+            write_http_resp(fd, 429, "Too Many Requests", "application/json", e, strlen(e));
+            return 0;
+        }
+
+        strcpy(d->prompt_buf, prompt);
+        d->pending_prompt = 1;
+        d->prompts_used++;
+        d->active_last_active_ms = now_ms;
+        d->active_last_seen_ms = now_ms;
+        int left = LEASE_MAX_PROMPTS - d->prompts_used;
+        pthread_cond_signal(&d->gen_cv);
+        pthread_mutex_unlock(&d->lock);
+
+        int n = snprintf(resp, sizeof(resp), "{\"ok\":true,\"accepted\":true,\"prompts_left\":%d}", left);
+        write_http_resp(fd, 202, "Accepted", "application/json", resp, (size_t)n);
+        return 0;
+    }
+
+    if (strcmp(path, "/ai/config") == 0 && strcmp(method, "POST") == 0) {
+        pthread_mutex_lock(&d->lock);
+        int is_op = (d->cfg.operator_token && d->cfg.operator_token[0] &&
+                     strcmp(op_hdr, d->cfg.operator_token) == 0);
+        int is_active = (d->active_hash[0] && strcmp(d->active_hash, vhash) == 0);
+        if (d->cfg.operator_token && d->cfg.operator_token[0] && !is_op && !is_active) {
+            pthread_mutex_unlock(&d->lock);
+            const char *e = "{\"ok\":false,\"error\":\"unauthorized\"}";
+            write_http_resp(fd, 403, "Forbidden", "application/json", e, strlen(e));
+            return 0;
+        }
+        char mode[16];
+        int changed = 0;
+        if (biscuit_json_get_str(body, "act_mode", mode, sizeof(mode)) == 0) {
+            int nm = d->act_mode;
+            if (strcasecmp(mode, "q5") == 0) nm = BSCT_ACT_Q5;
+            else if (strcasecmp(mode, "q8") == 0) nm = BSCT_ACT_Q8;
+            if (nm != d->act_mode) { d->act_mode = nm; changed = 1; }
+        }
+        int fsm_val = 0;
+        if (biscuit_json_get_bool(body, "fsm", &fsm_val) == 0) {
+            int nf = fsm_val ? 1 : 0;
+            if (nf != d->fsm_enabled) { d->fsm_enabled = nf; changed = 1; }
+        }
+        if (changed) {
+            if (d->generating) d->cancel_gen = 1;
+            d->need_kv_reset = 1;
+            pthread_cond_signal(&d->gen_cv);
+        }
+        char ev[160];
+        snprintf(ev, sizeof(ev), "\"type\":\"config_change\",\"act_mode\":\"%s\",\"fsm_enabled\":%s",
+                 d->act_mode == BSCT_ACT_Q5 ? "q5" : "q8", d->fsm_enabled ? "true" : "false");
+        d->status_ver++;
+        append_event_locked(d, ev);
+        int n = snprintf(resp, sizeof(resp), "{\"ok\":true,\"act_mode\":\"%s\",\"fsm_enabled\":%s}",
+                         d->act_mode == BSCT_ACT_Q5 ? "q5" : "q8", d->fsm_enabled ? "true" : "false");
+        pthread_mutex_unlock(&d->lock);
+        write_http_resp(fd, 200, "OK", "application/json", resp, (size_t)n);
+        return 0;
+    }
+
+    const char *nf = "{\"error\":\"not found\"}";
+    write_http_resp(fd, 404, "Not Found", "application/json", nf, strlen(nf));
+    return 0;
+}
+
+static int listen_unix(const char *path) {
+    unlink(path);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    if (strlen(path) >= sizeof(addr.sun_path)) { close(fd); return -1; }
+    strcpy(addr.sun_path, path);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) { close(fd); return -1; }
+    chmod(path, 0660);
+    if (listen(fd, 32) != 0) { close(fd); unlink(path); return -1; }
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+    return fd;
+}
+
+static int listen_tcp(const char *hp) {
+    char host[64] = "127.0.0.1", port[16] = "8082";
+    const char *colon = strrchr(hp, ':');
+    if (colon) {
+        size_t hl = (size_t)(colon - hp);
+        if (hl >= sizeof(host)) hl = sizeof(host) - 1;
+        memcpy(host, hp, hl);
+        host[hl] = '\0';
+        snprintf(port, sizeof(port), "%s", colon + 1);
+    } else {
+        snprintf(port, sizeof(port), "%s", hp);
+    }
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE;
+    if (getaddrinfo(host, port, &hints, &res) != 0 || !res) return -1;
+    int fd = -1;
+    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd < 0) continue;
+        int yes = 1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+        if (bind(fd, ai->ai_addr, ai->ai_addrlen) == 0 && listen(fd, 32) == 0) {
+            fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+            break;
+        }
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(res);
+    return fd;
+}
+
+typedef struct {
+    int     fd;
+    char    buf[DAEMON_REQ_CAP];
+    size_t  len;
+    int64_t opened_ms;
+} client_conn_t;
+
+static int request_complete(const char *buf, size_t len) {
+    const char *hdr_end = strstr(buf, "\r\n\r\n");
+    if (!hdr_end) return 0;
+    size_t hdr_len = (size_t)((hdr_end + 4) - buf);
+    char cl_hdr[32];
+    if (get_header(buf, "Content-Length", cl_hdr, sizeof(cl_hdr)) == 0) {
+        size_t need = (size_t)strtoul(cl_hdr, NULL, 10);
+        if (need > DAEMON_REQ_CAP - hdr_len - 1) return 1;
+        return len >= hdr_len + need;
+    }
+    return 1;
+}
+
+int biscuit_daemon_run(biscuit_engine_t *engine, const biscuit_daemon_cfg_t *cfg) {
+    if (cfg->apply_limits) {
+#if defined(__linux__)
+        int ni = nice(10);
+        (void)ni;
+        struct rlimit rl;
+        rl.rlim_cur = rl.rlim_max = 256ULL * 1024ULL * 1024ULL;
+        setrlimit(RLIMIT_AS, &rl);
+#endif
+    }
+
+    g_stop = 0;
+    signal(SIGINT, handle_signal);
+    signal(SIGTERM, handle_signal);
+    signal(SIGPIPE, SIG_IGN);
+
+    daemon_state_t *d = (daemon_state_t *)calloc(1, sizeof(daemon_state_t));
+    if (!d) return -1;
+    d->engine = engine;
+    d->cfg = *cfg;
+    d->act_mode = cfg->act_mode;
+    d->fsm_enabled = cfg->fsm_enabled;
+    d->wake_pipe[0] = -1;
+    d->wake_pipe[1] = -1;
+    pthread_mutex_init(&d->lock, NULL);
+    pthread_cond_init(&d->gen_cv, NULL);
+
+    if (pipe(d->wake_pipe) == 0) {
+        for (int i = 0; i < 2; i++) {
+            fcntl(d->wake_pipe[i], F_SETFL, fcntl(d->wake_pipe[i], F_GETFL, 0) | O_NONBLOCK);
+            fcntl(d->wake_pipe[i], F_SETFD, FD_CLOEXEC);
+        }
+    } else {
+        d->wake_pipe[0] = -1;
+        d->wake_pipe[1] = -1;
+    }
+
+    sse_client_t *sse_clients = (sse_client_t *)calloc(DAEMON_MAX_SSE, sizeof(sse_client_t));
+    if (!sse_clients) {
+        if (d->wake_pipe[0] >= 0) close(d->wake_pipe[0]);
+        if (d->wake_pipe[1] >= 0) close(d->wake_pipe[1]);
+        pthread_cond_destroy(&d->gen_cv);
+        pthread_mutex_destroy(&d->lock);
+        free(d);
+        return -1;
+    }
+    for (int i = 0; i < DAEMON_MAX_SSE; i++) sse_clients[i].fd = -1;
+
+    int ur = open("/dev/urandom", O_RDONLY);
+    if (ur >= 0) {
+        ssize_t n = read(ur, d->salt, sizeof(d->salt));
+        (void)n;
+        close(ur);
+    } else {
+        uint64_t t = (uint64_t)time(NULL) ^ ((uint64_t)getpid() << 24);
+        memcpy(d->salt, &t, 8);
+    }
+
+    int unix_fd = (cfg->unix_path && cfg->unix_path[0]) ? listen_unix(cfg->unix_path) : -1;
+    int tcp_fd  = (cfg->tcp_addr && cfg->tcp_addr[0]) ? listen_tcp(cfg->tcp_addr) : -1;
+    if (unix_fd < 0 && tcp_fd < 0) {
+        fprintf(stderr, "biscuit-llm: failed to bind any listener socket\n");
+        free(sse_clients);
+        if (d->wake_pipe[0] >= 0) close(d->wake_pipe[0]);
+        if (d->wake_pipe[1] >= 0) close(d->wake_pipe[1]);
+        pthread_cond_destroy(&d->gen_cv);
+        pthread_mutex_destroy(&d->lock);
+        free(d);
+        return -1;
+    }
+
+    if (unix_fd >= 0) fprintf(stderr, "biscuit-llm: listening unix:%s\n", cfg->unix_path);
+    if (tcp_fd >= 0)  fprintf(stderr, "biscuit-llm: listening tcp:%s\n", cfg->tcp_addr);
+
+    if (pthread_create(&d->gen_thread, NULL, gen_thread_entry, d) != 0) {
+        if (unix_fd >= 0) close(unix_fd);
+        if (tcp_fd >= 0) close(tcp_fd);
+        free(sse_clients);
+        if (d->wake_pipe[0] >= 0) close(d->wake_pipe[0]);
+        if (d->wake_pipe[1] >= 0) close(d->wake_pipe[1]);
+        pthread_cond_destroy(&d->gen_cv);
+        pthread_mutex_destroy(&d->lock);
+        free(d);
+        return -1;
+    }
+
+    client_conn_t conns[DAEMON_MAX_CONNS];
+    for (int i = 0; i < DAEMON_MAX_CONNS; i++) conns[i].fd = -1;
+
+    while (!g_stop) {
+        struct pollfd pfds[3 + DAEMON_MAX_CONNS + DAEMON_MAX_SSE];
+        int pmap[3 + DAEMON_MAX_CONNS + DAEMON_MAX_SSE];
+        int nfds = 0;
+        if (unix_fd >= 0)         { pfds[nfds].fd = unix_fd;         pfds[nfds].events = POLLIN; pmap[nfds++] = -1; }
+        if (tcp_fd >= 0)          { pfds[nfds].fd = tcp_fd;          pfds[nfds].events = POLLIN; pmap[nfds++] = -2; }
+        if (d->wake_pipe[0] >= 0) { pfds[nfds].fd = d->wake_pipe[0]; pfds[nfds].events = POLLIN; pmap[nfds++] = -3; }
+        for (int i = 0; i < DAEMON_MAX_CONNS; i++) {
+            if (conns[i].fd >= 0) {
+                pfds[nfds].fd = conns[i].fd;
+                pfds[nfds].events = POLLIN;
+                pmap[nfds++] = i;
+            }
+        }
+        for (int i = 0; i < DAEMON_MAX_SSE; i++) {
+            if (sse_clients[i].fd >= 0) {
+                pfds[nfds].fd = sse_clients[i].fd;
+                short evs = POLLIN;
+                if (sse_clients[i].out_len > sse_clients[i].out_off) evs |= POLLOUT;
+                pfds[nfds].events = evs;
+                pmap[nfds++] = 1000 + i;
+            }
+        }
+
+        int pr = poll(pfds, (nfds_t)nfds, 250);
+        int64_t now_ms = now_mono_ms();
+
+        if (pr > 0) {
+            for (int i = 0; i < nfds; i++) {
+                short rev = pfds[i].revents;
+                if (!rev) continue;
+                int tag = pmap[i];
+                if (tag == -3) {
+                    char drain[64];
+                    while (read(d->wake_pipe[0], drain, sizeof(drain)) > 0) {}
+                } else if (tag == -1 || tag == -2) {
+                    if (!(rev & (POLLIN | POLLHUP | POLLERR))) continue;
+                    int lfd = (tag == -1) ? unix_fd : tcp_fd;
+                    for (;;) {
+                        int cfd = accept(lfd, NULL, NULL);
+                        if (cfd < 0) break;
+                        int slot = -1;
+                        for (int c = 0; c < DAEMON_MAX_CONNS; c++) {
+                            if (conns[c].fd < 0) { slot = c; break; }
+                        }
+                        if (slot < 0) { close(cfd); continue; }
+                        fcntl(cfd, F_SETFL, fcntl(cfd, F_GETFL, 0) | O_NONBLOCK);
+                        conns[slot].fd = cfd;
+                        conns[slot].len = 0;
+                        conns[slot].buf[0] = '\0';
+                        conns[slot].opened_ms = now_ms;
+                    }
+                } else if (tag >= 1000) {
+                    sse_client_t *sc = &sse_clients[tag - 1000];
+                    if (sc->fd < 0) continue;
+                    if (rev & (POLLHUP | POLLERR | POLLNVAL)) {
+                        sse_close(sc);
+                        continue;
+                    }
+                    if (rev & POLLIN) {
+                        char peek;
+                        ssize_t rn = recv(sc->fd, &peek, 1, MSG_PEEK);
+                        if (rn == 0 || (rn < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
+                            sse_close(sc);
+                            continue;
+                        }
+                    }
+                    if ((rev & POLLOUT) && sse_flush(sc, now_ms) < 0) {
+                        sse_close(sc);
+                    }
+                } else {
+                    if (!(rev & (POLLIN | POLLHUP | POLLERR))) continue;
+                    client_conn_t *cc = &conns[tag];
+                    ssize_t n = recv(cc->fd, cc->buf + cc->len, DAEMON_REQ_CAP - 1 - cc->len, 0);
+                    if (n > 0) {
+                        cc->len += (size_t)n;
+                        cc->buf[cc->len] = '\0';
+                        if (request_complete(cc->buf, cc->len) || cc->len >= DAEMON_REQ_CAP - 1) {
+                            int upgraded = handle_http_request(d, cc->fd, cc->buf, sse_clients);
+                            if (!upgraded) close(cc->fd);
+                            cc->fd = -1;
+                        }
+                    } else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
+                        close(cc->fd);
+                        cc->fd = -1;
+                    }
+                }
+            }
+        }
+
+        /* Drop stale half-open client sockets */
+        for (int c = 0; c < DAEMON_MAX_CONNS; c++) {
+            if (conns[c].fd >= 0 && now_ms - conns[c].opened_ms > 2000) {
+                close(conns[c].fd);
+                conns[c].fd = -1;
+            }
+        }
+
+        /* Periodic queue/lease maintenance + immediate SSE fan-out */
+        pthread_mutex_lock(&d->lock);
+        maintenance_locked(d, now_ms);
+        int any_sse = 0;
+        for (int i = 0; i < DAEMON_MAX_SSE; i++) {
+            if (sse_clients[i].fd >= 0) { any_sse = 1; break; }
+        }
+        if (any_sse) {
+            refresh_vitals_locked(d, now_ms);
+            if (d->thermal_cooldown && d->soc_c > 0 && d->soc_c < THERMAL_RESUME_C) {
+                d->thermal_cooldown = 0;
+                d->status_ver++;
+            }
+            for (int i = 0; i < DAEMON_MAX_SSE; i++) {
+                sse_client_t *sc = &sse_clients[i];
+                if (sc->fd < 0) continue;
+                sse_pump_events_locked(d, sc, now_ms);
+                if (d->status_ver != sc->last_status_ver ||
+                    now_ms - sc->last_status_ms >= SSE_STATUS_INTERVAL_MS) {
+                    sse_push_status_locked(d, sc, now_ms);
+                } else if (now_ms - sc->last_tx_ms >= SSE_KEEPALIVE_INTERVAL_MS) {
+                    static const char ka[] = ": keepalive\n\n";
+                    if (sse_append(sc, ka, sizeof(ka) - 1)) sc->last_tx_ms = now_ms;
+                }
+            }
+        }
+        pthread_mutex_unlock(&d->lock);
+
+        /* Flush all SSE subscribers outside d->lock and drop stalled/broken clients */
+        for (int i = 0; i < DAEMON_MAX_SSE; i++) {
+            sse_client_t *sc = &sse_clients[i];
+            if (sc->fd < 0) continue;
+            if (sc->out_len > sc->out_off) {
+                if (sse_flush(sc, now_ms) < 0) {
+                    sse_close(sc);
+                    continue;
+                }
+                if (sc->out_len > sc->out_off && now_ms - sc->last_write_ms > SSE_STALL_DROP_MS) {
+                    sse_close(sc);
+                }
+            }
+        }
+    }
+
+    pthread_mutex_lock(&d->lock);
+    pthread_cond_broadcast(&d->gen_cv);
+    pthread_mutex_unlock(&d->lock);
+    pthread_join(d->gen_thread, NULL);
+
+    for (int i = 0; i < DAEMON_MAX_SSE; i++) sse_close(&sse_clients[i]);
+    free(sse_clients);
+    for (int c = 0; c < DAEMON_MAX_CONNS; c++) {
+        if (conns[c].fd >= 0) close(conns[c].fd);
+    }
+    if (d->wake_pipe[0] >= 0) close(d->wake_pipe[0]);
+    if (d->wake_pipe[1] >= 0) close(d->wake_pipe[1]);
+    if (unix_fd >= 0) {
+        close(unix_fd);
+        if (cfg->unix_path) unlink(cfg->unix_path);
+    }
+    if (tcp_fd >= 0) close(tcp_fd);
+    set_mute_led(0);
+    pthread_cond_destroy(&d->gen_cv);
+    pthread_mutex_destroy(&d->lock);
+    free(d);
+    return 0;
+}

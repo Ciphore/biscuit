@@ -1,0 +1,63 @@
+namespace biscuit
+
+/// Physical Echo Dot volume button `evdev` reader (`gpio-keys` auto-scan + `event1`/`event2` fallback).
+/// On 64-bit Linux (`aarch64`/`amd64`), `struct input_event` is 24 bytes:
+///   `tv_sec (8B), tv_usec (8B), type (u16 @16), code (u16 @18), value (i32 @20)`.
+pub const EV_KEY: u16 = 1u16
+pub const KEY_VOLUMEDOWN: u16 = 114u16
+pub const KEY_VOLUMEUP: u16 = 115u16
+pub const BUTTON_DEBOUNCE_NS: u64 = 300_000_000u64
+pub const INPUT_EVENT_SIZE_64: u64 = 24u64
+
+@derive(Copy, Eq, Show)
+pub enum ButtonAction {
+    None,
+    CycleColor,
+    CyclePattern,
+}
+
+/// Decodes a single 24-byte `input_event` record (64-bit Linux layout).
+pub fn decode_input_event_64(ev: [u8]) -> ButtonAction {
+    if ev.len < 24u64 { return ButtonAction.None }
+    let ev_type = std.bytes.load_u16_le(ev, 16u64)
+    let code = std.bytes.load_u16_le(ev, 18u64)
+    let value = std.bytes.load_u32_le(ev, 20u64)
+    if ev_type != EV_KEY || value != 1u32 {
+        return ButtonAction.None
+    }
+    if code == KEY_VOLUMEUP { return ButtonAction.CycleColor }
+    if code == KEY_VOLUMEDOWN { return ButtonAction.CyclePattern }
+    ButtonAction.None
+}
+
+/// Scans `/sys/class/input/event0..15/device/name` for `"gpio-keys"`, falling back to
+/// `/dev/input/event1` and `/dev/input/event2`.
+pub fn discover_button_devices() -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    if !std.os.linux() { return found }
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let name_path = "/sys/class/input/event${i}/device/name"
+        match read_text_opt(name_path) {
+            .Some(name) => {
+                let t = name.trim()
+                if t == "gpio-keys" || t == "mtk-kpd" || t == "keys" {
+                    found.push("/dev/input/event${i}")
+                }
+            }
+            .None => ()
+        }
+        i += 1u64
+    }
+    if found.len() == 0u64 {
+        for cand in ["/dev/input/event1", "/dev/input/event2"] {
+            match try std.sys.Fs.exists(cand) {
+                .Ok(ok) => {
+                    if ok { found.push(cand.clone()) }
+                }
+                .Err(_) => ()
+            }
+        }
+    }
+    found
+}

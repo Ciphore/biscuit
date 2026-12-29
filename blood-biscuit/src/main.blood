@@ -1,0 +1,475 @@
+namespace biscuit
+
+/// Entry point for `blood-biscuit`: fused pure-Blood Cloudflare Tunnel + Echo Dot web server
+/// + full hardware integration (IS31FL3236A ring, gpio-keys buttons, TSL2584TSV lux, PMUv3,
+/// opt-in `/dev/watchdog0`).
+pub struct RingLoopArgs {
+    pub site: SharedSite,
+    pub frame_path: str,
+    pub i2c_path: str,
+    pub leds_root: str,
+}
+
+pub fn run_ring_loop(move args: RingLoopArgs) needs { std.sys.Fs, std.sys.Clock, BiscuitSys } {
+    let hw = RingHardware.probe(args.frame_path, args.i2c_path, args.leds_root)
+    let supp = hw.supported()
+    std.sync.Shared.with(args.site.inner, { m =>
+        std.sync.Mutex.with(m, { mut inner =>
+            inner.ring_supported = supp
+            refresh_ring_cache_inner(mut inner)
+        })
+    })
+    let step: i64 = 0i64
+    while !args.site.is_shutdown() {
+        let (st, dirty) = std.sync.Shared.with(args.site.inner, { m =>
+            std.sync.Mutex.with(m, { mut inner =>
+                let d = inner.ring_dirty_hw
+                inner.ring_dirty_hw = false
+                (inner.ring.clone(), d)
+            })
+        })
+        if dirty { step = 0i64 }
+        if !supp || st.color.len == 0u64 || st.pattern == "solid" {
+            if supp && st.color.len > 0u64 {
+                let (pwm, drive_sum) = ring_effect_pwm(st, 0i64, hw.gamma_lut)
+                hw.write_pwm(pwm)
+                std.sync.Shared.with(args.site.atomics, { a =>
+                    std.sync.Atomic.store(a.ring_pwm_drive_sum, drive_sum.to_u64(), std.sync.Ordering.Relaxed)
+                })
+            }
+            std.time.sleep(std.time.millis(250i64))
+            continue
+        }
+        let (pwm, drive_sum) = ring_effect_pwm(st, step, hw.gamma_lut)
+        hw.write_pwm(pwm)
+        std.sync.Shared.with(args.site.atomics, { a =>
+            std.sync.Atomic.store(a.ring_pwm_drive_sum, drive_sum.to_u64(), std.sync.Ordering.Relaxed)
+        })
+        step += 1i64
+        let delay = ring_step_delay_ms(st.speed)
+        std.time.sleep(std.time.millis(delay.to_i64()))
+    }
+    hw.close()
+    args.site.drop()
+}
+
+pub struct HousekeepingArgs {
+    pub site: SharedSite,
+    pub pmu: PmuCounters,
+    pub als_dir: str,
+    pub alscal_path: str,
+    pub visits_path: str,
+    pub runtime_path: str,
+    pub watchdog_enabled: bool,
+    pub watchdog_path: str,
+}
+
+priv fn flush_dirty_state(site: SharedSite, visits_path: str, runtime_path: str, force: bool) needs { std.sys.Fs, BiscuitSys } {
+    let (v_bytes, r_bytes) = std.sync.Shared.with(site.inner, { m =>
+        std.sync.Mutex.with(m, { mut inner =>
+            let vb: Vec<u8> = if force || inner.visits.dirty {
+                inner.visits.dirty = false
+                encode_visitors_json(inner.visits)
+            } else {
+                []
+            }
+            let rb: Vec<u8> = if force || inner.runtime.dirty {
+                inner.runtime.dirty = false
+                encode_runtime_state_json(inner.runtime)
+            } else {
+                []
+            }
+            (vb, rb)
+        })
+    })
+    if v_bytes.len() > 0u64 {
+        atomic_write_file(visits_path, v_bytes.view_of(), true)
+    }
+    if r_bytes.len() > 0u64 {
+        atomic_write_file(runtime_path, r_bytes.view_of(), true)
+    }
+}
+
+pub fn run_housekeeping_loop(move args: HousekeepingArgs) needs { std.sys.Fs, std.sys.Clock, BiscuitSys } {
+    let als = AlsSensor.open_and_configure(args.als_dir, args.alscal_path)
+    // PMUv3 counters were opened on the main thread (inherit=1) BEFORE spawning any workers,
+    // so they count all worker threads across the entire process.
+    let pmu = args.pmu
+    let wd = Watchdog.open_if_enabled(args.watchdog_enabled, args.watchdog_path)
+    std.sync.Shared.with(args.site.atomics, { a =>
+        std.sync.Atomic.store(a.watchdog_enabled, if wd.enabled { 1u32 } else { 0u32 }, std.sync.Ordering.Relaxed)
+    })
+
+    // Initial snapshot right away.
+    refresh_snapshots(args.site, als, pmu, true)
+
+    let last_fast_ns = std.sys.Clock.now()
+    let last_persist_ns = last_fast_ns
+    let last_wd_ns = last_fast_ns
+
+    while !args.site.is_shutdown() {
+        std.time.sleep(std.time.millis(250i64))
+        let now_mono = std.sys.Clock.now()
+        if now_mono > last_fast_ns && (now_mono - last_fast_ns) >= 2_000_000_000u64 {
+            last_fast_ns = now_mono
+            let want_full = std.sync.Shared.with(args.site.snap, { m =>
+                std.sync.Mutex.with(m, { sc =>
+                    let demanded = sc.last_full_demand_mono_ns != 0u64
+                        && now_mono >= sc.last_full_demand_mono_ns
+                        && (now_mono - sc.last_full_demand_mono_ns) <= 45_000_000_000u64
+                    let stale = sc.full_snapshot_at_mono_ns == 0u64
+                        || (now_mono >= sc.full_snapshot_at_mono_ns && (now_mono - sc.full_snapshot_at_mono_ns) >= 10_000_000_000u64)
+                    demanded && stale
+                })
+            })
+            refresh_snapshots(args.site, als, pmu, want_full)
+        }
+        if now_mono > last_persist_ns && (now_mono - last_persist_ns) >= 3_000_000_000u64 {
+            last_persist_ns = now_mono
+            flush_dirty_state(args.site, args.visits_path, args.runtime_path, false)
+        }
+        if wd.enabled && now_mono > last_wd_ns && (now_mono - last_wd_ns) >= 10_000_000_000u64 {
+            last_wd_ns = now_mono
+            let _ = wd.pet()
+        }
+    }
+
+    // Graceful shutdown flush & disarm watchdog with magic 'V'!
+    let now_wall = std.sys.Clock.wall().ns
+    std.sync.Shared.with(args.site.inner, { m =>
+        std.sync.Mutex.with(m, { mut inner =>
+            inner.runtime.clean_shutdown_at_ns = now_wall
+            inner.runtime.dirty = true
+        })
+    })
+    flush_dirty_state(args.site, args.visits_path, args.runtime_path, true)
+    pmu.close()
+    wd.disarm()
+    args.site.drop()
+}
+
+pub fn run_buttons_loop(move site: SharedSite) needs { std.sys.Fs, std.sys.Clock, BiscuitSys } {
+    let devs = discover_button_devices()
+    if devs.len() == 0u64 { site.drop(); return }
+    let fds: Vec<i32> = []
+    for d in devs {
+        let fd = sys_open(d, O_RDONLY | std.os.O_NONBLOCK, 0u32)
+        if fd >= 0i32 { fds.push(fd) }
+    }
+    if fds.len() == 0u64 { site.drop(); return }
+    let last_up_ns: u64 = 0u64
+    let last_down_ns: u64 = 0u64
+    let buf: [u8; 24] = [0u8; 24]
+    while !site.is_shutdown() {
+        let got_any = false
+        for fd in fds {
+            let n = sys_read(fd, mut buf)
+            if n == 24i64 {
+                got_any = true
+                let now_mono = std.sys.Clock.now()
+                let action = decode_input_event_64(buf)
+                match action {
+                    ButtonAction.CycleColor => {
+                        if last_up_ns == 0u64 || (now_mono > last_up_ns && (now_mono - last_up_ns) >= BUTTON_DEBOUNCE_NS) {
+                            last_up_ns = now_mono
+                            let now_ns = std.sys.Clock.wall().ns
+                            let ring_path = std.sync.Shared.with(site.cfg, { c => c.ring_state_path.clone() })
+                            let ring_pub = std.sync.Shared.with(site.inner, { m =>
+                                std.sync.Mutex.with(m, { mut inner =>
+                                    inner.ring.color = next_ring_value(inner.ring.color, ring_color_cycle())
+                                    inner.ring.set_by = "volume + button"
+                                    inner.ring.updated_at_ns = now_ns
+                                    inner.ring.changes += 1u64
+                                    inner.ring_dirty_hw = true
+                                    refresh_ring_cache_inner(mut inner)
+                                    let p = encode_ring_state_json(inner.ring, true, false)
+                                    atomic_write_file(ring_path, p.view_of(), false)
+                                    encode_ring_state_json(inner.ring, true, inner.ring_supported)
+                                })
+                            })
+                            let rstr = try { std.bytes.to_str(ring_pub.view_of())? } catch { std.Malformed { .. } => "" }
+                            if rstr.len > 0u64 {
+                                let _ = site.bus.publish_live("ring", rstr)
+                            }
+                        }
+                    }
+                    ButtonAction.CyclePattern => {
+                        if last_down_ns == 0u64 || (now_mono > last_down_ns && (now_mono - last_down_ns) >= BUTTON_DEBOUNCE_NS) {
+                            last_down_ns = now_mono
+                            let now_ns = std.sys.Clock.wall().ns
+                            let ring_path = std.sync.Shared.with(site.cfg, { c => c.ring_state_path.clone() })
+                            let ring_pub = std.sync.Shared.with(site.inner, { m =>
+                                std.sync.Mutex.with(m, { mut inner =>
+                                    inner.ring.pattern = next_ring_value(inner.ring.pattern, ring_pattern_cycle())
+                                    inner.ring.set_by = "volume - button"
+                                    inner.ring.updated_at_ns = now_ns
+                                    inner.ring.changes += 1u64
+                                    inner.ring_dirty_hw = true
+                                    refresh_ring_cache_inner(mut inner)
+                                    let p = encode_ring_state_json(inner.ring, true, false)
+                                    atomic_write_file(ring_path, p.view_of(), false)
+                                    encode_ring_state_json(inner.ring, true, inner.ring_supported)
+                                })
+                            })
+                            let rstr = try { std.bytes.to_str(ring_pub.view_of())? } catch { std.Malformed { .. } => "" }
+                            if rstr.len > 0u64 {
+                                let _ = site.bus.publish_live("ring", rstr)
+                            }
+                        }
+                    }
+                    ButtonAction.None => ()
+                }
+            }
+        }
+        if !got_any {
+            std.time.sleep(std.time.millis(50i64))
+        }
+    }
+    for fd in fds { sys_close(fd) }
+    site.drop()
+}
+
+priv fn parse_cli(mut cfg: SiteConfig) -> bool needs { std.sys.Env, std.sys.Stdio } {
+    let i: u64 = 0u64
+    loop {
+        let .Some(arg) = std.sys.Env.arg(i) else { break }
+        if arg == "--version" || arg == "-v" {
+            try {
+                std.sys.Stdio.write_out("blood-biscuit 2026.11.2-blood-biscuit (Blood 0.0.26)\n")?
+            } catch { _ => () }
+            return false
+        } else if arg == "--token-file" {
+            i += 1u64
+            match std.sys.Env.arg(i) { .Some(v) => { cfg.token_file = v }, .None => () }
+        } else if arg == "--ha-connections" {
+            i += 1u64
+            match std.sys.Env.arg(i) {
+                .Some(v) => {
+                let n = try { std.num.parse_u64(v.trim())? } catch { _ => 4u64 }
+                cfg.ha_connections = if n < 1u64 { 1u8 } else if n > 16u64 { 16u8 } else { n.to_u8() }
+            }
+                .None => ()
+            }
+        } else if arg == "--listen" {
+            i += 1u64
+            match std.sys.Env.arg(i) { .Some(v) => { cfg.listen_addr = v }, .None => () }
+        } else if arg == "--metrics" {
+            i += 1u64
+            match std.sys.Env.arg(i) { .Some(v) => { cfg.metrics_addr = v }, .None => () }
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn main() {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, BiscuitSys } {
+        let cfg = load_site_config()
+        if !parse_cli(mut cfg) { return }
+
+        // Open signal watcher BEFORE spawning any worker threads (Linux signalfd mask inheritance!).
+        let sig_watcher = try {
+            std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("blood-biscuit: failed to open signal watcher: ${e}")
+                return
+            }
+        }
+
+        // Open PMUv3 counters BEFORE spawning any worker threads so `inherit=1` tracks
+        // cycles/instructions/misses across ALL tunnel, HTTP, ring, and housekeeping threads.
+        let pmu = PmuCounters.open()
+
+        let now_wall = std.sys.Clock.wall().ns
+        let now_mono = std.sys.Clock.now()
+
+        let visits = load_visitors(cfg.visits_path)
+        let ring = load_ring_state(cfg.ring_state_path)
+        let runtime = load_runtime_state(cfg.runtime_state_path)
+        consume_crash_record(cfg.crash_record_path, mut runtime, now_wall)
+        runtime.server_starts += 1u64
+        runtime.last_started_at_ns = now_wall
+        runtime.dirty = true
+        let op_token = load_or_create_operator_token(cfg.operator_key_path)
+
+        let atomics = SiteAtomics.new(cfg.ha_connections.to_u64(), cfg.watchdog_enabled)
+        let bin_bytes = read_self_binary_bytes()
+        std.sync.Atomic.store(atomics.binary_bytes, bin_bytes, std.sync.Ordering.Relaxed)
+
+        let inner = SiteInner {
+            visits,
+            active_visitors: Map.new<str, i64>(),
+            ring,
+            ring_supported: false,
+            ring_rate: RingRateLimiter.new(),
+            ring_dirty_hw: true,
+            ring_cached_json: [],
+            ring_cached_cf_hdrs: "",
+            ring_cached_cl: "0",
+            runtime,
+            operator_token: op_token,
+            start_wall_ns: now_wall,
+            start_mono_ns: now_mono,
+            prev_cpu_total: [],
+            prev_cpu_idle: [],
+            prev_cpu_all_total: 0u64,
+            prev_cpu_all_idle: 0u64,
+            prev_cpu_mono_ns: 0u64,
+            prev_net_rx: 0u64,
+            prev_net_tx: 0u64,
+            prev_net_mono_ns: 0u64,
+            prev_req_total: 0u64,
+            prev_req_mono_ns: 0u64,
+            current_rps: 0.0,
+            cached_storage_mono_ns: 0u64,
+            cached_storage: [],
+            last_pulse_stats_ready: false,
+            last_cpu_info: CpuInfo { cores: 0u64, overall_percent: 0.0, max_freq_mhz: 0u64, sampled: false, load_0: 0.0, load_1: 0.0, load_2: 0.0 },
+            last_mem_info: MemoryInfo { total_kb: 0u64, free_kb: 0u64, available_kb: 0u64, buffers_kb: 0u64, cached_kb: 0u64, used_kb: 0u64, used_percent: 0.0 },
+            last_thermal: [],
+            last_net_rx_sec: 0.0,
+            last_net_tx_sec: 0.0,
+            last_als: als_empty_reading(),
+            last_pmu: pmu_empty_sample(),
+            prev_pmu_cycles: 0u64,
+            prev_pmu_req_total: 0u64,
+            last_cycles_per_req: 0.0,
+            last_uptime_sec: 0.0,
+        }
+        refresh_ring_cache_inner(mut inner)
+
+        let listen_addr = cfg.listen_addr.clone()
+        let metrics_addr = cfg.metrics_addr.clone()
+        let frame_path = cfg.ring_device.clone()
+        let i2c_path = cfg.ring_i2c.clone()
+        let leds_root = cfg.ring_leds.clone()
+        let als_dir = cfg.als_dir.clone()
+        let alscal_path = cfg.alscal_path.clone()
+        let visits_path = cfg.visits_path.clone()
+        let runtime_path = cfg.runtime_state_path.clone()
+        let wd_enabled = cfg.watchdog_enabled
+        let wd_path = cfg.watchdog_path.clone()
+        let token_file = cfg.token_file.clone()
+        let ha_conns = cfg.ha_connections
+        let use_io_uring = cfg.use_io_uring
+
+        let site = SharedSite {
+            cfg: std.sync.Shared.new(move cfg),
+            atomics: std.sync.Shared.new(move atomics),
+            inner: std.sync.Shared.new(std.sync.Mutex.new(move inner)),
+            snap: std.sync.Shared.new(std.sync.Mutex.new(SnapshotCache.empty())),
+            bus: BroadcastBus.new(),
+        }
+
+        // Write startup runtime state right away.
+        flush_dirty_state(site, visits_path, runtime_path, true)
+
+        let threads: Vec<std.sys.Thread<()>> = []
+
+        // 1. Housekeeping thread (snapshots + persistence + ALS + PMU + watchdog).
+        let hk_args = HousekeepingArgs {
+            site: site.share(),
+            pmu,
+            als_dir,
+            alscal_path,
+            visits_path,
+            runtime_path,
+            watchdog_enabled: wd_enabled,
+            watchdog_path: wd_path,
+        }
+        match std.sys.Thread.spawn(move hk_args, std.sys.Thread.Options { name: .Some("housekeeping") }, { move a => run_housekeeping_loop(move a) }) {
+            .Ok(t) => threads.push(move t),
+            .Err(e) => {
+                e.arg.site.drop()
+                std.sys.Stdio.eprintln("blood-biscuit: failed to spawn housekeeping")
+            }
+        }
+
+        // 2. Ring animation thread.
+        let ring_args = RingLoopArgs { site: site.share(), frame_path, i2c_path, leds_root }
+        match std.sys.Thread.spawn(move ring_args, std.sys.Thread.Options { name: .Some("ring") }, { move a => run_ring_loop(move a) }) {
+            .Ok(t) => threads.push(move t),
+            .Err(e) => {
+                e.arg.site.drop()
+                std.sys.Stdio.eprintln("blood-biscuit: failed to spawn ring")
+            }
+        }
+
+        // 3. Button evdev thread (no-op on macOS).
+        if std.os.linux() {
+            match std.sys.Thread.spawn(site.share(), std.sys.Thread.Options { name: .Some("buttons") }, { move s => run_buttons_loop(move s) }) {
+                .Ok(t) => threads.push(move t),
+                .Err(e) => {
+                    e.arg.drop()
+                    std.sys.Stdio.eprintln("blood-biscuit: failed to spawn buttons")
+                }
+            }
+        }
+
+        // 4. Direct LAN HTTP server.
+        let http_args = HttpListenerArgs { site: site.share(), addr: listen_addr, is_metrics: false }
+        match std.sys.Thread.spawn(move http_args, std.sys.Thread.Options { name: .Some("http-lan") }, { move a => run_http_listener(move a) }) {
+            .Ok(t) => threads.push(move t),
+            .Err(e) => {
+                e.arg.site.drop()
+                std.sys.Stdio.eprintln("blood-biscuit: failed to spawn http-lan")
+            }
+        }
+
+        // 5. Local Prometheus metrics server.
+        if metrics_addr.len > 0u64 {
+            let m_args = HttpListenerArgs { site: site.share(), addr: metrics_addr, is_metrics: true }
+            match std.sys.Thread.spawn(move m_args, std.sys.Thread.Options { name: .Some("metrics") }, { move a => run_http_listener(move a) }) {
+                .Ok(t) => threads.push(move t),
+                .Err(e) => {
+                    e.arg.site.drop()
+                    std.sys.Stdio.eprintln("blood-biscuit: failed to spawn metrics")
+                }
+            }
+        }
+
+        // 6. Single background AI SSE bridge thread connecting to `ECHO_AI_ADDR`.
+        match std.sys.Thread.spawn(site.share(), std.sys.Thread.Options { name: .Some("ai-stream") }, { move s => run_ai_stream_bridge(move s) }) {
+            .Ok(t) => threads.push(move t),
+            .Err(e) => {
+                e.arg.drop()
+                std.sys.Stdio.eprintln("blood-biscuit: failed to spawn ai-stream")
+            }
+        }
+
+        // 7. Cloudflare Tunnel supervisor (when --token-file is supplied).
+        if token_file.len > 0u64 {
+            let sup_args = SupervisorArgs { site: site.share(), token_file, ha_connections: ha_conns, use_io_uring }
+            match std.sys.Thread.spawn(move sup_args, std.sys.Thread.Options { name: .Some("cf-supervisor") }, { move a => run_tunnel_supervisor(move a) }) {
+                .Ok(t) => threads.push(move t),
+                .Err(e) => {
+                    e.arg.site.drop()
+                    std.sys.Stdio.eprintln("blood-biscuit: failed to spawn cf-supervisor")
+                }
+            }
+        }
+
+        std.sys.Stdio.eprintln("blood-biscuit: ready (engine=blood 0.0.26)")
+
+        // Wait cleanly for SIGINT/SIGTERM or operator-initiated shutdown.
+        while !site.is_shutdown() {
+            match try std.sys.Signals.wait(sig_watcher, .Some(250_000_000u64)) {
+                .Ok(.Some(_sig)) => {
+                    std.sys.Stdio.eprintln("blood-biscuit: shutting down gracefully")
+                    site.request_shutdown()
+                    break
+                }
+                _ => ()
+            }
+        }
+
+        for t in move threads {
+            std.sys.Thread.join(move t)
+        }
+
+        let _ = try sig_watcher.close()
+        site.drop()
+        std.sys.Stdio.eprintln("blood-biscuit: shutdown complete")
+    }
+}

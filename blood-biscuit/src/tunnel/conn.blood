@@ -1,0 +1,1323 @@
+namespace biscuit
+
+/// Single HA Cloudflare Tunnel HTTP/2 + TLS 1.3 + Cap'n Proto RPC connection worker.
+/// - Default backend: `std.sys.Poll` (proven 4,961 req/s, 0.068 CPU-ms/req, 3.48 MiB RSS, 0 errors).
+/// - Opt-in `ECHO_IO_URING=1`: Linux `io_uring` multishot `POLL_ADD` (`SINGLE_ISSUER | DEFER_TASKRUN`)
+///   + 64 KiB `Net.recv_upto` (zero pbuf RSS commit, zero `-ENOBUFS` under 768-client bursts).
+/// - Coalesces `seal_and_flush_h2` once per `plain` batch (or mid-batch at >= 12 KiB).
+/// - Captures `bootstrap_cap` export ID from `Return(Q_BOOTSTRAP)` and sends `unregisterConnection`
+///   targeting `ImportedCap { export_id }` on graceful shutdown.
+priv const Q_BOOTSTRAP: u32 = 0u32
+priv const Q_REGISTER: u32 = 1u32
+priv const Q_UNREGISTER: u32 = 2u32
+priv const CONN_BUF_CAP: u64 = 65_536u64
+priv const COALESCE_FLUSH_BYTES: u64 = 12_288u64
+priv const URING_UD_POLL: u64 = 1u64
+priv const URING_UD_TIMER: u64 = 2u64
+priv const URING_TICK_NS: u64 = 50_000_000u64
+priv const TOKEN_NET: u64 = 1u64
+priv const TOKEN_WAKE: u64 = 2u64
+priv const MAX_SSE_PER_CONN: u64 = 256u64
+priv const SSE_BACKPRESSURE_LIMIT: u64 = 16_384u64
+priv const SSE_KA_CHECK_INTERVAL_NS: u64 = 1_000_000_000u64
+
+@derive(Copy, Eq)
+priv enum SseKind {
+    Live,
+    Ai,
+}
+
+@derive(Copy)
+priv struct SseSub {
+    pub stream_id: u32,
+    pub kind: SseKind,
+    pub last_seq: u64,
+    pub last_emit_ns: u64,
+}
+
+priv struct PendingStream {
+    pub id: u32,
+    pub kind: CfStreamKind,
+    pub method: str,
+    pub path: str,
+    pub query: str,
+    pub headers: Vec<(str, str)>,
+    pub body: Vec<u8>,
+    pub too_large: bool,
+}
+
+priv struct ConnState {
+    pub ctrl_stream: u32,
+    pub ctrl_rx: std.bytes.Bytes,
+    pub bootstrap_cap: Option<u32>,
+    pub registered: bool,
+    pub rotate_ip: bool,
+    pub unreg_sent: bool,
+    pub unreg_deadline_ns: u64,
+    pub pending: Vec<PendingStream>,
+    pub sse_subs: Vec<SseSub>,
+    pub wake_fd: i32,
+    pub last_ka_check_ns: u64,
+    pub running: bool,
+    pub disconnect_reason: str,
+}
+
+priv fn remove_sse_sub(site: SharedSite, mut cs: ConnState, stream_id: u32) {
+    if cs.sse_subs.len() == 0u64 { return }
+    let removed: i64 = 0i64
+    let kept: Vec<SseSub> = []
+    for sub in cs.sse_subs {
+        if sub.stream_id == stream_id {
+            removed += 1i64
+        } else {
+            kept.push(sub)
+        }
+    }
+    if removed > 0i64 {
+        cs.sse_subs = move kept
+        std.sync.Shared.with(site.atomics, { a =>
+            let _ = std.sync.Atomic.fetch_sub(a.sse_active_streams, removed, std.sync.Ordering.Relaxed)
+        })
+    }
+}
+
+priv fn build_sse_cf_h2_head() -> Vec<http.H2Field> {
+    build_cf_h2_response_head(
+        200u16,
+        [
+            ("Content-Type", "text/event-stream; charset=utf-8"),
+            ("Cache-Control", "no-cache, no-store"),
+            ("X-Accel-Buffering", "no"),
+            ("X-Content-Type-Options", "nosniff"),
+        ],
+        false,
+        false,
+    )
+}
+
+priv fn subscribe_cf_sse(
+    site: SharedSite,
+    mut h2: http.H2Conn,
+    stream: u32,
+    raw_path: str,
+    is_ai: bool,
+    mut h2_tx: std.bytes.Bytes,
+    mut cs: ConnState,
+) needs { std.sys.Clock } {
+    std.sync.Shared.with(site.atomics, { a =>
+        let _ = std.sync.Atomic.fetch_add(a.requests_total, 1u64, std.sync.Ordering.Relaxed)
+        let _ = std.sync.Atomic.fetch_add(a.tunnel_requests_total, 1u64, std.sync.Ordering.Relaxed)
+        let _ = std.sync.Atomic.fetch_add(a.cf_hpack_fallback_responses, 1u64, std.sync.Ordering.Relaxed)
+    })
+    if cs.sse_subs.len() >= MAX_SSE_PER_CONN {
+        let resp = resp_json_str(503u16, "{\"error\":\"sse_cap_exceeded\"}", [])
+        send_h2_http_response(mut h2, stream, "GET", resp, mut h2_tx)
+        return
+    }
+    let hdr_ok = try {
+        h2.send_headers(stream, build_sse_cf_h2_head(), false, mut h2_tx)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !hdr_ok { return }
+
+    let (_, query) = split_path_query(raw_path)
+    let (init_bytes, last_seq) = if is_ai {
+        let connected = std.sync.Shared.with(site.atomics, { a =>
+            std.sync.Atomic.load(a.ai_stream_connected, std.sync.Ordering.Acquire) != 0u32
+        })
+        let since = parse_since_query(query)
+        build_ai_initial_chunk(site.bus, connected, since)
+    } else {
+        build_live_initial_chunk(site.bus)
+    }
+    let data_ok = try {
+        h2.send_data(stream, init_bytes.view_of(), false, mut h2_tx)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !data_ok {
+        h2.reset(stream, .Cancel, mut h2_tx)
+        return
+    }
+    let now_mono = std.sys.Clock.now()
+    cs.sse_subs.push(SseSub {
+        stream_id: stream,
+        kind: if is_ai { SseKind.Ai } else { SseKind.Live },
+        last_seq,
+        last_emit_ns: now_mono,
+    })
+    std.sync.Shared.with(site.atomics, { a =>
+        let _ = std.sync.Atomic.fetch_add(a.sse_active_streams, 1i64, std.sync.Ordering.Relaxed)
+    })
+}
+
+/// Pushes newly published Live/AI events and 15s keepalives to all H2 SSE subscribers on this
+/// HA connection, dropping stalled/closed subscribers cleanly to bound memory.
+priv fn flush_sse_subscribers(
+    site: SharedSite,
+    fd: std.os.Fd,
+    mut session: tls.Session,
+    mut h2: http.H2Conn,
+    mut h2_tx: std.bytes.Bytes,
+    mut tls_tx: std.bytes.Bytes,
+    coalesce_bytes: u64,
+    mut cs: ConnState,
+    force_keepalive_check: bool,
+) needs { std.sys.Net, std.sys.Clock } {
+    if cs.sse_subs.len() == 0u64 { return }
+    let now_mono = std.sys.Clock.now()
+    let live_latest = site.bus.live_latest_seq()
+    let ai_latest = site.bus.ai_latest_seq()
+
+    let need_live = false
+    let need_ai = false
+    let min_live = live_latest
+    let min_ai = ai_latest
+    let need_ka = force_keepalive_check
+    for sub in cs.sse_subs {
+        if sub.kind is SseKind.Live {
+            if sub.last_seq < live_latest {
+                need_live = true
+                if sub.last_seq < min_live { min_live = sub.last_seq }
+            }
+        } else {
+            if sub.last_seq < ai_latest {
+                need_ai = true
+                if sub.last_seq < min_ai { min_ai = sub.last_seq }
+            }
+        }
+        if !need_ka && now_mono >= sub.last_emit_ns + SSE_KEEPALIVE_NS {
+            need_ka = true
+        }
+    }
+    if !need_live && !need_ai && !need_ka { return }
+
+    // Format each new event frame ONCE and reuse across all subscribers!
+    let live_frames: Vec<(u64, Vec<u8>)> = []
+    if need_live {
+        let (evs, _) = site.bus.live_events_since(min_live)
+        for ev in evs {
+            live_frames.push((ev.seq, format_sse_frame(ev.seq, ev.event_name, ev.json_payload)))
+        }
+    }
+    let ai_frames: Vec<(u64, Vec<u8>)> = []
+    if need_ai {
+        let (evs, _) = site.bus.ai_events_since(min_ai)
+        for ev in evs {
+            ai_frames.push((ev.seq, format_sse_frame(ev.seq, ev.event_name, ev.data_json)))
+        }
+    }
+
+    let orig_len: i64 = cs.sse_subs.len().to_i64()
+    let kept: Vec<SseSub> = Vec.with_capacity(cs.sse_subs.len())
+    let dropped: i64 = 0i64
+    let total_pushed: u64 = 0u64
+
+    for sub in move std.mem.take(mut cs.sse_subs) {
+        if h2.queued_out(sub.stream_id) > SSE_BACKPRESSURE_LIMIT {
+            h2.reset(sub.stream_id, .Cancel, mut h2_tx)
+            dropped += 1i64
+            continue
+        }
+        let s = sub
+        let sent_any = false
+        let alive = true
+        let frames = if s.kind is SseKind.Live { live_frames } else { ai_frames }
+        for fpair in frames {
+            let (fseq, fbytes) = fpair
+            if fseq <= s.last_seq { continue }
+            let ok = try {
+                h2.send_data(s.stream_id, fbytes.view_of(), false, mut h2_tx)?
+                true
+            } catch {
+                _ => false,
+            }
+            if !ok {
+                alive = false
+                break
+            }
+            s.last_seq = fseq
+            s.last_emit_ns = now_mono
+            sent_any = true
+            total_pushed += 1u64
+            if h2.queued_out(s.stream_id) > SSE_BACKPRESSURE_LIMIT {
+                alive = false
+                break
+            }
+        }
+        if alive && !sent_any && now_mono >= s.last_emit_ns + SSE_KEEPALIVE_NS {
+            let ka_ok = try {
+                h2.send_data(s.stream_id, b": keepalive\n\n", false, mut h2_tx)?
+                true
+            } catch {
+                _ => false,
+            }
+            if ka_ok && h2.queued_out(s.stream_id) <= SSE_BACKPRESSURE_LIMIT {
+                s.last_emit_ns = now_mono
+            } else {
+                alive = false
+            }
+        }
+        if alive {
+            kept.push(s)
+        } else {
+            h2.reset(s.stream_id, .Cancel, mut h2_tx)
+            dropped += 1i64
+        }
+        if !flush_if_coalesced(fd, mut session, mut h2_tx, mut tls_tx, coalesce_bytes, mut cs) {
+            // Exact accounting on mid-batch disconnect: defer will subtract `kept.len()`,
+            // so subtract `orig_len - kept.len()` here (covers both dropped and unvisited subs).
+            let exact_drop = orig_len - kept.len().to_i64()
+            cs.sse_subs = move kept
+            if exact_drop > 0i64 || total_pushed > 0u64 {
+                std.sync.Shared.with(site.atomics, { a =>
+                    if exact_drop > 0i64 {
+                        let _ = std.sync.Atomic.fetch_sub(a.sse_active_streams, exact_drop, std.sync.Ordering.Relaxed)
+                    }
+                    if total_pushed > 0u64 {
+                        let _ = std.sync.Atomic.fetch_add(a.sse_events_pushed, total_pushed, std.sync.Ordering.Relaxed)
+                    }
+                })
+            }
+            return
+        }
+    }
+    cs.sse_subs = move kept
+    if dropped > 0i64 || total_pushed > 0u64 {
+        std.sync.Shared.with(site.atomics, { a =>
+            if dropped > 0i64 {
+                let _ = std.sync.Atomic.fetch_sub(a.sse_active_streams, dropped, std.sync.Ordering.Relaxed)
+            }
+            if total_pushed > 0u64 {
+                let _ = std.sync.Atomic.fetch_add(a.sse_events_pushed, total_pushed, std.sync.Ordering.Relaxed)
+            }
+        })
+    }
+    if h2_tx.len() > 0u64 {
+        let ferr = seal_and_flush_h2(fd, mut session, mut h2_tx, mut tls_tx)
+        if ferr.len > 0u64 {
+            if cs.disconnect_reason.len == 0u64 { cs.disconnect_reason = ferr }
+            cs.running = false
+        }
+    }
+}
+
+priv fn take_pending_stream(mut list: Vec<PendingStream>, id: u32) -> Option<PendingStream> {
+    if list.len() == 0u64 { return Option.None }
+    let kept: Vec<PendingStream> = []
+    let out: Option<PendingStream> = Option.None
+    for item in move std.mem.take(mut list) {
+        if item.id == id && out is .None {
+            out = Option.Some(move item)
+        } else {
+            kept.push(move item)
+        }
+    }
+    list = move kept
+    out
+}
+
+priv fn append_pending_body(mut list: Vec<PendingStream>, id: u32, chunk: [u8]) {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].id == id {
+            if list[i].body.len() + chunk.len > MAX_HTTP_BODY_BYTES {
+                list[i].too_large = true
+            } else {
+                list[i].body.push_bytes(chunk)
+            }
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn drop_pending_stream(mut list: Vec<PendingStream>, id: u32) {
+    let _ = take_pending_stream(mut list, id)
+}
+
+priv fn flush_tls_tx(fd: std.os.Fd, mut tx: std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError } {
+    if tx.len() > 0u64 {
+        std.sys.Net.send(fd, tx.view_of())?
+        tx.clear()
+    }
+}
+
+/// Seals `h2_tx` into TLS 1.3 record(s) and flushes to `fd`, returning `""` on success or an
+/// exact error description string on failure.
+priv fn seal_and_flush_h2(
+    fd: std.os.Fd,
+    mut session: tls.Session,
+    mut h2_tx: std.bytes.Bytes,
+    mut tls_tx: std.bytes.Bytes,
+) -> str needs { std.sys.Net } {
+    if h2_tx.len() == 0u64 { return "" }
+    try {
+        tls_tx.reserve(tls.sealed_len(h2_tx.len()))
+        let _ = session.seal(h2_tx.view_of(), mut tls_tx)?
+        h2_tx.clear()
+        flush_tls_tx(fd, mut tls_tx)?
+        ""
+    } catch {
+        tls.Error.Alert { code, at } => "seal_alert:code=${code}:at=${at}",
+        tls.Error.Protocol { rule, at } => "seal_proto:${rule}:at=${at}",
+        tls.Error.Cert { fault, depth } => "seal_cert:${fault}:depth=${depth}",
+        tls.Error.Truncated { at } => "seal_trunc:at=${at}",
+        tls.Error.Io { fault } => "seal_io:${fault}",
+        std.sys.IoError { kind, path } => "send_io:${kind}:${path}",
+    }
+}
+
+priv fn recv_poll_timeout(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    wake_fd: i32,
+    mut rx: std.bytes.Bytes,
+    timeout_ms: u64,
+    tcp_quickack: bool,
+) -> (i64, bool, str) needs { std.sys.Net, std.sys.Poll, std.os.Libc, BiscuitSys } {
+    let evs: Vec<std.sys.PollEvent> = []
+    let n_ev = try { std.sys.Poll.wait(mut poller, mut evs, .Some(timeout_ms * 1_000_000u64))? } catch {
+        e => return (-1i64, false, "poll_wait:${e}"),
+    }
+    if n_ev == 0u64 { return (0i64, false, "") }
+    let net_ready = false
+    let wake_fired = false
+    for ev in evs {
+        if ev.token.raw == TOKEN_WAKE {
+            if wake_fd >= 0i32 { sys_eventfd_drain(wake_fd) }
+            wake_fired = true
+        } else if ev.token.raw == TOKEN_NET {
+            net_ready = true
+        }
+    }
+    if !net_ready {
+        return (0i64, wake_fired, "")
+    }
+    let n = try { std.sys.Net.recv_upto(fd, mut rx, CONN_BUF_CAP)? } catch {
+        e => return (-1i64, wake_fired, "recv_upto:${e}"),
+    }
+    if n == 0u64 { return (-2i64, wake_fired, "tcp_eof") }
+    if tcp_quickack { sys_rearm_quickack(fd) }
+    (n.to_i64(), wake_fired, "")
+}
+
+/// Opt-in `ECHO_IO_URING=1` receive wait: uses multishot `IORING_OP_POLL_ADD` (`EPOLLIN|EPOLLRDHUP`)
+/// + `Net.recv_upto(64 KiB)` to avoid pbuf pool RSS overhead and `-ENOBUFS` under heavy bursts.
+priv fn recv_uring_poll_tick(
+    fd: std.os.Fd,
+    mut u: std.sys.Uring,
+    nfd: std.sys.NativeSocketFd,
+    mut poll_armed: bool,
+    mut timer_armed: bool,
+    mut rx: std.bytes.Bytes,
+    tcp_quickack: bool,
+) -> (i64, str) needs { std.sys.Net, std.os.Libc } {
+    if !poll_armed {
+        if u.push_poll_mshot(nfd, URING_UD_POLL) {
+            poll_armed = true
+        }
+    }
+    if !timer_armed {
+        if u.push_timeout(URING_TICK_NS, URING_UD_TIMER) {
+            timer_armed = true
+        }
+    }
+    let rc = u.submit_and_wait(1u32)
+    if rc < 0i32 && rc != -std.os.EINTR {
+        return (-1i64, "uring_submit_rc=${rc}")
+    }
+    let readable = false
+    let poll_err: i32 = 0i32
+    loop {
+        let cqe = u.pop_cqe()
+        if !cqe.ok { break }
+        if cqe.user_data == URING_UD_TIMER {
+            timer_armed = false
+            continue
+        }
+        if cqe.user_data == URING_UD_POLL {
+            if (cqe.flags & std.sys.URING_CQE_F_MORE) == 0u32 {
+                poll_armed = false
+            }
+            if cqe.res < 0i32 {
+                poll_err = cqe.res
+            } else {
+                readable = true
+            }
+        }
+    }
+    u.commit_cq()
+    if poll_err != 0i32 && poll_err != -11i32 {
+        return (-1i64, "uring_poll_res=${poll_err}")
+    }
+    if !readable { return (0i64, "") }
+    let n = try { std.sys.Net.recv_upto(fd, mut rx, CONN_BUF_CAP)? } catch {
+        e => return (-1i64, "uring_recv_upto:${e}"),
+    }
+    if n == 0u64 { return (-2i64, "tcp_eof") }
+    if tcp_quickack { sys_rearm_quickack(fd) }
+    (n.to_i64(), "")
+}
+
+priv fn drive_tls_client_conn(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    move cfg: tls.ClientConfig,
+    seed: [u8; 32],
+    now: std.time.Timestamp,
+    mut rx: std.bytes.Bytes,
+    mut tx: std.bytes.Bytes,
+) -> (tls.Session, tls.PeerInfo) needs { std.sys.Net, std.sys.Poll, std.os.Libc, BiscuitSys } fails { tls.Error, std.sys.IoError } {
+    loop (hs: tls.TlsHandshake = tls.TlsHandshake.client(move cfg, seed, now)) {
+        match hs.step(mut rx, mut tx)? {
+            tls.Progress.Established { session, peer } => {
+                try { flush_tls_tx(fd, mut tx)? } catch {
+                    io_err => {
+                        session.abort()
+                        fail tls.Error.Io { fault: io_err }
+                    }
+                }
+                break (session, peer)
+            }
+            tls.Progress.NeedMore { hs: waiting } => {
+                try { flush_tls_tx(fd, mut tx)? } catch {
+                    io_err => {
+                        let _ = waiting.abort()
+                        fail tls.Error.Io { fault: io_err }
+                    }
+                }
+                let (r, _, _) = recv_poll_timeout(fd, mut poller, -1i32, mut rx, 5000u64, false)
+                if r <= 0i64 {
+                    fail tls.Error.Truncated { at: waiting.abort() }
+                }
+                continue(waiting)
+            }
+        }
+    }
+}
+
+priv fn make_sip_key() -> std.crypto.SipKey needs { std.sys.Random } {
+    let raw = try { std.sys.Random.bytes(16u64)? } catch {
+        _ => return std.crypto.SipKey.from_bytes([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]),
+    }
+    let key: [u8; 16] = [0u8; 16]
+    let i: u64 = 0u64
+    while i < 16u64 { key[i] = raw[i]; i += 1u64 }
+    std.crypto.SipKey.from_bytes(key)
+}
+
+priv fn send_h2_http_response(
+    mut h2: http.H2Conn,
+    stream: u32,
+    method: str,
+    resp: HttpResponse,
+    mut h2_tx: std.bytes.Bytes,
+) {
+    let status = resp.status
+    let no_body = status == 204u16 || status == 304u16 || (status >= 100u16 && status < 200u16) || method == "HEAD" || resp.body.len() == 0u64
+    let h2_head = build_cf_h2_response_head(status, resp.headers, false, false)
+    let _ = try h2.send_headers(stream, move h2_head, no_body, mut h2_tx)
+    if !no_body {
+        let _ = try h2.send_data(stream, resp.body.view_of(), true, mut h2_tx)
+    }
+}
+
+priv fn dispatch_cf_http_stream(
+    site: SharedSite,
+    mut h2: http.H2Conn,
+    move st: PendingStream,
+    mut h2_tx: std.bytes.Bytes,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, BiscuitSys } {
+    if st.kind is CfStreamKind.Configuration {
+        let ver = parse_update_config_version(st.body.view_of())
+        std.sync.Shared.with(site.atomics, { a =>
+            std.sync.Atomic.store(a.last_config_version, ver, std.sync.Ordering.Relaxed)
+        })
+        let ack = format_update_config_ack(ver)
+        let ack_hdrs: Vec<http.H2Field> = [http.H2Field.new(":status", "200")]
+        let _ = try h2.send_headers(st.id, move ack_hdrs, false, mut h2_tx)
+        let ack_b: [u8] = ack
+        let _ = try h2.send_data(st.id, ack_b, true, mut h2_tx)
+        return
+    }
+    if st.kind is CfStreamKind.WebSocket || st.kind is CfStreamKind.Tcp {
+        let err_head = build_cf_h2_response_head(502u16, [], true, false)
+        let _ = try h2.send_headers(st.id, move err_head, true, mut h2_tx)
+        std.sync.Shared.with(site.atomics, { a =>
+            let _ = std.sync.Atomic.fetch_add(a.tunnel_request_errors, 1u64, std.sync.Ordering.Relaxed)
+        })
+        return
+    }
+    std.sync.Shared.with(site.atomics, { a =>
+        let _ = std.sync.Atomic.fetch_add(a.tunnel_requests_total, 1u64, std.sync.Ordering.Relaxed)
+        let _ = std.sync.Atomic.fetch_add(a.cf_hpack_fallback_responses, 1u64, std.sync.Ordering.Relaxed)
+    })
+    if st.too_large {
+        let resp = resp_plain(413u16, "payload too large\n", [])
+        send_h2_http_response(mut h2, st.id, st.method, resp, mut h2_tx)
+        return
+    }
+    let req = HttpRequest {
+        method: st.method,
+        path: st.path,
+        query: st.query,
+        headers: st.headers,
+        body: st.body,
+        remote_addr: "@",
+    }
+    let resp = dispatch_request(site, req)
+    send_h2_http_response(mut h2, st.id, req.method, resp, mut h2_tx)
+}
+
+priv fn build_req_headers_from_cf_head(head: http.H2CfHead) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if head.user_agent.len > 0u64 { out.push(("user-agent", head.user_agent.clone())) }
+    if head.cf_connecting_ip.len > 0u64 { out.push(("cf-connecting-ip", head.cf_connecting_ip.clone())) }
+    if head.accept_encoding.len > 0u64 { out.push(("accept-encoding", head.accept_encoding.clone())) }
+    if head.if_none_match.len > 0u64 { out.push(("if-none-match", head.if_none_match.clone())) }
+    if head.authorization.len > 0u64 { out.push(("authorization", head.authorization.clone())) }
+    if head.content_type.len > 0u64 { out.push(("content-type", head.content_type.clone())) }
+    if head.content_length is .Some(cl) { out.push(("content-length", "${cl}")) }
+    out
+}
+
+priv fn respond_cf_snapshot_fast(
+    site: SharedSite,
+    mut h2: http.H2Conn,
+    stream: u32,
+    is_head: bool,
+    is_public: bool,
+    accept_enc: str,
+    mut h2_tx: std.bytes.Bytes,
+) -> bool {
+    let want_gz = accepts_encoding(accept_enc, "gzip")
+    std.sync.Shared.with(site.snap, { m =>
+        std.sync.Mutex.with(m, { sc =>
+            let use_gz = want_gz && sc.pulse_gz.len() > 0u64
+            let cf_hdrs = if is_public {
+                if use_gz { sc.pulse_public_cf_hdrs_gz } else { sc.pulse_public_cf_hdrs_raw }
+            } else {
+                if use_gz { sc.pulse_private_cf_hdrs_gz } else { sc.pulse_private_cf_hdrs_raw }
+            }
+            let cl_str = if use_gz { sc.pulse_public_cl_gz } else { sc.pulse_public_cl_raw }
+            let body = if use_gz { sc.pulse_gz.view_of() } else { sc.pulse_json.view_of() }
+            try {
+                h2.respond_cf_blob(stream, 200u16, cf_hdrs, cl_str, body, is_head, mut h2_tx)?
+            } catch {
+                _ => false,
+            }
+        })
+    })
+}
+
+priv fn flush_if_coalesced(
+    fd: std.os.Fd,
+    mut session: tls.Session,
+    mut h2_tx: std.bytes.Bytes,
+    mut tls_tx: std.bytes.Bytes,
+    coalesce_bytes: u64,
+    mut cs: ConnState,
+) -> bool needs { std.sys.Net } {
+    if h2_tx.len() >= coalesce_bytes {
+        let ferr = seal_and_flush_h2(fd, mut session, mut h2_tx, mut tls_tx)
+        if ferr.len > 0u64 {
+            cs.disconnect_reason = ferr
+            cs.running = false
+            return false
+        }
+    }
+    true
+}
+
+priv fn process_plain_h2(
+    site: SharedSite,
+    token: TunnelToken,
+    edge: EdgeTarget,
+    conn_index: u8,
+    client_id: [u8; 16],
+    num_prev_attempts: u8,
+    coalesce_bytes: u64,
+    fd: std.os.Fd,
+    mut session: tls.Session,
+    mut h2: http.H2Conn,
+    mut plain: std.bytes.Bytes,
+    mut h2_tx: std.bytes.Bytes,
+    mut tls_tx: std.bytes.Bytes,
+    mut cs: ConnState,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, BiscuitSys } {
+    let at: u64 = 0u64
+    while at < plain.len() {
+        let ev = try { h2.receive_cf_stream(plain.view_of(), mut at, mut h2_tx)? } catch {
+            e => {
+                cs.disconnect_reason = "h2_receive_cf_stream:${e}"
+                cs.running = false
+                break
+            }
+        }
+        match ev {
+            http.H2CfEvent.Headers { head } => {
+                let stream = head.stream
+                let end_stream = head.end_stream
+                let kind = classify_cf_stream_parts(head.cf_upgrade, head.cf_proxy_src)
+                if kind is CfStreamKind.ControlStream {
+                    cs.ctrl_stream = stream
+                    let ctrl_head: Vec<http.H2Field> = [http.H2Field.new(":status", "200")]
+                    let _ = try h2.send_headers(stream, move ctrl_head, false, mut h2_tx)
+                    let rpc = std.bytes.Bytes.with_capacity(512u64)
+                    encode_bootstrap(Q_BOOTSTRAP, mut rpc)
+                    let acct_b: [u8] = token.account_tag
+                    let empty_ip: [u8; 0] = []
+                    encode_register_connection(
+                        Q_REGISTER,
+                        Q_BOOTSTRAP,
+                        acct_b,
+                        token.tunnel_secret.view_of(),
+                        token.tunnel_id,
+                        conn_index,
+                        client_id,
+                        CONNECTOR_VERSION,
+                        connector_arch_bytes(),
+                        empty_ip,
+                        num_prev_attempts,
+                        mut rpc,
+                    )
+                    let _ = try h2.send_data(stream, rpc.view_of(), false, mut h2_tx)
+                } else {
+                    if kind is CfStreamKind.Http {
+                        // Fire primed zero-alloc fast paths immediately on HEADERS regardless of
+                        // `end_stream`: Cloudflare `origintunneld` sends `end_stream=false`
+                        // followed by an empty `DATA(END_STREAM)`, which retires cleanly in h2_data.
+                        // 1. Primed zero-alloc fast path for `/healthz` (25B total HTTP/2!).
+                        if head.raw_path == "/healthz" {
+                            let is_head = head.method == "HEAD"
+                            let sent = try { h2.respond_cf_healthz(stream, is_head, mut h2_tx)? } catch { _ => false }
+                            if sent {
+                                std.sync.Shared.with(site.atomics, { a =>
+                                    let _ = std.sync.Atomic.fetch_add(a.requests_total, 1u64, std.sync.Ordering.Relaxed)
+                                    let _ = std.sync.Atomic.fetch_add(a.tunnel_requests_total, 1u64, std.sync.Ordering.Relaxed)
+                                    let _ = std.sync.Atomic.fetch_add(a.cf_hpack_fast_responses, 1u64, std.sync.Ordering.Relaxed)
+                                })
+                            } else {
+                                std.sync.Shared.with(site.atomics, { a =>
+                                    let _ = std.sync.Atomic.fetch_add(a.requests_total, 1u64, std.sync.Ordering.Relaxed)
+                                    let _ = std.sync.Atomic.fetch_add(a.tunnel_requests_total, 1u64, std.sync.Ordering.Relaxed)
+                                    let _ = std.sync.Atomic.fetch_add(a.cf_hpack_fallback_responses, 1u64, std.sync.Ordering.Relaxed)
+                                })
+                                let _ = try h2.send_headers(stream, build_fast_healthz_h2_head(), is_head, mut h2_tx)
+                                if !is_head {
+                                    let _ = try h2.send_data(stream, b"ok\n", true, mut h2_tx)
+                                }
+                            }
+                            if !flush_if_coalesced(fd, mut session, mut h2_tx, mut tls_tx, coalesce_bytes, mut cs) { break }
+                            continue
+                        }
+                        // 2. Primed zero-alloc fast path for `/api/ping` (12B total HTTP/2!).
+                        if head.raw_path == "/api/ping" && (head.method == "POST" || head.method == "GET") {
+                            if !synthetic_visitor_ua(head.user_agent) {
+                                let ip = request_client_ip("@", head.cf_connecting_ip)
+                                let now_ns = std.sys.Clock.wall().ns
+                                std.sync.Shared.with(site.inner, { m =>
+                                    std.sync.Mutex.with(m, { mut inner => record_presence_inner(mut inner, ip, head.user_agent, now_ns) })
+                                })
+                            }
+                            let sent = try { h2.respond_cf_ping(stream, mut h2_tx)? } catch { _ => false }
+                            if sent {
+                                std.sync.Shared.with(site.atomics, { a =>
+                                    let _ = std.sync.Atomic.fetch_add(a.requests_total, 1u64, std.sync.Ordering.Relaxed)
+                                    let _ = std.sync.Atomic.fetch_add(a.tunnel_requests_total, 1u64, std.sync.Ordering.Relaxed)
+                                    let _ = std.sync.Atomic.fetch_add(a.cf_hpack_fast_responses, 1u64, std.sync.Ordering.Relaxed)
+                                })
+                            } else {
+                                std.sync.Shared.with(site.atomics, { a =>
+                                    let _ = std.sync.Atomic.fetch_add(a.requests_total, 1u64, std.sync.Ordering.Relaxed)
+                                    let _ = std.sync.Atomic.fetch_add(a.tunnel_requests_total, 1u64, std.sync.Ordering.Relaxed)
+                                    let _ = std.sync.Atomic.fetch_add(a.cf_hpack_fallback_responses, 1u64, std.sync.Ordering.Relaxed)
+                                })
+                                let _ = try h2.send_headers(stream, build_fast_ping_h2_head(), true, mut h2_tx)
+                            }
+                            if !flush_if_coalesced(fd, mut session, mut h2_tx, mut tls_tx, coalesce_bytes, mut cs) { break }
+                            continue
+                        }
+                        // 3. Zero-alloc primed fast path for `/api/pulse-public` (pre-encoded CF headers).
+                        if head.raw_path == "/api/pulse-public" && (head.method == "GET" || head.method == "HEAD") {
+                            let sent = respond_cf_snapshot_fast(site, mut h2, stream, head.method == "HEAD", true, head.accept_encoding, mut h2_tx)
+                            if sent {
+                                std.sync.Shared.with(site.atomics, { a =>
+                                    let _ = std.sync.Atomic.fetch_add(a.requests_total, 1u64, std.sync.Ordering.Relaxed)
+                                    let _ = std.sync.Atomic.fetch_add(a.tunnel_requests_total, 1u64, std.sync.Ordering.Relaxed)
+                                    let _ = std.sync.Atomic.fetch_add(a.cf_hpack_fast_responses, 1u64, std.sync.Ordering.Relaxed)
+                                })
+                                if !flush_if_coalesced(fd, mut session, mut h2_tx, mut tls_tx, coalesce_bytes, mut cs) { break }
+                                continue
+                            }
+                        }
+                        // 4. Zero-alloc primed fast path for `/api/pulse` (records presence + pre-encoded CF headers).
+                        if head.raw_path == "/api/pulse" && (head.method == "GET" || head.method == "HEAD") {
+                            let sent = respond_cf_snapshot_fast(site, mut h2, stream, head.method == "HEAD", false, head.accept_encoding, mut h2_tx)
+                            if sent {
+                                std.sync.Shared.with(site.atomics, { a =>
+                                    let _ = std.sync.Atomic.fetch_add(a.requests_total, 1u64, std.sync.Ordering.Relaxed)
+                                    let _ = std.sync.Atomic.fetch_add(a.tunnel_requests_total, 1u64, std.sync.Ordering.Relaxed)
+                                    let _ = std.sync.Atomic.fetch_add(a.cf_hpack_fast_responses, 1u64, std.sync.Ordering.Relaxed)
+                                })
+                                if !synthetic_visitor_ua(head.user_agent) {
+                                    let ip = request_client_ip("@", head.cf_connecting_ip)
+                                    let now_ns = std.sys.Clock.wall().ns
+                                    std.sync.Shared.with(site.inner, { m =>
+                                        std.sync.Mutex.with(m, { mut inner => record_presence_inner(mut inner, ip, head.user_agent, now_ns) })
+                                    })
+                                }
+                                if !flush_if_coalesced(fd, mut session, mut h2_tx, mut tls_tx, coalesce_bytes, mut cs) { break }
+                                continue
+                            }
+                        }
+                        // 5. Zero-alloc primed fast path for `/api/visit` (records visit + returns Pulse JSON).
+                        if head.raw_path == "/api/visit" && (head.method == "POST" || head.method == "GET") {
+                            let sent = respond_cf_snapshot_fast(site, mut h2, stream, false, false, head.accept_encoding, mut h2_tx)
+                            if sent {
+                                std.sync.Shared.with(site.atomics, { a =>
+                                    let _ = std.sync.Atomic.fetch_add(a.requests_total, 1u64, std.sync.Ordering.Relaxed)
+                                    let _ = std.sync.Atomic.fetch_add(a.tunnel_requests_total, 1u64, std.sync.Ordering.Relaxed)
+                                    let _ = std.sync.Atomic.fetch_add(a.cf_hpack_fast_responses, 1u64, std.sync.Ordering.Relaxed)
+                                })
+                                if !synthetic_visitor_ua(head.user_agent) {
+                                    let ip = request_client_ip("@", head.cf_connecting_ip)
+                                    let now_ns = std.sys.Clock.wall().ns
+                                    std.sync.Shared.with(site.inner, { m =>
+                                        std.sync.Mutex.with(m, { mut inner => record_visit_inner(mut inner, ip, head.user_agent, now_ns) })
+                                    })
+                                }
+                                if !flush_if_coalesced(fd, mut session, mut h2_tx, mut tls_tx, coalesce_bytes, mut cs) { break }
+                                continue
+                            }
+                        }
+                        // 6. Zero-alloc primed fast path for `GET /api/ring` (pre-encoded JSON + CF headers).
+                        if head.raw_path == "/api/ring" && head.method == "GET" {
+                            let sent = std.sync.Shared.with(site.inner, { m =>
+                                std.sync.Mutex.with(m, { inner =>
+                                    try {
+                                        h2.respond_cf_blob(stream, 200u16, inner.ring_cached_cf_hdrs, inner.ring_cached_cl, inner.ring_cached_json.view_of(), false, mut h2_tx)?
+                                    } catch {
+                                        _ => false,
+                                    }
+                                })
+                            })
+                            if sent {
+                                std.sync.Shared.with(site.atomics, { a =>
+                                    let _ = std.sync.Atomic.fetch_add(a.requests_total, 1u64, std.sync.Ordering.Relaxed)
+                                    let _ = std.sync.Atomic.fetch_add(a.tunnel_requests_total, 1u64, std.sync.Ordering.Relaxed)
+                                    let _ = std.sync.Atomic.fetch_add(a.cf_hpack_fast_responses, 1u64, std.sync.Ordering.Relaxed)
+                                })
+                                if !flush_if_coalesced(fd, mut session, mut h2_tx, mut tls_tx, coalesce_bytes, mut cs) { break }
+                                continue
+                            }
+                        }
+                        // 7. Zero-stack H2 SSE live-streaming endpoints (`GET /api/live`, `GET /api/ai/stream`).
+                        if head.method == "GET" && (head.raw_path == "/api/live" || head.raw_path.starts_with("/api/live?")) {
+                            subscribe_cf_sse(site, mut h2, stream, head.raw_path, false, mut h2_tx, mut cs)
+                            if !flush_if_coalesced(fd, mut session, mut h2_tx, mut tls_tx, coalesce_bytes, mut cs) { break }
+                            continue
+                        }
+                        if head.method == "GET" && (head.raw_path == "/api/ai/stream" || head.raw_path.starts_with("/api/ai/stream?")) {
+                            subscribe_cf_sse(site, mut h2, stream, head.raw_path, true, mut h2_tx, mut cs)
+                            if !flush_if_coalesced(fd, mut session, mut h2_tx, mut tls_tx, coalesce_bytes, mut cs) { break }
+                            continue
+                        }
+                    }
+
+                    let method = head.method.clone()
+                    let req_hdrs = build_req_headers_from_cf_head(head)
+                    let (path, query) = split_path_query(head.raw_path)
+                    let ps = PendingStream { id: stream, kind, method, path, query, headers: req_hdrs, body: [], too_large: false }
+                    if end_stream {
+                        dispatch_cf_http_stream(site, mut h2, move ps, mut h2_tx)
+                    } else {
+                        cs.pending.push(move ps)
+                    }
+                }
+            }
+            http.H2CfEvent.Data { stream, bytes, end_stream } => {
+                let blen = bytes.len()
+                if blen > 0u64 {
+                    let _ = try h2.release_stream_capacity(stream, blen, mut h2_tx)
+                }
+                if stream == cs.ctrl_stream && cs.ctrl_stream != 0u32 {
+                    if blen > 0u64 {
+                        cs.ctrl_rx.push_bytes(bytes.view_of())
+                    }
+                    loop {
+                        let frame_opt = try { capnp_try_take_frame(mut cs.ctrl_rx)? } catch {
+                            e => {
+                                cs.disconnect_reason = "capnp_frame:${e}"
+                                cs.running = false
+                                break
+                            }
+                        }
+                        let .Some(frame) = frame_opt else { break }
+                        let ret = try { decode_rpc_return_any(frame.view_of())? } catch { _ => continue }
+                        match ret {
+                            RpcReturn.BootstrapOk { answer_id, export_id } => {
+                                cs.bootstrap_cap = Option.Some(export_id)
+                                let fin = std.bytes.Bytes.with_capacity(48u64)
+                                encode_finish(answer_id, false, mut fin)
+                                let _ = try h2.send_data(cs.ctrl_stream, fin.view_of(), false, mut h2_tx)
+                            }
+                            RpcReturn.Empty { answer_id } => {
+                                let fin = std.bytes.Bytes.with_capacity(48u64)
+                                encode_finish(answer_id, false, mut fin)
+                                let _ = try h2.send_data(cs.ctrl_stream, fin.view_of(), false, mut h2_tx)
+                                if answer_id == Q_UNREGISTER {
+                                    cs.disconnect_reason = "unregister_complete"
+                                    cs.running = false
+                                    break
+                                }
+                            }
+                            RpcReturn.RegisterOk { answer_id, uuid: _, location_name, remotely_managed } => {
+                                let fin = std.bytes.Bytes.with_capacity(48u64)
+                                encode_finish(answer_id, false, mut fin)
+                                let _ = try h2.send_data(cs.ctrl_stream, fin.view_of(), false, mut h2_tx)
+                                if !cs.registered {
+                                    cs.registered = true
+                                    std.sync.Shared.with(site.atomics, { a =>
+                                        let _ = std.sync.Atomic.fetch_add(a.ha_connections, 1u64, std.sync.Ordering.Relaxed)
+                                        if conn_index == 0u8 {
+                                            std.sync.Atomic.store(a.conn0_registered, 1u32, std.sync.Ordering.Release)
+                                        }
+                                    })
+                                    std.sys.Stdio.eprintln("blood-biscuit[c${conn_index}]: REGISTERED edge=${edge.ip}:${edge.port} location=${location_name} remote=${remotely_managed} peer_table=${h2.peer_table()}")
+                                }
+                            }
+                            RpcReturn.RegisterErr { answer_id, cause, should_retry: _, retry_after_ns: _ } => {
+                                let fin = std.bytes.Bytes.with_capacity(48u64)
+                                encode_finish(answer_id, false, mut fin)
+                                let _ = try h2.send_data(cs.ctrl_stream, fin.view_of(), false, mut h2_tx)
+                                std.sys.Stdio.eprintln("blood-biscuit[c${conn_index}]: RegisterErr cause=${cause} edge=${edge.ip}")
+                                cs.disconnect_reason = "register_err:${cause}"
+                                if cause == "EDUPCONN" { cs.rotate_ip = true }
+                                cs.running = false
+                                break
+                            }
+                            RpcReturn.Exception { answer_id, reason, kind } => {
+                                let fin = std.bytes.Bytes.with_capacity(48u64)
+                                encode_finish(answer_id, false, mut fin)
+                                let _ = try h2.send_data(cs.ctrl_stream, fin.view_of(), false, mut h2_tx)
+                                std.sys.Stdio.eprintln("blood-biscuit[c${conn_index}]: RPC Exception kind=${kind} reason=${reason}")
+                                cs.disconnect_reason = "rpc_exception:${kind}:${reason}"
+                                cs.running = false
+                                break
+                            }
+                            RpcReturn.Canceled { answer_id } => {
+                                cs.disconnect_reason = "rpc_canceled:${answer_id}"
+                                cs.running = false
+                                break
+                            }
+                            RpcReturn.Other { which: _ } => ()
+                        }
+                    }
+                    if end_stream && cs.running {
+                        cs.disconnect_reason = "ctrl_stream_eof"
+                        cs.running = false
+                    }
+                } else {
+                    if blen > 0u64 {
+                        append_pending_body(mut cs.pending, stream, bytes.view_of())
+                    }
+                    if end_stream {
+                        match take_pending_stream(mut cs.pending, stream) {
+                            .Some(ps) => {
+                                dispatch_cf_http_stream(site, mut h2, move ps, mut h2_tx)
+                            }
+                            .None => ()
+                        }
+                    }
+                }
+            }
+            http.H2CfEvent.Trailers { stream, trailers: _ } => {
+                match take_pending_stream(mut cs.pending, stream) {
+                    .Some(ps) => {
+                        dispatch_cf_http_stream(site, mut h2, move ps, mut h2_tx)
+                    }
+                    .None => ()
+                }
+            }
+            http.H2CfEvent.Reset { stream, code } => {
+                if stream == cs.ctrl_stream && cs.ctrl_stream != 0u32 {
+                    cs.disconnect_reason = "ctrl_stream_reset:${code}"
+                    cs.running = false
+                } else {
+                    remove_sse_sub(site, mut cs, stream)
+                    drop_pending_stream(mut cs.pending, stream)
+                }
+            }
+            http.H2CfEvent.GoAway { last, code } => {
+                cs.disconnect_reason = "h2_goaway:last=${last}:code=${code}"
+                cs.running = false
+                break
+            }
+            http.H2CfEvent.Informational { stream: _, headers: _ } => ()
+            http.H2CfEvent.None => ()
+        }
+        // Coalesce TLS writes: flush mid-batch only once >= coalesce_bytes queued; final flush runs right below.
+        if !flush_if_coalesced(fd, mut session, mut h2_tx, mut tls_tx, coalesce_bytes, mut cs) { break }
+    }
+    plain.clear()
+    if h2_tx.len() > 0u64 {
+        let ferr = seal_and_flush_h2(fd, mut session, mut h2_tx, mut tls_tx)
+        if ferr.len > 0u64 {
+            if cs.disconnect_reason.len == 0u64 { cs.disconnect_reason = ferr }
+            cs.running = false
+        }
+    }
+}
+
+priv fn check_shutdown_unregister(
+    site: SharedSite,
+    fd: std.os.Fd,
+    mut session: tls.Session,
+    mut h2: http.H2Conn,
+    mut h2_tx: std.bytes.Bytes,
+    mut tls_tx: std.bytes.Bytes,
+    mut cs: ConnState,
+) -> bool needs { std.sys.Net, std.sys.Clock } {
+    if !site.is_shutdown() { return true }
+    if cs.registered && cs.ctrl_stream != 0u32 && !cs.unreg_sent {
+        cs.unreg_sent = true
+        cs.unreg_deadline_ns = std.sys.Clock.now() + 2_000_000_000u64
+        let rpc = std.bytes.Bytes.with_capacity(128u64)
+        match cs.bootstrap_cap {
+            .Some(cap_id) => encode_unregister_connection_imported(Q_UNREGISTER, cap_id, mut rpc),
+            .None => encode_unregister_connection(Q_UNREGISTER, Q_BOOTSTRAP, mut rpc),
+        }
+        let _ = try h2.send_data(cs.ctrl_stream, rpc.view_of(), false, mut h2_tx)
+        let ferr = seal_and_flush_h2(fd, mut session, mut h2_tx, mut tls_tx)
+        if ferr.len > 0u64 {
+            cs.disconnect_reason = ferr
+            return false
+        }
+        return true
+    }
+    if !cs.registered || cs.ctrl_stream == 0u32 {
+        if cs.disconnect_reason.len == 0u64 { cs.disconnect_reason = "shutdown" }
+        return false
+    }
+    if std.sys.Clock.now() >= cs.unreg_deadline_ns {
+        if cs.disconnect_reason.len == 0u64 { cs.disconnect_reason = "unregister_timeout" }
+        return false
+    }
+    true
+}
+
+pub struct TunnelConnArgs {
+    pub site: SharedSite,
+    pub token: TunnelToken,
+    pub pool: EdgePool,
+    pub conn_index: u8,
+    pub client_id: [u8; 16],
+    pub use_io_uring: bool,
+}
+
+priv fn run_single_tunnel_session(
+    site: SharedSite,
+    token: TunnelToken,
+    edge: EdgeTarget,
+    conn_index: u8,
+    client_id: [u8; 16],
+    num_prev_attempts: u8,
+    use_io_uring: bool,
+    roots_pem: str,
+) -> (bool, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, BiscuitSys } {
+    let roots = try { tls.TrustStore.from_pem(roots_pem)? } catch { _ => return (false, false) }
+    let sni = try { tls.ServerName.parse("h2.cftunnel.com")? } catch { _ => return (false, false) }
+    let seed_vec = try { std.sys.Random.bytes(32u64)? } catch { _ => return (false, false) }
+    let seed: [u8; 32] = [0u8; 32]
+    let si: u64 = 0u64
+    while si < 32u64 { seed[si] = seed_vec[si]; si += 1u64 }
+
+    let addr = try { std.sys.SocketAddr.parse_ip(edge.ip, edge.port)? } catch { _ => return (false, false) }
+    let fd = try {
+        std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 15i64, nsec: 0i64 }))?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("blood-biscuit[c${conn_index}]: connect ${edge.ip}:${edge.port} failed: ${e}")
+            return (false, false)
+        }
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let (tcp_quickack, coalesce_bytes, so_busy_poll_us, so_sndbuf, so_rcvbuf) = std.sync.Shared.with(site.cfg, { c =>
+        (c.tcp_quickack, c.coalesce_bytes, c.so_busy_poll_us, c.so_sndbuf, c.so_rcvbuf)
+    })
+    sys_apply_tcp_tuning(fd, tcp_quickack, so_busy_poll_us, so_sndbuf, so_rcvbuf)
+
+    let poller = try { std.sys.Poll.open()? } catch { _ => return (false, false) }
+    defer try { std.sys.Poll.close(mut poller)? } catch { _ => () }
+    let _ = try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))
+
+    let tls_cfg = tls.ClientConfig {
+        server_name: sni,
+        roots,
+        alpn: [],
+    }
+    let rx = std.bytes.Bytes.with_capacity(CONN_BUF_CAP)
+    let tls_tx = std.bytes.Bytes.with_capacity(CONN_BUF_CAP)
+    let plain = std.bytes.Bytes.with_capacity(CONN_BUF_CAP)
+    let h2_tx = std.bytes.Bytes.with_capacity(CONN_BUF_CAP)
+
+    let now = std.sys.Clock.wall()
+    let (session, _peer) = try {
+        drive_tls_client_conn(fd, mut poller, move tls_cfg, seed, now, mut rx, mut tls_tx)?
+    } catch {
+        tls.Error.Alert { code, at } => {
+            std.sys.Stdio.eprintln("blood-biscuit[c${conn_index}]: TLS handshake Alert code=${code} at=${at} (${edge.ip}:${edge.port})")
+            return (false, false)
+        }
+        tls.Error.Protocol { rule, at } => {
+            std.sys.Stdio.eprintln("blood-biscuit[c${conn_index}]: TLS handshake Protocol rule=${rule} at=${at} (${edge.ip}:${edge.port})")
+            return (false, false)
+        }
+        tls.Error.Cert { fault, depth } => {
+            std.sys.Stdio.eprintln("blood-biscuit[c${conn_index}]: TLS handshake Cert fault=${fault} depth=${depth} (${edge.ip}:${edge.port})")
+            return (false, false)
+        }
+        tls.Error.Truncated { at } => {
+            std.sys.Stdio.eprintln("blood-biscuit[c${conn_index}]: TLS handshake Truncated at=${at} (${edge.ip}:${edge.port})")
+            return (false, false)
+        }
+        tls.Error.Io { fault } => {
+            std.sys.Stdio.eprintln("blood-biscuit[c${conn_index}]: TLS handshake Io fault=${fault} (${edge.ip}:${edge.port})")
+            return (false, false)
+        }
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("blood-biscuit[c${conn_index}]: TLS handshake sys Io kind=${kind} path=${path} (${edge.ip}:${edge.port})")
+            return (false, false)
+        }
+    }
+
+    let h2_cfg = http.H2Config {
+        max_streams: 512u32,
+        mode: .Streaming,
+        initial_stream_window: 524_288u32,
+        connection_window: 2_097_152u32,
+    }
+    let h2 = http.H2Conn.open_with_key(.Server, h2_cfg, make_sip_key(), mut h2_tx)
+    h2.enable_cf_hpack()
+    let init_err = seal_and_flush_h2(fd, mut session, mut h2_tx, mut tls_tx)
+    if init_err.len > 0u64 {
+        std.sys.Stdio.eprintln("blood-biscuit[c${conn_index}]: initial SETTINGS failed edge=${edge.ip} reason=${init_err}")
+        session.abort()
+        return (false, false)
+    }
+
+    let wake_fd = sys_eventfd(0u32, EFD_NONBLOCK | EFD_CLOEXEC)
+    if wake_fd >= 0i32 {
+        let wfd_tmp: std.os.Fd = std.os.from_raw(wake_fd)
+        let reg_ok = try {
+            std.sys.Poll.register_fd(mut poller, wfd_tmp.borrow(), std.sys.Token { raw: TOKEN_WAKE }, std.sys.Interest.of(.Readable))?
+            true
+        } catch {
+            _ => false,
+        }
+        let _ = std.os.into_raw(move wfd_tmp)
+        if reg_ok {
+            site.bus.register_wake_fd(wake_fd)
+        } else {
+            sys_close(wake_fd)
+            wake_fd = -1i32
+        }
+    }
+
+    let cs = ConnState {
+        ctrl_stream: 0u32,
+        ctrl_rx: std.bytes.Bytes.with_capacity(2048u64),
+        bootstrap_cap: Option.None,
+        registered: false,
+        rotate_ip: false,
+        unreg_sent: false,
+        unreg_deadline_ns: 0u64,
+        pending: [],
+        sse_subs: [],
+        wake_fd,
+        last_ka_check_ns: std.sys.Clock.now(),
+        running: true,
+        disconnect_reason: "",
+    }
+    let session_start_ns = cs.last_ka_check_ns
+
+    defer {
+        if cs.sse_subs.len() > 0u64 {
+            let n_sse = cs.sse_subs.len().to_i64()
+            std.sync.Shared.with(site.atomics, { a =>
+                let _ = std.sync.Atomic.fetch_sub(a.sse_active_streams, n_sse, std.sync.Ordering.Relaxed)
+            })
+        }
+        if cs.wake_fd >= 0i32 {
+            site.bus.unregister_wake_fd(cs.wake_fd)
+            let wfd_tmp: std.os.Fd = std.os.from_raw(cs.wake_fd)
+            let _ = try std.sys.Poll.deregister_fd(mut poller, wfd_tmp.borrow())
+            let _ = std.os.into_raw(move wfd_tmp)
+            sys_close(cs.wake_fd)
+        }
+        if cs.registered {
+            std.sync.Shared.with(site.atomics, { a =>
+                let _ = std.sync.Atomic.fetch_sub(a.ha_connections, 1u64, std.sync.Ordering.Relaxed)
+            })
+        }
+        let now_ns = std.sys.Clock.now()
+        let up_ns = if now_ns >= session_start_ns { now_ns - session_start_ns } else { 0u64 }
+        let up_s = up_ns / 1_000_000_000u64
+        let up_ds = (up_ns % 1_000_000_000u64) / 100_000_000u64
+        let reason = if cs.disconnect_reason.len > 0u64 { cs.disconnect_reason } else { "loop_exit" }
+        std.sys.Stdio.eprintln("blood-biscuit[c${conn_index}]: DISCONNECT edge=${edge.ip}:${edge.port} uptime=${up_s}.${up_ds}s reason=${reason}")
+    }
+
+    // Opt-in `ECHO_IO_URING=1` uses Linux `io_uring` multishot POLL_ADD + 64 KiB recv_upto.
+    // Default (`ECHO_IO_URING=0`) uses proven `std.sys.Poll`.
+    if use_io_uring && std.os.linux() {
+        match std.sys.Net.native_fd(fd) {
+            .Some(nfd) => {
+                match std.sys.Uring.open(nfd) {
+                    .Some(u) => {
+                        u.tune_tcp(nfd)
+                        std.sync.Shared.with(site.atomics, { a =>
+                            std.sync.Atomic.store(a.io_uring_ok, 1u32, std.sync.Ordering.Release)
+                        })
+                        let poll_armed = false
+                        let timer_armed = false
+                        while cs.running {
+                            if !check_shutdown_unregister(site, fd, mut session, mut h2, mut h2_tx, mut tls_tx, mut cs) { break }
+                            let opened = try { session.open(mut rx, mut plain, mut tls_tx)? } catch {
+                                e => { cs.disconnect_reason = "tls_open:${e}"; break }
+                            }
+                            if tls_tx.len() > 0u64 {
+                                try { flush_tls_tx(fd, mut tls_tx)? } catch {
+                                    e => { cs.disconnect_reason = "tls_tx_flush:${e}"; break }
+                                }
+                            }
+                            match opened {
+                                tls.Opened.Data => {
+                                    process_plain_h2(site, token, edge, conn_index, client_id, num_prev_attempts, coalesce_bytes, fd, mut session, mut h2, mut plain, mut h2_tx, mut tls_tx, mut cs)
+                                    continue
+                                }
+                                tls.Opened.Handled => continue,
+                                tls.Opened.PeerClosed => { cs.disconnect_reason = "tls_peer_closed"; break }
+                                tls.Opened.NeedMore => {
+                                    if h2_tx.len() > 0u64 {
+                                        let ferr = seal_and_flush_h2(fd, mut session, mut h2_tx, mut tls_tx)
+                                        if ferr.len > 0u64 { cs.disconnect_reason = ferr; break }
+                                    }
+                                    let (r, rerr) = recv_uring_poll_tick(fd, mut u, nfd, mut poll_armed, mut timer_armed, mut rx, tcp_quickack)
+                                    if r == -1i64 || r == -2i64 { cs.disconnect_reason = rerr; break }
+                                    if cs.sse_subs.len() > 0u64 {
+                                        let now_u = std.sys.Clock.now()
+                                        let ka_due = now_u >= cs.last_ka_check_ns + SSE_KA_CHECK_INTERVAL_NS
+                                        if ka_due { cs.last_ka_check_ns = now_u }
+                                        flush_sse_subscribers(site, fd, mut session, mut h2, mut h2_tx, mut tls_tx, coalesce_bytes, mut cs, ka_due)
+                                    }
+                                    continue
+                                }
+                            }
+                        }
+                        h2.drain(mut h2_tx)
+                        let _ = seal_and_flush_h2(fd, mut session, mut h2_tx, mut tls_tx)
+                        session.close_notify(mut tls_tx)
+                        let _ = try flush_tls_tx(fd, mut tls_tx)
+                        std.sys.Uring.close(move u)
+                        return (cs.registered, cs.rotate_ip)
+                    }
+                    .None => ()
+                }
+            }
+            .None => ()
+        }
+    }
+
+    while cs.running {
+        if !check_shutdown_unregister(site, fd, mut session, mut h2, mut h2_tx, mut tls_tx, mut cs) { break }
+        let opened = try { session.open(mut rx, mut plain, mut tls_tx)? } catch {
+            e => { cs.disconnect_reason = "tls_open:${e}"; break }
+        }
+        if tls_tx.len() > 0u64 {
+            try { flush_tls_tx(fd, mut tls_tx)? } catch {
+                e => { cs.disconnect_reason = "tls_tx_flush:${e}"; break }
+            }
+        }
+        match opened {
+            tls.Opened.Data => {
+                process_plain_h2(site, token, edge, conn_index, client_id, num_prev_attempts, coalesce_bytes, fd, mut session, mut h2, mut plain, mut h2_tx, mut tls_tx, mut cs)
+                continue
+            }
+            tls.Opened.Handled => continue,
+            tls.Opened.PeerClosed => { cs.disconnect_reason = "tls_peer_closed"; break }
+            tls.Opened.NeedMore => {
+                if h2_tx.len() > 0u64 {
+                    let ferr = seal_and_flush_h2(fd, mut session, mut h2_tx, mut tls_tx)
+                    if ferr.len > 0u64 { cs.disconnect_reason = ferr; break }
+                }
+                let (r, wake_fired, rerr) = recv_poll_timeout(fd, mut poller, cs.wake_fd, mut rx, 50u64, tcp_quickack)
+                if r == -1i64 || r == -2i64 { cs.disconnect_reason = rerr; break }
+                if cs.sse_subs.len() > 0u64 {
+                    let now_p = std.sys.Clock.now()
+                    let ka_due = now_p >= cs.last_ka_check_ns + SSE_KA_CHECK_INTERVAL_NS
+                    if ka_due { cs.last_ka_check_ns = now_p }
+                    if wake_fired || ka_due {
+                        flush_sse_subscribers(site, fd, mut session, mut h2, mut h2_tx, mut tls_tx, coalesce_bytes, mut cs, ka_due)
+                    }
+                }
+                continue
+            }
+        }
+    }
+    h2.drain(mut h2_tx)
+    let _ = seal_and_flush_h2(fd, mut session, mut h2_tx, mut tls_tx)
+    session.close_notify(mut tls_tx)
+    let _ = try flush_tls_tx(fd, mut tls_tx)
+    (cs.registered, cs.rotate_ip)
+}
+
+/// Supervised reconnect loop for one HA connection slot.
+pub fn run_tunnel_conn_worker(move args: TunnelConnArgs) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, BiscuitSys } {
+    let attempt: u64 = 0u64
+    let backoff_ms: u64 = 1000u64
+    let prev_attempts: u8 = 0u8
+    while !args.site.is_shutdown() {
+        let edge = args.pool.pick(args.conn_index, attempt)
+        let session_start_ns = std.sys.Clock.now()
+        let (was_reg, rotate) = run_single_tunnel_session(
+            args.site,
+            args.token,
+            edge,
+            args.conn_index,
+            args.client_id,
+            prev_attempts,
+            args.use_io_uring,
+            CF_ROOT_CAS_PEM,
+        )
+        let now_ns = std.sys.Clock.now()
+        let elapsed_ns = if now_ns >= session_start_ns { now_ns - session_start_ns } else { 0u64 }
+        if args.site.is_shutdown() { break }
+        if rotate {
+            attempt += 1u64
+            continue
+        }
+        if was_reg && elapsed_ns >= 2_000_000_000u64 {
+            backoff_ms = 1000u64
+            prev_attempts = 0u8
+            std.time.sleep(std.time.millis(25i64))
+            continue
+        }
+        if !was_reg {
+            attempt += 1u64
+            if prev_attempts < 255u8 { prev_attempts += 1u8 }
+        }
+        let waited: u64 = 0u64
+        while waited < backoff_ms && !args.site.is_shutdown() {
+            std.time.sleep(std.time.millis(100i64))
+            waited += 100u64
+        }
+        backoff_ms = if backoff_ms * 2u64 > 15_000u64 { 15_000u64 } else { backoff_ms * 2u64 }
+    }
+    args.site.drop()
+}

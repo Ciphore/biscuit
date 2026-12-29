@@ -1,0 +1,284 @@
+/// Blood HTTP/1.1 + SSE streaming benchmark server using Myaku's stackful M:N fiber runtime.
+///
+/// Run on OS threads: `./myaku-bench-server-arm64 [PORT]`
+/// Run on fibers:     `BLOOD_TASKS=fibers ./myaku-bench-server-arm64 [PORT]`
+///
+/// Endpoints:
+///   GET /healthz          -> 200 text/plain "ok\n" (keep-alive)
+///   GET /api/wait?ms=50   -> sleeps N ms (0..5000), returns JSON
+///   GET /api/live         -> SSE stream (myaku.broadcast + myaku.Select, 1 Hz telemetry + 15s keepalive)
+///   GET /                 -> runtime stats JSON
+namespace bench_server
+
+struct ConnJob {
+    fd: i32,
+    tx: myaku.broadcast.Sender<str>,
+    requests: std.sync.Shared<std.sync.Atomic<u64>>,
+    live: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+fn say(msg: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out_or_broken_pipe(msg)
+}
+
+fn sum_stats() -> (u64, u64, u64, u64) {
+    let st = std.tasks.runtime_stats()
+    let sw: u64 = 0
+    let sl: u64 = 0
+    for sc in st.schedulers {
+        sw += sc.switches
+        sl += sc.steals
+    }
+    let sk: u64 = 0
+    for s in st.stacks { sk += s.mapped }
+    (st.schedulers.len(), sw, sl, sk)
+}
+
+fn parse_u64_prefix(s: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in s {
+        if b < 48u8 || b > 57u8 { break }
+        n = n * 10 + (b - 48u8).to_u64()
+    }
+    n
+}
+
+fn find_bytes(hay: [u8], needle: [u8]) -> Option<u64> {
+    if needle.len() == 0 { return .Some(0) }
+    if needle.len() > hay.len() { return .None }
+    let limit = hay.len() - needle.len() + 1
+    for i in 0u64..limit {
+        let match_all = true
+        for j in 0u64..needle.len() {
+            if hay[i + j] != needle[j] { match_all = false; break }
+        }
+        if match_all { return .Some(i) }
+    }
+    .None
+}
+
+fn parse_wait_ms(target: [u8]) -> u64 {
+    match find_bytes(target, b"ms=") {
+        .Some(idx) => {
+            let v = parse_u64_prefix(target[(idx + 3)..target.len()])
+            if v > 5_000 { 5_000 } else { v }
+        },
+        .None => 50,
+    }
+}
+
+/// Reads until `\r\n\r\n`. Returns `None` on EOF/error or oversized request headers (>16 KiB).
+fn read_head(conn: std.os.Fd, mut buf: std.bytes.Bytes) -> Option<u64> needs { std.sys.Net } {
+    loop {
+        if find_bytes(buf.view_of(), b"\r\n\r\n") is .Some(end) {
+            return .Some(end + 4)
+        }
+        if buf.len() >= 16_384 { return .None }
+        let got: Option<u64> = try std.sys.Net.recv_upto(conn, mut buf, 4_096)
+        if (got ?? 0) == 0 { return .None }
+    }
+}
+
+fn reply_ok(conn: std.os.Fd, ctype: str, body: str, keep_alive: bool) -> bool needs { std.sys.Net } {
+    let conn_hdr = if keep_alive { "keep-alive" } else { "close" }
+    let resp = "HTTP/1.1 200 OK\r\nContent-Type: $ctype\r\nContent-Length: ${body.len()}\r\nConnection: $conn_hdr\r\n\r\n$body"
+    match (try std.sys.Net.send(conn, resp)) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+fn reply_404(conn: std.os.Fd, keep_alive: bool) -> bool needs { std.sys.Net } {
+    let conn_hdr = if keep_alive { "keep-alive" } else { "close" }
+    let body = "not found\n"
+    let resp = "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: ${body.len()}\r\nConnection: $conn_hdr\r\n\r\n$body"
+    match (try std.sys.Net.send(conn, resp)) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+fn status_json(is_fibers: bool, requests: u64, live_clients: u64) -> str {
+    let rt = if is_fibers { "myaku-fibers" } else { "os-threads" }
+    let stamp = std.tasks.reload_stamp()
+    let (workers, sw, st, sk) = sum_stats()
+    "{\"runtime\":\"$rt\",\"reload_stamp\":$stamp,\"workers\":$workers,\"requests\":$requests,\"live_clients\":$live_clients,\"switches\":$sw,\"steals\":$st,\"stacks\":$sk}\n"
+}
+
+fn serve_sse(
+    conn: std.os.Fd,
+    tx: myaku.broadcast.Sender<str>,
+    live: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll } {
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n: connected\n\n"
+    if (try std.sys.Net.send(conn, hdr)) is .Err(_) { return }
+    let _ = std.sync.Shared.with(live) { a => a.fetch_add(1, std.sync.Ordering.Relaxed) }
+    let rx = tx.subscribe()
+    let sel = myaku.Select.new()
+    let news = rx.arm(mut sel)
+    let ping = sel.timer()
+    loop {
+        sel.set_timer(ping, std.sync.wait_clock_ns() + 15_000_000_000)
+        let hit = sel.wait() catch { std.tasks.Cancelled { .. } => break }
+        if hit == ping {
+            if (try std.sys.Net.send(conn, ": ping\n\n")) is .Err(_) { break }
+            continue
+        }
+        if hit == news {
+            let dead = false
+            loop {
+                let msg = rx.try_recv() catch {
+                    myaku.Lagged { .. } => .None,
+                    myaku.Closed { .. } => { dead = true; break },
+                }
+                match msg {
+                    .Some(ev) => {
+                        if (try std.sys.Net.send(conn, ev)) is .Err(_) { dead = true; break }
+                    },
+                    .None => break,
+                }
+            }
+            if dead { break }
+        }
+    }
+    myaku.Select.close(move sel)
+    rx.close()
+    let _ = std.sync.Shared.with(live) { a => a.fetch_sub(1, std.sync.Ordering.Relaxed) }
+}
+
+fn serve_conn(move job: ConnJob) needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll } {
+    let ConnJob { fd, tx, requests, live } = job
+    let conn = std.os.from_raw(fd)
+    let buf = std.bytes.Bytes.with_capacity(4_096)
+    let is_fibers = std.tasks.layer() is std.tasks.TaskLayer.Fibers
+    loop {
+        let head_end = match read_head(conn, mut buf) {
+            .Some(end) => end,
+            .None => break,
+        }
+        let head = buf.view_of()[0..head_end]
+        let line_end = find_bytes(head, b"\r\n") ?? head.len()
+        let line = head[0..line_end]
+        let sp1 = find_bytes(line, b" ") ?? line.len()
+        let rest = if sp1 < line.len() { line[(sp1 + 1)..line.len()] } else { b"" }
+        let sp2 = find_bytes(rest, b" ") ?? rest.len()
+        let target = rest[0..sp2]
+        let keep_alive = find_bytes(head, b"Connection: close") is .None
+            && find_bytes(head, b"connection: close") is .None
+        let _ = std.sync.Shared.with(requests) { a => a.fetch_add(1, std.sync.Ordering.Relaxed) }
+        if target == b"/api/live" {
+            serve_sse(conn, tx, live)
+            break
+        }
+        let wrote = if target == b"/healthz" {
+            reply_ok(conn, "text/plain", "ok\n", keep_alive)
+        } else if target.len() >= 9 && target[0..9] == b"/api/wait" {
+            let ms = parse_wait_ms(target)
+            let _ = try std.tasks.sleep(std.time.millis(ms.to_i64()))
+            let jid = std.tasks.job_id()
+            reply_ok(conn, "application/json", "{\"ok\":true,\"waited_ms\":$ms,\"job\":$jid}\n", keep_alive)
+        } else if target == b"/" {
+            let rq = std.sync.Shared.with(requests) { a => a.load(std.sync.Ordering.Relaxed) }
+            let lv = std.sync.Shared.with(live) { a => a.load(std.sync.Ordering.Relaxed) }
+            reply_ok(conn, "application/json", status_json(is_fibers, rq, lv), keep_alive)
+        } else {
+            reply_404(conn, keep_alive)
+        }
+        if !wrote || !keep_alive { break }
+        // Advance buffer past pipelined bytes, if any.
+        let rem = buf.len() - head_end
+        if rem == 0 {
+            buf.clear()
+        } else {
+            let next = std.bytes.Bytes.with_capacity(if rem < 4_096 { 4_096 } else { rem })
+            next.push_bytes(buf.view_of()[head_end..buf.len()])
+            buf = next
+        }
+    }
+    std.sys.Net.close_quiet(move conn)
+    tx.close()
+    std.sync.Shared.release_atomic<u64>(move requests)
+    std.sync.Shared.release_atomic<u64>(move live)
+}
+
+fn ticker_loop(
+    tx: myaku.broadcast.Sender<str>,
+    requests: std.sync.Shared<std.sync.Atomic<u64>>,
+    live: std.sync.Shared<std.sync.Atomic<u64>>,
+    stop: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.tasks.Tasks } {
+    let seq: u64 = 0
+    loop {
+        if (std.sync.Shared.with(stop) { a => a.load(std.sync.Ordering.Acquire) }) != 0 { break }
+        let _ = try std.tasks.sleep(std.time.millis(1_000))
+        if (std.sync.Shared.with(stop) { a => a.load(std.sync.Ordering.Acquire) }) != 0 { break }
+        seq += 1
+        let lv = std.sync.Shared.with(live) { a => a.load(std.sync.Ordering.Relaxed) }
+        if lv == 0 { continue }
+        let rq = std.sync.Shared.with(requests) { a => a.load(std.sync.Ordering.Relaxed) }
+        let (wk, sw, st, sk) = sum_stats()
+        let stamp = std.tasks.reload_stamp()
+        let ev = "data: {\"seq\":$seq,\"clients\":$lv,\"requests\":$rq,\"switches\":$sw,\"steals\":$st,\"stacks\":$sk,\"workers\":$wk,\"stamp\":$stamp}\n\n"
+        let _ = try tx.send(ev)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let port: u64 = if args.len() > 0 { std.num.parse_u64(args[0]) ?? 8_089 } else { 8_089 }
+        let listener = match (try std.sys.Net.listen(std.sys.SocketAddr.unspecified(port.to_u16()), std.sys.ListenOptions { backlog: 4_096 })) {
+            .Ok(fd) => fd,
+            .Err(_) => {
+                say("myaku-bench-server: failed to listen on :$port\n")
+                return 1
+            },
+        }
+        let tx = myaku.broadcast.new<str>(16)
+        let requests = std.sync.Shared.new_atomic<u64>(0)
+        let live = std.sync.Shared.new_atomic<u64>(0)
+        let stop = std.sync.Shared.new_atomic<u64>(0)
+        let rt_mode = if std.tasks.layer() is std.tasks.TaskLayer.Fibers { "myaku-fibers" } else { "os-threads" }
+        say("myaku-bench-server listening on :$port (mode=$rt_mode reload_stamp=${std.tasks.reload_stamp()})\n")
+        std.tasks.TaskSet.run<ConnJob, (), ()>(
+            std.tasks.SetOpts { stack_kib: 64, keep_results: false, spread: true },
+            { move job => serve_conn(move job) },
+        ) { set => {
+            let spawner = set.spawner()
+            scope {
+                let ticker = fork {
+                    ticker_loop(tx, requests, live, stop)
+                }
+                loop {
+                    match (try std.sys.Net.accept(listener)) {
+                        .Ok(conn) => {
+                            let raw = std.os.into_raw(move conn)
+                            let job = ConnJob { fd: raw, tx: tx.share(), requests: requests.share(), live: live.share() }
+                            match spawner.start(move job) {
+                                .Ok(_) => (),
+                                .Err(returned) => {
+                                    let ConnJob { fd, tx: rtx, requests: rrq, live: rlv } = returned
+                                    let c = std.os.from_raw(fd)
+                                    std.sys.Net.close_quiet(move c)
+                                    rtx.close()
+                                    std.sync.Shared.release_atomic<u64>(move rrq)
+                                    std.sync.Shared.release_atomic<u64>(move rlv)
+                                },
+                            }
+                        },
+                        .Err(_) => break,
+                    }
+                }
+                std.sync.Shared.with(stop) { a => a.store(1, std.sync.Ordering.Release) }
+                ticker.join_ok()
+            }
+            spawner.release()
+        } }
+        std.sys.Net.close_quiet(move listener)
+        tx.close()
+        std.sync.Shared.release_atomic<u64>(move requests)
+        std.sync.Shared.release_atomic<u64>(move live)
+        std.sync.Shared.release_atomic<u64>(move stop)
+        0
+    }
+}

@@ -1,0 +1,374 @@
+/// Native ARM64 (aarch64-unknown-linux-musl) selftest for Myaku's stackful M:N fiber runtime.
+///
+/// Run with: `BLOOD_TASKS=fibers ./myaku-fiber-selftest-arm64`
+/// (Also runs with `BLOOD_FIBER_WORKERS=4`, `BLOOD_FIBER_STEAL=1`, or `BLOOD_FIBER_MIGRATE=1`.)
+namespace selftest
+
+fn say(msg: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out_or_broken_pipe(msg)
+}
+
+fn sum_stats() -> (u64, u64, u64, u64, u64) {
+    let st = std.tasks.runtime_stats()
+    let sw: u64 = 0
+    let sl: u64 = 0
+    let pk: u64 = 0
+    for sc in st.schedulers {
+        sw += sc.switches
+        sl += sc.steals
+        pk += sc.parks
+    }
+    let sk: u64 = 0
+    for s in st.stacks { sk += s.mapped }
+    (st.schedulers.len(), sw, sl, pk, sk)
+}
+
+fn atomic_add(cell: std.sync.Shared<std.sync.Atomic<u64>>, by: u64) {
+    let _ = std.sync.Shared.with(cell) { a => a.fetch_add(by, std.sync.Ordering.Relaxed) }
+}
+
+fn atomic_get(cell: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    std.sync.Shared.with(cell) { a => a.load(std.sync.Ordering.SeqCst) }
+}
+
+fn record_tid(m: std.sync.Shared<std.sync.Mutex<Vec<u64>>>, tid: u64) {
+    std.sync.Shared.with_mutex(m) { mut v => {
+        let found = false
+        for x in v { if x == tid { found = true; break } }
+        if !found { v.push(tid) }
+    } }
+}
+
+fn nested_fp(depth: u64, acc: f64) -> f64 needs { std.tasks.Tasks } {
+    if depth == 0 {
+        std.tasks.fiber_yield()
+        return acc
+    }
+    let next = acc * 1.000125 + 0.375
+    if depth == 3 { std.tasks.fiber_yield() }
+    nested_fp(depth - 1, next)
+}
+
+fn run_10k_one(
+    i: u64,
+    expected_fp: f64,
+    sum: std.sync.Shared<std.sync.Atomic<u64>>,
+    fp_bad: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.tasks.Tasks } {
+    let v = nested_fp(6, 1.5)
+    let diff = if v > expected_fp { v - expected_fp } else { expected_fp - v }
+    if diff > 0.0000001 { atomic_add(fp_bad, 1) }
+    atomic_add(sum, i)
+}
+
+/// Test 1: 10,000 fibers spawning, switching stacks, preserving FP callee-saved regs (d8-d15), and joining.
+fn test_10k_fibers() -> bool needs { std.tasks.Tasks, std.sys.Stdio } {
+    let n: u64 = 10_000
+    let sum = std.sync.Shared.new_atomic<u64>(0)
+    let fp_bad = std.sync.Shared.new_atomic<u64>(0)
+    let t0 = std.sync.wait_clock_ns()
+    let expected_fp = nested_fp(6, 1.5)
+    scope {
+        let handles = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0u64..n {
+            handles.push_linear(fork { run_10k_one(i, expected_fp, sum, fp_bad) })
+        }
+        handles.drain_with { move h => h.join_ok() }
+    }
+    let ms = (std.sync.wait_clock_ns() - t0) / 1_000_000
+    let got = atomic_get(sum)
+    let bad = atomic_get(fp_bad)
+    std.sync.Shared.release_atomic<u64>(move sum)
+    std.sync.Shared.release_atomic<u64>(move fp_bad)
+    let want = n * (n - 1) / 2
+    let ok = got == want && bad == 0
+    say("[1/6] 10k_fibers_fp: ok=$ok sum=$got/$want fp_bad=$bad elapsed_ms=$ms\n")
+    ok
+}
+
+fn run_steal_one(
+    seen_tids: std.sync.Shared<std.sync.Mutex<Vec<u64>>>,
+    id_bad: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.tasks.Tasks } {
+    let my_job = std.tasks.job_id()
+    for round in 0u64..16 {
+        record_tid(seen_tids, std.perf.thread_id())
+        if round % 2 == 0 { std.tasks.fiber_yield() } else { let _ = try std.tasks.sleep(std.time.millis(1)) }
+        if std.tasks.job_id() != my_job { atomic_add(id_bad, 1) }
+    }
+}
+
+/// Test 2: Work-stealing and cross-thread migration with TLS reload (`job_id` stable, `thread_id` tracked).
+fn test_steal_and_tls() -> bool needs { std.tasks.Tasks, std.sys.Stdio } {
+    let workers = scope { std.tasks.schedulers() }
+    let (_, _, steals_before, _, _) = sum_stats()
+    let seen_tids = std.sync.Shared.new_mutex<Vec<u64>>([])
+    let id_bad = std.sync.Shared.new_atomic<u64>(0)
+    scope {
+        let handles = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0u64..64 {
+            handles.push_linear(fork { run_steal_one(seen_tids, id_bad) })
+        }
+        handles.drain_with { move h => h.join_ok() }
+    }
+    let tid_count = std.sync.Shared.with_mutex(seen_tids) { mut v => v.len() }
+    let bad = atomic_get(id_bad)
+    std.sync.Shared.release_mutex<Vec<u64>>(move seen_tids)
+    std.sync.Shared.release_atomic<u64>(move id_bad)
+    let (_, _, steals_after, _, _) = sum_stats()
+    let steals = steals_after.saturating_sub(steals_before)
+    let ok = bad == 0 && tid_count >= 1
+    say("[2/6] steal_and_tls: ok=$ok workers=$workers distinct_tids=$tid_count steals=$steals job_id_bad=$bad\n")
+    ok
+}
+
+/// Test 3: Channels across 16 producers + 1 consumer (1,600 items).
+fn test_channels() -> bool needs { std.tasks.Tasks, std.sys.Stdio } {
+    let ch = std.sync.Channel.new<u64>(64)
+    let sink = ch.sink()
+    let producers: u64 = 16
+    let per: u64 = 100
+    let total = scope {
+        let handles = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for p in 0u64..producers {
+            handles.push_linear(fork {
+                for j in 0u64..per {
+                    let _ = sink.send(p * per + j)
+                }
+            })
+        }
+        let got: u64 = 0
+        let n_items = producers * per
+        ch.with_receiver { rx => {
+            for _ in 0u64..n_items {
+                match (try rx.recv()) {
+                    .Ok(v) => got += v,
+                    .Err(_) => break,
+                }
+            }
+        } }
+        handles.drain_with { move h => h.join_ok() }
+        got
+    }
+    let _ = sink.close()
+    std.sync.Sink.release<u64>(move sink)
+    std.sync.Channel.release(move ch)
+    let n_all = producers * per
+    let want = n_all * (n_all - 1) / 2
+    let ok = total == want
+    say("[3/6] channels: ok=$ok sum=$total/$want\n")
+    ok
+}
+
+fn run_timer_one(done: std.sync.Shared<std.sync.Atomic<u64>>) needs { std.tasks.Tasks } {
+    let _ = try std.tasks.sleep(std.time.millis(30))
+    atomic_add(done, 1)
+}
+
+/// Test 4: 200 concurrent 30 ms timers finish well under serial 6,000 ms.
+fn test_timers() -> bool needs { std.tasks.Tasks, std.sys.Stdio } {
+    let t0 = std.sync.wait_clock_ns()
+    let done = std.sync.Shared.new_atomic<u64>(0)
+    scope {
+        let handles = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0u64..200 {
+            handles.push_linear(fork { run_timer_one(done) })
+        }
+        handles.drain_with { move h => h.join_ok() }
+    }
+    let ms = (std.sync.wait_clock_ns() - t0) / 1_000_000
+    let count = atomic_get(done)
+    std.sync.Shared.release_atomic<u64>(move done)
+    let ok = count == 200 && ms >= 25 && ms < 500
+    say("[4/6] timers_200x30ms: ok=$ok count=$count elapsed_ms=$ms\n")
+    ok
+}
+
+fn recv_exact(conn: std.os.Fd, want: u64) -> std.bytes.Bytes needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(want)
+    while buf.len() < want {
+        let got: Option<u64> = try std.sys.Net.recv_upto(conn, mut buf, want - buf.len())
+        if (got ?? 0) == 0 { break }
+    }
+    buf
+}
+
+fn run_echo_client(
+    port: u16,
+    rounds: u64,
+    payload: [u8],
+    matched: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.sys.Net } {
+    match (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) {
+        .Ok(conn) => {
+            let ok_rounds: u64 = 0
+            for _ in 0u64..rounds {
+                let _ = try std.sys.Net.send(conn, payload)
+                let got = recv_exact(conn, payload.len())
+                if got.view_of() == payload { ok_rounds += 1 }
+            }
+            if ok_rounds == rounds { atomic_add(matched, 1) }
+            std.sys.Net.close_quiet(move conn)
+        },
+        .Err(_) => (),
+    }
+}
+
+fn run_echo_server(
+    listener_raw: i32,
+    pairs: u64,
+    rounds: u64,
+    payload_len: u64,
+) needs { std.tasks.Tasks, std.sys.Net } {
+    let srv_listener = std.os.from_raw(listener_raw)
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0u64..pairs {
+            match (try std.sys.Net.accept(srv_listener)) {
+                .Ok(fd) => {
+                    let raw = std.os.into_raw(move fd)
+                    workers.push_linear(fork {
+                        let conn = std.os.from_raw(raw)
+                        for _ in 0u64..rounds {
+                            let b = recv_exact(conn, payload_len)
+                            if b.len() != payload_len { break }
+                            let _ = try std.sys.Net.send(conn, b.view_of())
+                        }
+                        std.sys.Net.close_quiet(move conn)
+                    })
+                },
+                .Err(_) => (),
+            }
+        }
+        workers.drain_with { move w => w.join_ok() }
+    }
+    std.sys.Net.close_quiet(move srv_listener)
+}
+
+/// Test 5: epoll loopback TCP echo across 32 concurrent client/server fiber pairs (verifies 16-byte struct epoll_event!).
+fn test_epoll_tcp() -> bool needs { std.tasks.Tasks, std.sys.Net, std.sys.Stdio } {
+    let listener = match (try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 128 })) {
+        .Ok(fd) => fd,
+        .Err(_) => {
+            say("[5/6] epoll_tcp: ok=false listen_failed\n")
+            return false
+        },
+    }
+    let port = match (try std.sys.Net.local_port(listener)) {
+        .Ok(p) => p,
+        .Err(_) => 0u16,
+    }
+    let listener_raw = std.os.into_raw(move listener)
+    let pairs: u64 = 32
+    let rounds: u64 = 8
+    let payload = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let matched = std.sync.Shared.new_atomic<u64>(0)
+    scope {
+        let server_task = fork { run_echo_server(listener_raw, pairs, rounds, payload.len()) }
+        let clients = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0u64..pairs {
+            clients.push_linear(fork { run_echo_client(port, rounds, payload, matched) })
+        }
+        clients.drain_with { move c => c.join_ok() }
+        server_task.join_ok()
+    }
+    let got_pairs = atomic_get(matched)
+    std.sync.Shared.release_atomic<u64>(move matched)
+    let ok = got_pairs == pairs
+    say("[5/6] epoll_tcp: ok=$ok matched_pairs=$got_pairs/$pairs\n")
+    ok
+}
+
+fn run_sub_one(
+    tx: myaku.broadcast.Sender<u64>,
+    msgs: u64,
+    ready: std.sync.Shared<std.sync.Atomic<u64>>,
+    total_sum: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.sys.Poll } {
+    let rx = tx.subscribe()
+    let sel = myaku.Select.new()
+    let arm = rx.arm(mut sel)
+    let tick = sel.timer()
+    atomic_add(ready, 1)
+    let local_sum: u64 = 0
+    let count: u64 = 0
+    while count < msgs {
+        sel.set_timer(tick, std.sync.wait_clock_ns() + 2_000_000_000)
+        let hit = sel.wait() catch { std.tasks.Cancelled { .. } => tick }
+        if hit == tick { break }
+        if hit == arm {
+            loop {
+                let item = rx.try_recv() catch {
+                    myaku.Lagged { .. } => .None,
+                    myaku.Closed { .. } => break,
+                }
+                match item {
+                    .Some(v) => { local_sum += v; count += 1 },
+                    .None => break,
+                }
+            }
+        }
+    }
+    myaku.Select.close(move sel)
+    rx.close()
+    if count == msgs { atomic_add(total_sum, local_sum) }
+}
+
+/// Test 6: myaku.broadcast + myaku.Select across 16 subscriber fibers.
+fn test_broadcast_select() -> bool needs { std.tasks.Tasks, std.sys.Poll, std.sys.Stdio } {
+    let tx = myaku.broadcast.new<u64>(32)
+    let subs: u64 = 16
+    let msgs: u64 = 20
+    let ready = std.sync.Shared.new_atomic<u64>(0)
+    let total_sum = std.sync.Shared.new_atomic<u64>(0)
+    scope {
+        let handles = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0u64..subs {
+            handles.push_linear(fork { run_sub_one(tx, msgs, ready, total_sum) })
+        }
+        while atomic_get(ready) < subs {
+            let _ = try std.tasks.sleep(std.time.millis(1))
+        }
+        for i in 1u64..(msgs + 1) {
+            let _ = try tx.send(i)
+            std.tasks.fiber_yield()
+        }
+        handles.drain_with { move h => h.join_ok() }
+    }
+    tx.close()
+    let got = atomic_get(total_sum)
+    std.sync.Shared.release_atomic<u64>(move ready)
+    std.sync.Shared.release_atomic<u64>(move total_sum)
+    let want = subs * (msgs * (msgs + 1) / 2)
+    let ok = got == want
+    say("[6/6] broadcast_select: ok=$ok sum=$got/$want\n")
+    ok
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let is_fibers = std.tasks.layer() is std.tasks.TaskLayer.Fibers
+        let stamp = std.tasks.reload_stamp()
+        let arch = match std.os.host_cpu() {
+            std.os.CpuArch.Aarch64 => "aarch64",
+            std.os.CpuArch.X86_64 => "x86_64",
+        }
+        let layer_name = if is_fibers { "fibers" } else { "threads" }
+        say("myaku-arm64 selftest: arch=$arch layer=$layer_name reload_stamp=$stamp\n")
+        let ok1 = test_10k_fibers()
+        let ok2 = test_steal_and_tls()
+        let ok3 = test_channels()
+        let ok4 = test_timers()
+        let ok5 = test_epoll_tcp()
+        let ok6 = test_broadcast_select()
+        let (sc_n, sw, sl, pk, sk) = sum_stats()
+        say("stats: schedulers=$sc_n switches=$sw steals=$sl parks=$pk stacks_mapped=$sk\n")
+        if ok1 && ok2 && ok3 && ok4 && ok5 && ok6 {
+            say("MYAKU_ARM64_SELFTEST=PASS\n")
+            0
+        } else {
+            say("MYAKU_ARM64_SELFTEST=FAIL\n")
+            1
+        }
+    }
+}

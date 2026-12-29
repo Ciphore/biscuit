@@ -1,0 +1,1494 @@
+diff --git a/connection/header.go b/connection/header.go
+index 0b48e82..ec0e494 100644
+--- a/connection/header.go
++++ b/connection/header.go
+@@ -64,51 +64,78 @@ func IsWebsocketClientHeader(headerName string) bool {
+ 		headerName == "upgrade"
+ }
+ 
+-// Serialize HTTP1.x headers by base64-encoding each header name and value,
+-// and then joining them in the format of [key:value;]
+-func SerializeHeaders(h1Headers http.Header) string {
+-	// compute size of the fully serialized value and largest temp buffer we will need
+-	serializedLen := 0
+-	maxTempLen := 0
+-	for headerName, headerValues := range h1Headers {
+-		for _, headerValue := range headerValues {
+-			nameLen := headerEncoding.EncodedLen(len(headerName))
+-			valueLen := headerEncoding.EncodedLen(len(headerValue))
+-			const delims = 2
+-			serializedLen += delims + nameLen + valueLen
+-			if nameLen > maxTempLen {
+-				maxTempLen = nameLen
+-			}
+-			if valueLen > maxTempLen {
+-				maxTempLen = valueLen
+-			}
+-		}
++type headerSerializer struct {
++	buf   strings.Builder
++	temp  [512]byte
++	wrote bool
++}
++
++func (s *headerSerializer) writeBase64(value string) {
++	n := headerEncoding.EncodedLen(len(value))
++	if n <= len(s.temp) {
++		headerEncoding.Encode(s.temp[:n], []byte(value))
++		_, _ = s.buf.Write(s.temp[:n])
++		return
+ 	}
+-	var buf strings.Builder
+-	buf.Grow(serializedLen)
+-
+-	temp := make([]byte, maxTempLen)
+-	writeB64 := func(s string) {
+-		n := headerEncoding.EncodedLen(len(s))
+-		if n > len(temp) {
+-			temp = make([]byte, n)
+-		}
+-		headerEncoding.Encode(temp[:n], []byte(s))
+-		buf.Write(temp[:n])
++	encoded := make([]byte, n)
++	headerEncoding.Encode(encoded, []byte(value))
++	_, _ = s.buf.Write(encoded)
++}
++
++func (s *headerSerializer) writeHeaderName(headerName string) {
++	switch headerName {
++	case "Content-Type":
++		_, _ = s.buf.WriteString("Q29udGVudC1UeXBl")
++	case "Content-Length":
++		_, _ = s.buf.WriteString("Q29udGVudC1MZW5ndGg")
++	case "Cache-Control":
++		_, _ = s.buf.WriteString("Q2FjaGUtQ29udHJvbA")
++	case "X-Content-Type-Options":
++		_, _ = s.buf.WriteString("WC1Db250ZW50LVR5cGUtT3B0aW9ucw")
++	case "Content-Encoding":
++		_, _ = s.buf.WriteString("Q29udGVudC1FbmNvZGluZw")
++	case "Vary":
++		_, _ = s.buf.WriteString("VmFyeQ")
++	case "Etag":
++		_, _ = s.buf.WriteString("RXRhZw")
++	case "Expires":
++		_, _ = s.buf.WriteString("RXhwaXJlcw")
++	case "Last-Modified":
++		_, _ = s.buf.WriteString("TGFzdC1Nb2RpZmllZA")
++	default:
++		s.writeBase64(headerName)
+ 	}
++}
+ 
+-	for headerName, headerValues := range h1Headers {
+-		for _, headerValue := range headerValues {
+-			if buf.Len() > 0 {
+-				buf.WriteByte(';')
+-			}
+-			writeB64(headerName)
+-			buf.WriteByte(':')
+-			writeB64(headerValue)
+-		}
++func (s *headerSerializer) writePair(headerName, headerValue string) {
++	if s.wrote {
++		s.buf.WriteByte(';')
++	} else {
++		s.wrote = true
++	}
++	s.writeHeaderName(headerName)
++	s.buf.WriteByte(':')
++	s.writeBase64(headerValue)
++}
++
++func (s *headerSerializer) writeValues(headerName string, headerValues []string) {
++	for _, headerValue := range headerValues {
++		s.writePair(headerName, headerValue)
+ 	}
++}
++
++func (s *headerSerializer) String() string {
++	return s.buf.String()
++}
+ 
+-	return buf.String()
++// Serialize HTTP1.x headers by base64-encoding each header name and value,
++// and then joining them in the format of [key:value;]
++func SerializeHeaders(h1Headers http.Header) string {
++	var serializer headerSerializer
++	for headerName, headerValues := range h1Headers {
++		serializer.writeValues(headerName, headerValues)
++	}
++	return serializer.String()
+ }
+ 
+ // Deserialize headers serialized by `SerializeHeader`
+diff --git a/connection/header_test.go b/connection/header_test.go
+index 4aa259c..ea8335c 100644
+--- a/connection/header_test.go
++++ b/connection/header_test.go
+@@ -57,6 +57,21 @@ func TestSerializeHeaders(t *testing.T) {
+ 	)
+ }
+ 
++func TestSerializeCommonResponseHeadersRoundTrip(t *testing.T) {
++	t.Parallel()
++
++	headers := http.Header{
++		"Content-Type":           {"text/plain; charset=utf-8"},
++		"Content-Length":         {"3"},
++		"Cache-Control":          {"no-store"},
++		"X-Content-Type-Options": {"nosniff"},
++		"Vary":                   {"Accept-Encoding"},
++	}
++	deserialized, err := DeserializeHeaders(SerializeHeaders(headers))
++	require.NoError(t, err)
++	require.ElementsMatch(t, headerToReqHeader(headers), deserialized)
++}
++
+ type ByName []HTTPHeader
+ 
+ func (a ByName) Len() int      { return len(a) }
+diff --git a/connection/http2.go b/connection/http2.go
+index 3a068c1..108ff17 100644
+--- a/connection/http2.go
++++ b/connection/http2.go
+@@ -238,38 +238,51 @@ func (rp *http2RespWriter) AddTrailer(trailerName, trailerValue string) {
+ 	rp.w.Header().Add(http.TrailerPrefix+trailerName, trailerValue)
+ }
+ 
++func hasPrefixCaseInsensitiveASCII(value, prefix string) bool {
++	return len(value) >= len(prefix) && strings.EqualFold(value[:len(prefix)], prefix)
++}
++
++func isControlResponseHeaderFold(name string) bool {
++	return strings.HasPrefix(name, ":") || hasPrefixCaseInsensitiveASCII(name, "cf-int-") || hasPrefixCaseInsensitiveASCII(name, "cf-cloudflared-") || hasPrefixCaseInsensitiveASCII(name, "cf-proxy-")
++}
++
++func isWebsocketClientHeaderFold(name string) bool {
++	return strings.EqualFold(name, "sec-websocket-accept") || strings.EqualFold(name, "connection") || strings.EqualFold(name, "upgrade")
++}
++
+ func (rp *http2RespWriter) WriteRespHeaders(status int, header http.Header) error {
+ 	if rp.hijacked() {
+ 		rp.log.Warn().Msg("WriteRespHeaders after hijack")
+ 		return nil
+ 	}
+ 	dest := rp.w.Header()
+-	userHeaders := make(http.Header, len(header))
++	var userHeaders headerSerializer
++	userHeaders.buf.Grow(512)
+ 	for name, values := range header {
+-		// lowercase headers for simplicity check
+-		h2name := strings.ToLower(name)
++		isContentLength := strings.EqualFold(name, "content-length")
++		isTracingHeader := strings.EqualFold(name, tracing.IntCloudflaredTracingHeader)
+ 
+-		if h2name == "content-length" {
++		if isContentLength {
+ 			// This header has meaning in HTTP/2 and will be used by the edge,
+ 			// so it should be sent *also* as an HTTP/2 response header.
+ 			dest[name] = values
+ 		}
+ 
+-		if h2name == tracing.IntCloudflaredTracingHeader {
++		if isTracingHeader {
+ 			// Add cf-int-cloudflared-tracing header outside of serialized userHeaders
+ 			dest[tracing.CanonicalCloudflaredTracingHeader] = values
+ 			continue
+ 		}
+ 
+-		if !IsControlResponseHeader(h2name) || IsWebsocketClientHeader(h2name) {
++		if !isControlResponseHeaderFold(name) || isWebsocketClientHeaderFold(name) {
+ 			// User headers, on the other hand, must all be serialized so that
+ 			// HTTP/2 header validation won't be applied to HTTP/1 header values
+-			userHeaders[name] = values
++			userHeaders.writeValues(name, values)
+ 		}
+ 	}
+ 
+ 	// Perform user header serialization and set them in the single header
+-	dest.Set(CanonicalResponseUserHeaders, SerializeHeaders(userHeaders))
++	dest.Set(CanonicalResponseUserHeaders, userHeaders.String())
+ 
+ 	rp.setResponseMetaHeader(responseMetaHeaderOrigin)
+ 	// HTTP2 removes support for 101 Switching Protocols https://tools.ietf.org/html/rfc7540#section-8.1.1
+diff --git a/ingress/fast_unix.go b/ingress/fast_unix.go
+new file mode 100644
+index 0000000..f313fd3
+--- /dev/null
++++ b/ingress/fast_unix.go
+@@ -0,0 +1,508 @@
++package ingress
++
++import (
++	"bufio"
++	"bytes"
++	"context"
++	"fmt"
++	"io"
++	"net"
++	"net/http"
++	"net/http/httputil"
++	"strconv"
++	"strings"
++	"sync"
++	"time"
++)
++
++const (
++	fastUnixMaxBufferedBody = 8 << 20
++	fastUnixIdleConns       = 64
++	// The paired fast Echo server keeps idle connections open indefinitely.
++	// Age pooled sockets conservatively anyway so restart/error paths eventually
++	// discard stale kernel state without depending on the origin implementation.
++	fastUnixMaxIdleAge = 5 * time.Minute
++)
++
++// fastUnixTransport is a deliberately small HTTP/1.1 client for the common
++// case of a trusted plaintext Unix-socket origin. net/http.Transport is very
++// general: it starts read/write goroutines for each connection, wires several
++// cancellation contexts together, and allocates tens of kilobytes per request.
++// On the Echo those costs are significant. This transport keeps simple idle
++// connections, writes the small filtered requests directly, and uses
++// http.ReadResponse for correct response semantics.
++type fastUnixTransport struct {
++	path    string
++	dialer  net.Dialer
++	timeout time.Duration
++
++	mu   sync.Mutex
++	idle []*fastUnixConn
++}
++
++type fastUnixConn struct {
++	conn     net.Conn
++	r        *bufio.Reader
++	w        *bufio.Writer
++	idleAt   time.Time
++	deadline time.Time
++}
++
++func newFastUnixTransport(path string, connectTimeout, keepAliveTimeout, responseTimeout time.Duration) *fastUnixTransport {
++	return &fastUnixTransport{
++		path: path,
++		dialer: net.Dialer{
++			Timeout:   connectTimeout,
++			KeepAlive: keepAliveTimeout,
++		},
++		timeout: responseTimeout,
++	}
++}
++
++func fastUnixUnsupported(req *http.Request) bool {
++	if req.Method == http.MethodConnect {
++		return true
++	}
++	if strings.EqualFold(req.Header.Get("Upgrade"), "websocket") {
++		return true
++	}
++	return false
++}
++
++func (t *fastUnixTransport) getConn(ctx context.Context) (*fastUnixConn, error) {
++	for {
++		t.mu.Lock()
++		n := len(t.idle)
++		if n == 0 {
++			t.mu.Unlock()
++			break
++		}
++		c := t.idle[n-1]
++		t.idle[n-1] = nil
++		t.idle = t.idle[:n-1]
++		t.mu.Unlock()
++		if c != nil {
++			if time.Since(c.idleAt) < fastUnixMaxIdleAge {
++				return c, nil
++			}
++			_ = c.conn.Close()
++			continue
++		}
++	}
++	raw, err := t.dialer.DialContext(ctx, "unix", t.path)
++	if err != nil {
++		return nil, err
++	}
++	return &fastUnixConn{
++		conn: raw,
++		r:    bufio.NewReaderSize(raw, 8192),
++		w:    bufio.NewWriterSize(raw, 8192),
++	}, nil
++}
++
++func (t *fastUnixTransport) discardIdle() {
++	t.mu.Lock()
++	idle := t.idle
++	t.idle = nil
++	t.mu.Unlock()
++	for _, c := range idle {
++		if c != nil {
++			_ = c.conn.Close()
++		}
++	}
++}
++
++func (t *fastUnixTransport) releaseConn(c *fastUnixConn, reusable bool) {
++	if c == nil {
++		return
++	}
++	if reusable {
++		c.idleAt = time.Now()
++		t.mu.Lock()
++		if len(t.idle) < fastUnixIdleConns {
++			t.idle = append(t.idle, c)
++			t.mu.Unlock()
++			return
++		}
++		t.mu.Unlock()
++	}
++	_ = c.conn.Close()
++}
++
++func writeFastUnixHeader(w *bufio.Writer, name, value string) error {
++	if strings.IndexByte(name, '\r') >= 0 || strings.IndexByte(name, '\n') >= 0 ||
++		strings.IndexByte(value, '\r') >= 0 || strings.IndexByte(value, '\n') >= 0 {
++		return fmt.Errorf("invalid newline in header")
++	}
++	if _, err := w.WriteString(name); err != nil {
++		return err
++	}
++	if err := w.WriteByte(':'); err != nil {
++		return err
++	}
++	if err := w.WriteByte(' '); err != nil {
++		return err
++	}
++	if _, err := w.WriteString(value); err != nil {
++		return err
++	}
++	_, err := w.WriteString("\r\n")
++	return err
++}
++
++func writeFastUnixRequest(c *fastUnixConn, req *http.Request, body []byte) error {
++	w := c.w
++	uri := req.URL.RequestURI()
++	if uri == "" {
++		uri = "/"
++	}
++	if strings.IndexByte(uri, '\r') >= 0 || strings.IndexByte(uri, '\n') >= 0 {
++		return fmt.Errorf("invalid newline in request URI")
++	}
++	if _, err := w.WriteString(req.Method); err != nil {
++		return err
++	}
++	if err := w.WriteByte(' '); err != nil {
++		return err
++	}
++	if _, err := w.WriteString(uri); err != nil {
++		return err
++	}
++	if _, err := w.WriteString(" HTTP/1.1\r\n"); err != nil {
++		return err
++	}
++	host := req.Host
++	if host == "" && req.URL != nil {
++		host = req.URL.Host
++	}
++	if host == "" {
++		host = "unix"
++	}
++	if err := writeFastUnixHeader(w, "Host", host); err != nil {
++		return err
++	}
++	for name, values := range req.Header {
++		if name == "Host" || name == "Content-Length" || name == "Connection" || DropUnusedOriginHeader(name) {
++			continue
++		}
++		for _, value := range values {
++			if err := writeFastUnixHeader(w, name, value); err != nil {
++				return err
++			}
++		}
++	}
++	if body != nil || req.Body != nil && req.Body != http.NoBody || req.ContentLength > 0 {
++		if err := writeFastUnixHeader(w, "Content-Length", strconv.Itoa(len(body))); err != nil {
++			return err
++		}
++	}
++	if _, err := w.WriteString("\r\n"); err != nil {
++		return err
++	}
++	if len(body) != 0 {
++		if _, err := w.Write(body); err != nil {
++			return err
++		}
++	}
++	return w.Flush()
++}
++
++func readFastUnixLine(r *bufio.Reader) ([]byte, error) {
++	line, err := r.ReadSlice('\n')
++	if err != nil {
++		if err == bufio.ErrBufferFull {
++			return nil, fmt.Errorf("origin response line exceeds fast parser buffer")
++		}
++		return nil, err
++	}
++	if len(line) == 0 || line[len(line)-1] != '\n' {
++		return nil, fmt.Errorf("unterminated origin response line")
++	}
++	line = line[:len(line)-1]
++	if len(line) != 0 && line[len(line)-1] == '\r' {
++		line = line[:len(line)-1]
++	}
++	return line, nil
++}
++
++const (
++	fastHeaderUnknown = iota
++	fastHeaderConnection
++	fastHeaderContentLength
++	fastHeaderTransferEncoding
++)
++
++func fastUnixHeaderName(raw []byte) (string, int) {
++	// These are the headers normally emitted by the Go origin. Returning shared
++	// constants avoids allocating and canonicalizing the same strings for every
++	// response; uncommon headers are still preserved exactly.
++	switch len(raw) {
++	case 4:
++		if bytes.EqualFold(raw, []byte("date")) {
++			return "Date", fastHeaderUnknown
++		}
++		if bytes.EqualFold(raw, []byte("etag")) {
++			return "Etag", fastHeaderUnknown
++		}
++	case 10:
++		if bytes.EqualFold(raw, []byte("connection")) {
++			return "Connection", fastHeaderConnection
++		}
++	case 12:
++		if bytes.EqualFold(raw, []byte("content-type")) {
++			return "Content-Type", fastHeaderUnknown
++		}
++	case 13:
++		if bytes.EqualFold(raw, []byte("cache-control")) {
++			return "Cache-Control", fastHeaderUnknown
++		}
++	case 14:
++		if bytes.EqualFold(raw, []byte("content-length")) {
++			return "Content-Length", fastHeaderContentLength
++		}
++	case 17:
++		if bytes.EqualFold(raw, []byte("transfer-encoding")) {
++			return "Transfer-Encoding", fastHeaderTransferEncoding
++		}
++	case 23:
++		if bytes.EqualFold(raw, []byte("x-content-type-options")) {
++			return "X-Content-Type-Options", fastHeaderUnknown
++		}
++	}
++	return string(raw), fastHeaderUnknown
++}
++
++func fastUnixResponseHasNoBody(method string, statusCode int) bool {
++	return method == http.MethodHead || statusCode >= 100 && statusCode < 200 || statusCode == http.StatusNoContent || statusCode == http.StatusNotModified
++}
++
++func readFastUnixResponse(r *bufio.Reader, req *http.Request) (*http.Response, error) {
++	line, err := readFastUnixLine(r)
++	if err != nil {
++		return nil, err
++	}
++	if len(line) < 12 || !bytes.HasPrefix(line, []byte("HTTP/1.")) || line[8] != ' ' {
++		return nil, fmt.Errorf("malformed origin response status line")
++	}
++	minor := line[7] - '0'
++	if line[7] < '0' || line[7] > '9' {
++		return nil, fmt.Errorf("malformed origin response version")
++	}
++	code := 0
++	for i := 9; i < 12; i++ {
++		if line[i] < '0' || line[i] > '9' {
++			return nil, fmt.Errorf("malformed origin response status code")
++		}
++		code = code*10 + int(line[i]-'0')
++	}
++	status := string(line)
++
++	header := make(http.Header, 8)
++	contentLength := int64(-1)
++	chunked := false
++	closeConn := false
++	keepAlive := false
++	for {
++		line, err = readFastUnixLine(r)
++		if err != nil {
++			return nil, err
++		}
++		if len(line) == 0 {
++			break
++		}
++		colon := bytes.IndexByte(line, ':')
++		if colon <= 0 {
++			return nil, fmt.Errorf("malformed origin response header")
++		}
++		name, kind := fastUnixHeaderName(line[:colon])
++		valueBytes := bytes.TrimSpace(line[colon+1:])
++		value := string(valueBytes)
++		header[name] = append(header[name], value)
++		switch kind {
++		case fastHeaderConnection:
++			if strings.EqualFold(value, "close") {
++				closeConn = true
++			} else if strings.EqualFold(value, "keep-alive") {
++				keepAlive = true
++			}
++		case fastHeaderContentLength:
++			n, err := strconv.ParseInt(value, 10, 64)
++			if err != nil || n < 0 {
++				return nil, fmt.Errorf("invalid origin content length")
++			}
++			if contentLength != -1 && contentLength != n {
++				return nil, fmt.Errorf("conflicting origin content lengths")
++			}
++			contentLength = n
++		case fastHeaderTransferEncoding:
++			if strings.Contains(strings.ToLower(value), "chunked") {
++				chunked = true
++			}
++		}
++	}
++
++	resp := &http.Response{
++		Status:        status,
++		StatusCode:    code,
++		Proto:         "HTTP/1." + string('0'+minor),
++		ProtoMajor:    1,
++		ProtoMinor:    int(minor),
++		Header:        header,
++		ContentLength: contentLength,
++		Request:       req,
++	}
++	if minor == 0 && !keepAlive {
++		closeConn = true
++	}
++	resp.Close = closeConn
++
++	if fastUnixResponseHasNoBody(req.Method, code) {
++		resp.Body = http.NoBody
++		resp.ContentLength = 0
++		return resp, nil
++	}
++	var body io.ReadCloser
++	switch {
++	case chunked:
++		body = io.NopCloser(httputil.NewChunkedReader(r))
++		resp.ContentLength = -1
++	case contentLength >= 0:
++		body = io.NopCloser(&io.LimitedReader{R: r, N: contentLength})
++	default:
++		// HTTP/1.x responses without a length are delimited by close, so this
++		// connection cannot be reused even if the origin omitted Connection: close.
++		body = io.NopCloser(r)
++		resp.Close = true
++	}
++	resp.Body = body
++	return resp, nil
++}
++
++type fastUnixBody struct {
++	io.ReadCloser
++	transport *fastUnixTransport
++	conn      *fastUnixConn
++	reusable  bool
++	eof       bool
++	returned  bool
++	mu        sync.Mutex
++}
++
++func (b *fastUnixBody) Read(p []byte) (int, error) {
++	n, err := b.ReadCloser.Read(p)
++	if err == io.EOF {
++		b.eof = true
++		b.finish()
++	}
++	return n, err
++}
++
++func (b *fastUnixBody) Close() error {
++	err := b.ReadCloser.Close()
++	b.finish()
++	return err
++}
++
++func (b *fastUnixBody) finish() {
++	b.mu.Lock()
++	if b.returned {
++		b.mu.Unlock()
++		return
++	}
++	b.returned = true
++	reusable := b.reusable && b.eof
++	c := b.conn
++	b.conn = nil
++	b.mu.Unlock()
++	b.transport.releaseConn(c, reusable)
++}
++
++func fastUnixIdempotent(method string) bool {
++	return method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions
++}
++
++func (t *fastUnixTransport) RoundTrip(req *http.Request) (*http.Response, error) {
++	var body []byte
++	if req.Body != nil && req.Body != http.NoBody {
++		// HTTP/2 commonly presents GET requests with an unknown-length empty body.
++		// This Echo origin never consumes bodies on these methods, so close the
++		// stream immediately rather than paying a read/close round trip for EOF.
++		bodylessMethod := req.Method == http.MethodGet || req.Method == http.MethodHead || req.Method == http.MethodOptions || req.Method == http.MethodDelete
++		switch {
++		case req.ContentLength == 0 || bodylessMethod && req.ContentLength < 0:
++			_ = req.Body.Close()
++		default:
++			var err error
++			body, err = io.ReadAll(io.LimitReader(req.Body, fastUnixMaxBufferedBody+1))
++			closeErr := req.Body.Close()
++			if err != nil {
++				return nil, err
++			}
++			if closeErr != nil {
++				return nil, closeErr
++			}
++			if len(body) > fastUnixMaxBufferedBody {
++				return nil, fmt.Errorf("request body exceeds fast unix transport limit")
++			}
++		}
++	}
++
++	// Idle sockets can be half-closed when the origin restarts or reaches its
++	// idle timeout. A second try on a fresh connection is safe for idempotent
++	// requests after we have positively established that there is no body.
++	retry := fastUnixIdempotent(req.Method) && len(body) == 0
++	for attempt := 0; ; attempt++ {
++		c, err := t.getConn(req.Context())
++		if err != nil {
++			return nil, err
++		}
++		if t.timeout > 0 {
++			now := time.Now()
++			// Keep at least five seconds of the timeout available. Continuous
++			// traffic therefore refreshes each connection roughly once per ten
++			// seconds rather than once per request.
++			if !c.deadline.After(now.Add(5 * time.Second)) {
++				c.deadline = now.Add(t.timeout)
++				if err := c.conn.SetDeadline(c.deadline); err != nil {
++					t.releaseConn(c, false)
++					if !retry || attempt != 0 {
++						return nil, err
++					}
++					continue
++				}
++			}
++		}
++		resp, err := t.roundTripOnConn(c, req, body)
++		if err == nil {
++			return resp, nil
++		}
++		t.releaseConn(c, false)
++		if !retry || attempt != 0 {
++			return nil, err
++		}
++		// A write/read failure before any response usually means the origin was
++		// restarted and every other idle socket is half-closed too. Drain them
++		// immediately; otherwise retries can consume dozens of stale sockets and
++		// turn a subsecond origin restart into a run of public 502s.
++		t.discardIdle()
++	}
++}
++
++func (t *fastUnixTransport) roundTripOnConn(c *fastUnixConn, req *http.Request, body []byte) (*http.Response, error) {
++	if err := writeFastUnixRequest(c, req, body); err != nil {
++		return nil, err
++	}
++	resp, err := readFastUnixResponse(c.r, req)
++	if err != nil {
++		return nil, err
++	}
++	resp.Body = &fastUnixBody{
++		ReadCloser: resp.Body,
++		transport:  t,
++		conn:       c,
++		reusable:   !resp.Close,
++	}
++	return resp, nil
++}
++
++var _ http.RoundTripper = (*fastUnixTransport)(nil)
+diff --git a/ingress/fast_unix_test.go b/ingress/fast_unix_test.go
+new file mode 100644
+index 0000000..e50eca0
+--- /dev/null
++++ b/ingress/fast_unix_test.go
+@@ -0,0 +1,240 @@
++package ingress
++
++import (
++	"context"
++	"io"
++	"net"
++	"net/http"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++)
++
++func startFastUnixTestServer(t testing.TB) (string, func()) {
++	t.Helper()
++	// Unix socket paths are short on some platforms, so use a compact /tmp
++	// directory rather than the deeply nested test temporary directory.
++	dir, err := os.MkdirTemp("/tmp", "cfu")
++	if err != nil {
++		t.Fatal(err)
++	}
++	path := filepath.Join(dir, "s.sock")
++	listener, err := net.Listen("unix", path)
++	if err != nil {
++		_ = os.RemoveAll(dir)
++		t.Fatal(err)
++	}
++	server := &http.Server{IdleTimeout: 100 * time.Millisecond, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		body, err := io.ReadAll(r.Body)
++		if err != nil {
++			http.Error(w, err.Error(), 500)
++			return
++		}
++		w.Header().Set("X-Test", r.URL.Path)
++		switch r.URL.Path {
++		case "/chunked":
++			w.WriteHeader(http.StatusOK)
++			w.(http.Flusher).Flush()
++			_, _ = w.Write([]byte("chunked-body"))
++		case "/nocontent":
++			w.WriteHeader(http.StatusNoContent)
++		default:
++			_, _ = w.Write([]byte(strings.Repeat("ok", 100) + ":" + string(body)))
++		}
++	})}
++	go func() { _ = server.Serve(listener) }()
++	return path, func() {
++		_ = server.Close()
++		_ = listener.Close()
++		_ = os.RemoveAll(dir)
++	}
++}
++
++func roundTripFastUnix(t *testing.T, transport *fastUnixTransport, body string) string {
++	t.Helper()
++	req, err := http.NewRequest(http.MethodPost, "http://echo.test/endpoint", strings.NewReader(body))
++	if err != nil {
++		t.Fatal(err)
++	}
++	req.Header.Set("User-Agent", "fast-test")
++	resp, err := transport.RoundTrip(req)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer func() { _ = resp.Body.Close() }()
++	raw, err := io.ReadAll(resp.Body)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if resp.StatusCode != 200 {
++		t.Fatalf("unexpected status: %d", resp.StatusCode)
++	}
++	if resp.Header.Get("X-Test") != "/endpoint" {
++		t.Fatalf("unexpected response header: %q", resp.Header.Get("X-Test"))
++	}
++	return string(raw)
++}
++
++func TestFastUnixTransportRoundTripAndReuse(t *testing.T) {
++	path, cleanup := startFastUnixTestServer(t)
++	defer cleanup()
++	transport := newFastUnixTransport(path, 2*time.Second, time.Second, 2*time.Second)
++	if got := roundTripFastUnix(t, transport, "first"); !strings.HasSuffix(got, ":first") {
++		t.Fatalf("unexpected body %q", got)
++	}
++	if got := roundTripFastUnix(t, transport, "second"); !strings.HasSuffix(got, ":second") {
++		t.Fatalf("unexpected body %q", got)
++	}
++}
++
++func TestFastUnixTransportChunkedAndNoContent(t *testing.T) {
++	path, cleanup := startFastUnixTestServer(t)
++	defer cleanup()
++	transport := newFastUnixTransport(path, 2*time.Second, time.Second, 2*time.Second)
++
++	for i := 0; i < 3; i++ {
++		req, err := http.NewRequest(http.MethodGet, "http://echo.test/chunked", nil)
++		if err != nil {
++			t.Fatal(err)
++		}
++		resp, err := transport.RoundTrip(req)
++		if err != nil {
++			t.Fatal(err)
++		}
++		body, err := io.ReadAll(resp.Body)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if err := resp.Body.Close(); err != nil {
++			t.Fatal(err)
++		}
++		if string(body) != "chunked-body" {
++			t.Fatalf("unexpected chunked body %q", body)
++		}
++	}
++
++	req, err := http.NewRequest(http.MethodGet, "http://echo.test/nocontent", nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	resp, err := transport.RoundTrip(req)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if resp.StatusCode != http.StatusNoContent {
++		t.Fatalf("unexpected status %d", resp.StatusCode)
++	}
++	body, err := io.ReadAll(resp.Body)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(body) != 0 {
++		t.Fatalf("unexpected 204 body %q", body)
++	}
++	if err := resp.Body.Close(); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func TestFastUnixTransportRetriesStaleIdleConnection(t *testing.T) {
++	path, cleanup := startFastUnixTestServer(t)
++	defer cleanup()
++	transport := newFastUnixTransport(path, 2*time.Second, time.Second, 2*time.Second)
++	roundTripGet := func() {
++		t.Helper()
++		req, err := http.NewRequest(http.MethodGet, "http://echo.test/endpoint", nil)
++		if err != nil {
++			t.Fatal(err)
++		}
++		resp, err := transport.RoundTrip(req)
++		if err != nil {
++			t.Fatal(err)
++		}
++		_, err = io.Copy(io.Discard, resp.Body)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if err := resp.Body.Close(); err != nil {
++			t.Fatal(err)
++		}
++	}
++	roundTripGet()
++	time.Sleep(150 * time.Millisecond)
++	roundTripGet()
++}
++
++func TestFastUnixTransportConcurrent(t *testing.T) {
++	path, cleanup := startFastUnixTestServer(t)
++	defer cleanup()
++	transport := newFastUnixTransport(path, 2*time.Second, time.Second, 2*time.Second)
++	var wg sync.WaitGroup
++	errs := make(chan error, 32)
++	for i := 0; i < 32; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			req, err := http.NewRequest(http.MethodGet, "http://echo.test/endpoint", nil)
++			if err != nil {
++				errs <- err
++				return
++			}
++			resp, err := transport.RoundTrip(req)
++			if err != nil {
++				errs <- err
++				return
++			}
++			_, err = io.Copy(io.Discard, resp.Body)
++			closeErr := resp.Body.Close()
++			if err != nil {
++				errs <- err
++			} else if closeErr != nil {
++				errs <- closeErr
++			}
++		}()
++	}
++	wg.Wait()
++	close(errs)
++	for err := range errs {
++		t.Error(err)
++	}
++}
++
++func benchmarkUnixRoundTrip(b *testing.B, roundTripper http.RoundTripper) {
++	b.ReportAllocs()
++	b.ResetTimer()
++	for i := 0; i < b.N; i++ {
++		req, err := http.NewRequest(http.MethodGet, "http://echo.test/endpoint", nil)
++		if err != nil {
++			b.Fatal(err)
++		}
++		resp, err := roundTripper.RoundTrip(req)
++		if err != nil {
++			b.Fatal(err)
++		}
++		_, _ = io.Copy(io.Discard, resp.Body)
++		_ = resp.Body.Close()
++	}
++}
++
++func BenchmarkFastUnixTransport(b *testing.B) {
++	path, cleanup := startFastUnixTestServer(b)
++	defer cleanup()
++	benchmarkUnixRoundTrip(b, newFastUnixTransport(path, 2*time.Second, time.Second, 2*time.Second))
++}
++
++func BenchmarkStdUnixTransport(b *testing.B) {
++	path, cleanup := startFastUnixTestServer(b)
++	defer cleanup()
++	dialer := &net.Dialer{Timeout: 2 * time.Second}
++	transport := &http.Transport{
++		MaxIdleConns:        fastUnixIdleConns,
++		MaxIdleConnsPerHost: fastUnixIdleConns,
++		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
++			return dialer.DialContext(ctx, "unix", path)
++		},
++	}
++	benchmarkUnixRoundTrip(b, transport)
++}
+diff --git a/ingress/ingress.go b/ingress/ingress.go
+index f5758fc..7bb5309 100644
+--- a/ingress/ingress.go
++++ b/ingress/ingress.go
+@@ -40,10 +40,13 @@ const (
+ //
+ // Negative index rule signifies local cloudflared rules (not-user defined).
+ func (ing Ingress) FindMatchingRule(hostname string, requestURL *url.URL) (*Rule, int) {
+-	// The hostname might contain port. We only want to compare the host part with the rule
+-	host, _, err := net.SplitHostPort(hostname)
+-	if err == nil {
+-		hostname = host
++	// The hostname might contain a port. Ordinary hostnames do not contain a
++	// colon, so avoid SplitHostPort's error path and allocations for them.
++	if strings.Contains(hostname, ":") {
++		host, _, err := net.SplitHostPort(hostname)
++		if err == nil {
++			hostname = host
++		}
+ 	}
+ 	if !ing.DisablePathNormalization && (rulesRequireAccess(ing.InternalRules) || rulesRequireAccess(ing.Rules)) {
+ 		return ing.findMatchingRuleWithPathNormalization(hostname, requestURL)
+@@ -81,16 +84,16 @@ func (ing Ingress) findMatchingRuleWithPathNormalization(hostname string, reques
+ }
+ 
+ func (ing Ingress) findMatchingRule(hostname, path string) (*Rule, int) {
+-	for i, rule := range ing.InternalRules {
+-		if rule.Matches(hostname, path) {
++	for i := range ing.InternalRules {
++		if ing.InternalRules[i].Matches(hostname, path) {
+ 			// Local rule matches return a negative rule index to distinguish local rules from user-defined rules in logs
+ 			// Full range would be [-1 .. )
+-			return &rule, -1 - i
++			return &ing.InternalRules[i], -1 - i
+ 		}
+ 	}
+-	for i, rule := range ing.Rules {
+-		if rule.Matches(hostname, path) {
+-			return &rule, i
++	for i := range ing.Rules {
++		if ing.Rules[i].Matches(hostname, path) {
++			return &ing.Rules[i], i
+ 		}
+ 	}
+ 
+diff --git a/ingress/origin_proxy.go b/ingress/origin_proxy.go
+index 7371eac..4324c71 100644
+--- a/ingress/origin_proxy.go
++++ b/ingress/origin_proxy.go
+@@ -6,11 +6,34 @@ import (
+ 	"fmt"
+ 	"net"
+ 	"net/http"
++	"strings"
+ 
+ 	"github.com/rs/zerolog"
+ )
+ 
+ // HTTPOriginProxy can be implemented by origin services that want to proxy http requests.
++
++func hasPrefixFold(value, prefix string) bool {
++	return len(value) >= len(prefix) && strings.EqualFold(value[:len(prefix)], prefix)
++}
++
++// DropUnusedOriginHeader reports whether a browser/Cloudflare metadata header
++// is unused by this Echo origin. Unknown/custom headers are retained.
++func DropUnusedOriginHeader(name string) bool {
++	// Keys arriving through net/http's parsers are canonical MIME header keys.
++	// Exact matches are therefore sufficient and much cheaper than folding every
++	// header name on this embedded target.
++	switch name {
++	case "Accept", "Accept-Language", "Cache-Control", "Cdn-Loop", "Cookie",
++		"Cf-Device-Type", "Cf-Ipcountry", "Cf-Ray", "Cf-Visitor",
++		"Dnt", "Pragma", "Priority", "Purpose", "Referer", "Sec-Gpc",
++		"Upgrade-Insecure-Requests", "X-Forwarded-For", "X-Forwarded-Proto", "X-Real-Ip":
++		return true
++	}
++	return strings.HasPrefix(name, "Cf-Int-") || strings.HasPrefix(name, "Cf-Cloudflared-") ||
++		strings.HasPrefix(name, "Sec-Ch-") || strings.HasPrefix(name, "Sec-Fetch-")
++}
++
+ type HTTPOriginProxy interface {
+ 	// RoundTripper is how cloudflared proxies eyeball requests to the actual origin services
+ 	http.RoundTripper
+@@ -27,7 +50,15 @@ type HTTPLocalProxy interface {
+ 	http.Handler
+ }
+ 
++func (o *unixSocketPath) UsesFastUnixTransport() bool {
++	return o.fast != nil
++}
++
+ func (o *unixSocketPath) RoundTrip(req *http.Request) (*http.Response, error) {
++	if o.fast != nil && !fastUnixUnsupported(req) {
++		// The fast transport writes only the request URI and does not use URL.Scheme.
++		return o.fast.RoundTrip(req)
++	}
+ 	req.URL.Scheme = o.scheme
+ 	return o.transport.RoundTrip(req)
+ }
+diff --git a/ingress/origin_service.go b/ingress/origin_service.go
+index e13204c..79b8cfa 100644
+--- a/ingress/origin_service.go
++++ b/ingress/origin_service.go
+@@ -44,6 +44,7 @@ type unixSocketPath struct {
+ 	path      string
+ 	scheme    string
+ 	transport *http.Transport
++	fast      *fastUnixTransport
+ }
+ 
+ func (o *unixSocketPath) String() string {
+@@ -60,6 +61,9 @@ func (o *unixSocketPath) start(log *zerolog.Logger, _ <-chan struct{}, cfg Origi
+ 		return err
+ 	}
+ 	o.transport = transport
++	if o.scheme == "http" {
++		o.fast = newFastUnixTransport(o.path, cfg.ConnectTimeout.Duration, cfg.TCPKeepAlive.Duration, 15*time.Second)
++	}
+ 	return nil
+ }
+ 
+diff --git a/logger/create.go b/logger/create.go
+index 8f8352d..40a8fb9 100644
+--- a/logger/create.go
++++ b/logger/create.go
+@@ -119,7 +119,7 @@ func newZerolog(loggerConfig *Config) *zerolog.Logger {
+ 	}
+ 
+ 	multi := resilientMultiWriter{level, writers, managementWriter}
+-	log := zerolog.New(multi).With().Timestamp().Logger()
++	log := zerolog.New(multi).With().Timestamp().Logger().Level(level)
+ 	if !levelErrorLogged && levelErr != nil {
+ 		log.Error().Msgf("Failed to parse log level %q, using %q instead", loggerConfig.MinLevel, level)
+ 		levelErrorLogged = true
+diff --git a/proxy/logger.go b/proxy/logger.go
+index fa20296..183e3dd 100644
+--- a/proxy/logger.go
++++ b/proxy/logger.go
+@@ -2,7 +2,6 @@ package proxy
+ 
+ import (
+ 	"net/http"
+-	"strconv"
+ 
+ 	"github.com/rs/zerolog"
+ 
+@@ -40,7 +39,7 @@ func newHTTPLogger(logger *zerolog.Logger, connIndex uint8, req *http.Request, r
+ 	}
+ 	return ctx.
+ 		Str(logFieldOriginService, serviceName).
+-		Interface(logFieldRule, rule).
++		Int(logFieldRule, rule).
+ 		Logger()
+ }
+ 
+@@ -58,6 +57,9 @@ func newTCPLogger(logger *zerolog.Logger, req *connection.TCPRequest) zerolog.Lo
+ 
+ // logHTTPRequest logs a Debug message with the corresponding HTTP request details from the eyeball.
+ func logHTTPRequest(logger *zerolog.Logger, r *http.Request) {
++	if logger.GetLevel() > zerolog.DebugLevel || zerolog.GlobalLevel() > zerolog.DebugLevel {
++		return
++	}
+ 	logger.Debug().
+ 		Str("host", r.Host).
+ 		Str("path", r.URL.Path).
+@@ -68,7 +70,10 @@ func logHTTPRequest(logger *zerolog.Logger, r *http.Request) {
+ 
+ // logOriginHTTPResponse logs a Debug message of the origin response.
+ func logOriginHTTPResponse(logger *zerolog.Logger, resp *http.Response) {
+-	responseByCode.WithLabelValues(strconv.Itoa(resp.StatusCode)).Inc()
++	incrementResponseByCode(resp.StatusCode)
++	if logger.GetLevel() > zerolog.DebugLevel || zerolog.GlobalLevel() > zerolog.DebugLevel {
++		return
++	}
+ 	logger.Debug().
+ 		Int64("content-length", resp.ContentLength).
+ 		Msgf("%s", resp.Status)
+diff --git a/proxy/metrics.go b/proxy/metrics.go
+index 54e09ad..abac37b 100644
+--- a/proxy/metrics.go
++++ b/proxy/metrics.go
+@@ -2,6 +2,7 @@ package proxy
+ 
+ import (
+ 	"github.com/prometheus/client_golang/prometheus"
++	"strconv"
+ 
+ 	"github.com/cloudflare/cloudflared/connection"
+ )
+@@ -78,6 +79,61 @@ var (
+ 	)
+ )
+ 
++var (
++	responseCounter200 = responseByCode.WithLabelValues("200")
++	responseCounter204 = responseByCode.WithLabelValues("204")
++	responseCounter301 = responseByCode.WithLabelValues("301")
++	responseCounter302 = responseByCode.WithLabelValues("302")
++	responseCounter304 = responseByCode.WithLabelValues("304")
++	responseCounter307 = responseByCode.WithLabelValues("307")
++	responseCounter308 = responseByCode.WithLabelValues("308")
++	responseCounter400 = responseByCode.WithLabelValues("400")
++	responseCounter401 = responseByCode.WithLabelValues("401")
++	responseCounter403 = responseByCode.WithLabelValues("403")
++	responseCounter404 = responseByCode.WithLabelValues("404")
++	responseCounter405 = responseByCode.WithLabelValues("405")
++	responseCounter500 = responseByCode.WithLabelValues("500")
++	responseCounter502 = responseByCode.WithLabelValues("502")
++	responseCounter503 = responseByCode.WithLabelValues("503")
++)
++
++func incrementResponseByCode(statusCode int) {
++	switch statusCode {
++	case 200:
++		responseCounter200.Inc()
++	case 204:
++		responseCounter204.Inc()
++	case 301:
++		responseCounter301.Inc()
++	case 302:
++		responseCounter302.Inc()
++	case 304:
++		responseCounter304.Inc()
++	case 307:
++		responseCounter307.Inc()
++	case 308:
++		responseCounter308.Inc()
++	case 400:
++		responseCounter400.Inc()
++	case 401:
++		responseCounter401.Inc()
++	case 403:
++		responseCounter403.Inc()
++	case 404:
++		responseCounter404.Inc()
++	case 405:
++		responseCounter405.Inc()
++	case 500:
++		responseCounter500.Inc()
++	case 502:
++		responseCounter502.Inc()
++	case 503:
++		responseCounter503.Inc()
++	default:
++		responseByCode.WithLabelValues(strconv.Itoa(statusCode)).Inc()
++	}
++}
++
+ func init() {
+ 	prometheus.MustRegister(
+ 		totalRequests,
+diff --git a/proxy/origin_clone_test.go b/proxy/origin_clone_test.go
+new file mode 100644
+index 0000000..1020d29
+--- /dev/null
++++ b/proxy/origin_clone_test.go
+@@ -0,0 +1,45 @@
++package proxy
++
++import (
++	"context"
++	"net/http"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++)
++
++func TestCloneOriginRequestFiltersUnusedMetadata(t *testing.T) {
++	t.Parallel()
++
++	req, err := http.NewRequest(http.MethodGet, "http://echo.local/api/pulse", nil)
++	require.NoError(t, err)
++	req.Header.Set("User-Agent", "Mozilla/5.0")
++	req.Header.Set("Cf-Connecting-Ip", "203.0.113.10")
++	req.Header.Set("Accept-Encoding", "gzip, br")
++	req.Header.Set("Authorization", "Bearer test")
++	req.Header.Set("X-Custom-Origin", "preserved")
++	req.Header.Set("Origin", "https://echo.viewport.cc")
++	req.Header.Set("Cf-Ray", "noise")
++	req.Header.Set("Cf-Ipcountry", "noise")
++	req.Header.Set("Cookie", "noise")
++	req.Header.Set("Sec-Fetch-Mode", "noise")
++	req.Header.Set("X-Forwarded-For", "noise")
++
++	clone := cloneOriginRequest(req, context.Background())
++	require.Equal(t, "Mozilla/5.0", clone.Header.Get("User-Agent"))
++	require.Equal(t, "203.0.113.10", clone.Header.Get("Cf-Connecting-Ip"))
++	require.Equal(t, "gzip, br", clone.Header.Get("Accept-Encoding"))
++	require.Equal(t, "Bearer test", clone.Header.Get("Authorization"))
++	require.Equal(t, "preserved", clone.Header.Get("X-Custom-Origin"))
++	require.Equal(t, "https://echo.viewport.cc", clone.Header.Get("Origin"))
++	require.Empty(t, clone.Header.Get("Cf-Ray"))
++	require.Empty(t, clone.Header.Get("Cf-Ipcountry"))
++	require.Empty(t, clone.Header.Get("Cookie"))
++	require.Empty(t, clone.Header.Get("Sec-Fetch-Mode"))
++	require.Empty(t, clone.Header.Get("X-Forwarded-For"))
++
++	// The inbound request belongs to the edge-facing HTTP/2 server and must not
++	// be mutated while creating the cheaper origin request.
++	require.Equal(t, "noise", req.Header.Get("Cf-Ray"))
++	require.Equal(t, "noise", req.Header.Get("Cookie"))
++}
+diff --git a/proxy/proxy.go b/proxy/proxy.go
+index 970ef05..8eead2a 100644
+--- a/proxy/proxy.go
++++ b/proxy/proxy.go
+@@ -130,16 +130,33 @@ func (p *Proxy) ProxyHTTP(
+ 	}
+ 
+ 	p.appendTagHeaders(req)
+-	_, ruleSpan := tr.Tracer().Start(req.Context(), "ingress_match",
+-		trace.WithAttributes(attribute.String("req-host", req.Host)))
++	tracingEnabled := tr.Enabled()
++	var ruleSpan trace.Span
++	if tracingEnabled {
++		_, ruleSpan = tr.Tracer().Start(req.Context(), "ingress_match",
++			trace.WithAttributes(attribute.String("req-host", req.Host)))
++	}
+ 	rule, ruleNum := p.ingressRules.FindMatchingRule(req.Host, req.URL)
+-	ruleSpan.SetAttributes(attribute.Int("rule-num", ruleNum))
+-	ruleSpan.End()
+-	logger := newHTTPLogger(p.log, tr.ConnIndex, req, ruleNum, rule.Service.String())
++	if tracingEnabled {
++		ruleSpan.SetAttributes(attribute.Int("rule-num", ruleNum))
++		ruleSpan.End()
++	}
++	debugLogging := p.log.GetLevel() <= zerolog.DebugLevel && zerolog.GlobalLevel() <= zerolog.DebugLevel
++	logger := *p.log
++	if debugLogging {
++		logger = newHTTPLogger(p.log, tr.ConnIndex, req, ruleNum, rule.Service.String())
++	}
++	requestErrorLogger := func() *zerolog.Logger {
++		if debugLogging {
++			return &logger
++		}
++		errorLogger := newHTTPLogger(p.log, tr.ConnIndex, req, ruleNum, rule.Service.String())
++		return &errorLogger
++	}
+ 	logHTTPRequest(&logger, req)
+ 	if err, applied := p.applyIngressMiddleware(rule, req, w); err != nil {
+ 		if applied {
+-			logRequestError(&logger, err)
++			logRequestError(requestErrorLogger(), err)
+ 			return nil
+ 		}
+ 		return err
+@@ -155,7 +172,7 @@ func (p *Proxy) ProxyHTTP(
+ 			rule.Config.DisableChunkedEncoding,
+ 			&logger,
+ 		); err != nil {
+-			logRequestError(&logger, err)
++			logRequestError(requestErrorLogger(), err)
+ 			return err
+ 		}
+ 		return nil
+@@ -231,6 +248,25 @@ func (p *Proxy) ProxyTCP(
+ 	return nil
+ }
+ 
++// cloneOriginRequest copies the inbound request without the large collection
++// of Cloudflare/browser metadata headers this Echo origin never consumes.
++// Serializing those headers into HTTP/1.1 on the Unix socket costs meaningful
++// CPU on the embedded target. Origin is retained because it is semantically
++// important for websocket validation. Unknown/custom headers are retained.
++func cloneOriginRequest(req *http.Request, ctx context.Context) *http.Request {
++	clone := req.WithContext(ctx)
++	clone.Header = make(http.Header, 8)
++	for name, values := range req.Header {
++		if !ingress.DropUnusedOriginHeader(name) {
++			clone.Header[name] = values
++		}
++	}
++	if req.Trailer != nil {
++		clone.Trailer = req.Trailer.Clone()
++	}
++	return clone
++}
++
+ // ProxyHTTPRequest proxies requests of underlying type http and websocket to the origin service.
+ func (p *Proxy) proxyHTTPRequest(
+ 	w connection.ResponseWriter,
+@@ -240,13 +276,31 @@ func (p *Proxy) proxyHTTPRequest(
+ 	disableChunkedEncoding bool,
+ 	logger *zerolog.Logger,
+ ) error {
+-	// Give the origin request an independently cancellable context. The HTTP/2
+-	// transport can otherwise wait for stream cleanup while closing a response
+-	// whose request body is still being uploaded.
+-	ctx, cancel := context.WithCancel(tr.Context())
+-	defer cancel()
++	// Give generic origin transports an independently cancellable context. The
++	// standard HTTP transport can otherwise wait for stream cleanup while closing
++	// a response whose request body is still being uploaded. The fast Unix
++	// transport synchronously buffers small bodies before writing them, so it does
++	// not need an extra cancellation generation for every request.
++	type fastUnixCapable interface {
++		UsesFastUnixTransport() bool
++	}
++	ctx := tr.Context()
++	var cancel context.CancelFunc
++	capable, isFastUnix := httpService.(fastUnixCapable)
++	useFastUnix := !isWebsocket && isFastUnix && capable.UsesFastUnixTransport()
++	if !useFastUnix {
++		ctx, cancel = context.WithCancel(tr.Context())
++		defer cancel()
++	}
+ 
+-	roundTripReq := tr.Clone(ctx)
++	var roundTripReq *http.Request
++	if useFastUnix {
++		// The fast Unix transport filters metadata while serializing and does not
++		// need a cloned request or an extra cancellation generation.
++		roundTripReq = tr.Request
++	} else {
++		roundTripReq = cloneOriginRequest(tr.Request, ctx)
++	}
+ 	if isWebsocket {
+ 		roundTripReq.Header.Set("Connection", "Upgrade")
+ 		roundTripReq.Header.Set("Upgrade", "websocket")
+@@ -271,33 +325,48 @@ func (p *Proxy) proxyHTTPRequest(
+ 		roundTripReq.Header.Set("User-Agent", "")
+ 	}
+ 
+-	_, ttfbSpan := tr.Tracer().Start(tr.Context(), "ttfb_origin")
++	tracingEnabled := tr.Enabled()
++	var ttfbSpan trace.Span
++	if tracingEnabled {
++		_, ttfbSpan = tr.Tracer().Start(tr.Context(), "ttfb_origin")
++	}
+ 	resp, err := httpService.RoundTrip(roundTripReq)
+ 	if err != nil {
+-		tracing.EndWithErrorStatus(ttfbSpan, err)
++		if tracingEnabled {
++			tracing.EndWithErrorStatus(ttfbSpan, err)
++		}
+ 		if err := roundTripReq.Context().Err(); err != nil {
+ 			return errors.Wrap(err, "Incoming request ended abruptly")
+ 		}
+ 		return errors.Wrap(err, "Unable to reach the origin service. The service may be down or it may not be responding to traffic from cloudflared")
+ 	}
+ 
+-	tracing.EndWithStatusCode(ttfbSpan, resp.StatusCode)
++	if tracingEnabled {
++		tracing.EndWithStatusCode(ttfbSpan, resp.StatusCode)
++	}
+ 	defer func() {
+ 		// Cancel before closing the response body so HTTP/2 Response.Body.Close
+ 		// cannot wait indefinitely for request-stream cleanup. Request.Body.Close
+ 		// must still interrupt a pending body read; cancellation is a final escape
+ 		// path rather than a substitute for that requirement.
+-		cancel()
++		if cancel != nil {
++			cancel()
++		}
+ 		_ = resp.Body.Close()
+ 	}()
+ 
+-	headers := resp.Header.Clone()
++	// The transport does not reuse response headers after returning the response,
++	// so overlay protected/tracing headers in place rather than cloning the map
++	// for every request on this CPU-constrained origin.
++	headers := resp.Header
+ 	// Protected-response headers set before origin selection take precedence
+ 	// over conflicting origin headers.
+ 	maps.Copy(headers, w.Header())
+ 
+ 	// Add spans to response header (if available)
+-	tr.AddSpans(headers)
++	if tracingEnabled {
++		tr.AddSpans(headers)
++	}
+ 
+ 	err = w.WriteRespHeaders(resp.StatusCode, headers)
+ 	if err != nil {
+diff --git a/tracing/tracing.go b/tracing/tracing.go
+index f7bc59f..29e5cfc 100644
+--- a/tracing/tracing.go
++++ b/tracing/tracing.go
+@@ -40,6 +40,9 @@ const (
+ )
+ 
+ var (
++	noopTracerLogger = zerolog.Nop()
++	noopCfdTracer    = &cfdTracer{trace.NewNoopTracerProvider(), &NoopOtlpClient{}, &noopTracerLogger}
++
+ 	CanonicalCloudflaredTracingHeader = http.CanonicalHeaderKey(IntCloudflaredTracingHeader)
+ 	Http2TransportAttribute           = trace.WithAttributes(transportAttributeKey.String("http2"))
+ 	QuicTransportAttribute            = trace.WithAttributes(transportAttributeKey.String("quic"))
+@@ -80,7 +83,7 @@ type TracedHTTPRequest struct {
+ func NewTracedHTTPRequest(req *http.Request, connIndex uint8, log *zerolog.Logger) *TracedHTTPRequest {
+ 	ctx, exists := extractTrace(req)
+ 	if !exists {
+-		return &TracedHTTPRequest{req, &cfdTracer{trace.NewNoopTracerProvider(), &NoopOtlpClient{}, log}, connIndex}
++		return &TracedHTTPRequest{req, noopCfdTracer, connIndex}
+ 	}
+ 	return &TracedHTTPRequest{req.WithContext(ctx), newCfdTracer(ctx, log), connIndex}
+ }
+@@ -98,7 +101,7 @@ type TracedContext struct {
+ func NewTracedContext(ctx context.Context, traceContext string, log *zerolog.Logger) *TracedContext {
+ 	ctx, exists := extractTraceFromString(ctx, traceContext)
+ 	if !exists {
+-		return &TracedContext{ctx, &cfdTracer{trace.NewNoopTracerProvider(), &NoopOtlpClient{}, log}}
++		return &TracedContext{ctx, noopCfdTracer}
+ 	}
+ 	return &TracedContext{ctx, newCfdTracer(ctx, log)}
+ }
+@@ -138,6 +141,13 @@ func (cft *cfdTracer) Tracer() trace.Tracer {
+ 	return cft.TracerProvider.Tracer(tracerInstrumentName)
+ }
+ 
++// Enabled reports whether this tracer can record spans. The common tunnel
++// path uses a noop tracer unless the eyeball explicitly supplied trace state.
++func (cft *cfdTracer) Enabled() bool {
++	_, noop := cft.exporter.(*NoopOtlpClient)
++	return !noop
++}
++
+ // GetSpans returns the spans as base64 encoded string of protobuf otlp traces.
+ func (cft *cfdTracer) GetSpans() (enc string) {
+ 	enc, err := cft.exporter.Spans()

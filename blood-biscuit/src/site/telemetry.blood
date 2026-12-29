@@ -1,0 +1,847 @@
+namespace biscuit
+
+/// Linux `/proc` & `/sys` telemetry collectors plus exact `Pulse` and `Stats` JSON + gzip encoders
+/// (with additive `engine`, `ambient`, `pmu`, and `watchdog` blocks).
+priv fn parse_whitespace_fields(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    let n = line.len
+    while i < n {
+        while i < n {
+            let b = line.byte(i)
+            if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 { i += 1u64 } else { break }
+        }
+        if i >= n { break }
+        let start = i
+        while i < n {
+            let b = line.byte(i)
+            if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 { break }
+            i += 1u64
+        }
+        if i > start {
+            out.push(line[start .. i].clone())
+        }
+    }
+    out
+}
+
+/// Reads process `VmRSS` in KiB from `/proc/self/status`.
+pub fn read_self_rss_kb() -> u64 needs { std.sys.Fs } {
+    if !std.os.linux() { return 0u64 }
+    let txt = try { std.sys.Fs.read_text("/proc/self/status")? } catch { _ => return 0u64 }
+    for line in txt.lines() {
+        if line.starts_with("VmRSS:") {
+            let fields = parse_whitespace_fields(line)
+            if fields.len() >= 2u64 {
+                return try { std.num.parse_u64(fields[1])? } catch { _ => 0u64 }
+            }
+        }
+    }
+    0u64
+}
+
+pub fn read_self_binary_bytes() -> u64 needs { std.sys.Fs } {
+    if !std.os.linux() { return 0u64 }
+    // `Fs.stat` uses `lstat`, which returns the symlink length for `/proc/self/exe`.
+    // Open the symlink target and call `stat_fd` (`fstat`) so we get the real ELF byte size.
+    match try std.sys.Fs.open("/proc/self/exe", std.sys.OpenHow.Read) {
+        .Ok(fd) => {
+            let sz = match try std.sys.Fs.stat_fd(fd) {
+                .Ok(st) => st.len,
+                .Err(_) => 0u64,
+            }
+            let _ = try std.sys.Fs.close(move fd)
+            if sz > 0u64 { return sz }
+        }
+        .Err(_) => ()
+    }
+    match try std.sys.Fs.read_link("/proc/self/exe") {
+        .Ok(target) => match try std.sys.Fs.stat(target) {
+            .Ok(st) => st.len,
+            .Err(_) => 0u64,
+        },
+        .Err(_) => 0u64,
+    }
+}
+
+pub fn read_system_uptime_sec() -> f64 needs { std.sys.Fs } {
+    let txt = try { std.sys.Fs.read_text("/proc/uptime")? } catch { _ => return 0.0 }
+    let fields = parse_whitespace_fields(txt)
+    if fields.len() >= 1u64 {
+        return try { std.num.parse_f64(fields[0])? } catch { _ => 0.0 }
+    }
+    0.0
+}
+
+pub fn read_meminfo() -> MemoryInfo needs { std.sys.Fs } {
+    let txt = try { std.sys.Fs.read_text("/proc/meminfo")? } catch {
+        _ => return MemoryInfo { total_kb: 0u64, free_kb: 0u64, available_kb: 0u64, buffers_kb: 0u64, cached_kb: 0u64, used_kb: 0u64, used_percent: 0.0 },
+    }
+    let total: u64 = 0u64
+    let free: u64 = 0u64
+    let avail: u64 = 0u64
+    let buffers: u64 = 0u64
+    let cached: u64 = 0u64
+    for line in txt.lines() {
+        let fields = parse_whitespace_fields(line)
+        if fields.len() < 2u64 { continue }
+        let val = try { std.num.parse_u64(fields[1])? } catch { _ => 0u64 }
+        if fields[0] == "MemTotal:" { total = val }
+        else if fields[0] == "MemFree:" { free = val }
+        else if fields[0] == "MemAvailable:" { avail = val }
+        else if fields[0] == "Buffers:" { buffers = val }
+        else if fields[0] == "Cached:" { cached = val }
+    }
+    if avail == 0u64 { avail = free + buffers + cached }
+    let used = if total > avail { total - avail } else { 0u64 }
+    let pct = if total > 0u64 { (used.to_f64() * 100.0) / total.to_f64() } else { 0.0 }
+    MemoryInfo {
+        total_kb: total,
+        free_kb: free,
+        available_kb: avail,
+        buffers_kb: buffers,
+        cached_kb: cached,
+        used_kb: used,
+        used_percent: pct,
+    }
+}
+
+/// Reads `/proc/stat` returning `(all_total, all_idle, per_core_total, per_core_idle)`.
+priv fn read_proc_stat_raw() -> (u64, u64, Vec<u64>, Vec<u64>) needs { std.sys.Fs } {
+    let txt = try { std.sys.Fs.read_text("/proc/stat")? } catch { _ => return (0u64, 0u64, [], []) }
+    let all_tot: u64 = 0u64
+    let all_idl: u64 = 0u64
+    let ct: Vec<u64> = []
+    let ci: Vec<u64> = []
+    for line in txt.lines() {
+        if !line.starts_with("cpu") { continue }
+        let fields = parse_whitespace_fields(line)
+        if fields.len() < 5u64 { continue }
+        let tot: u64 = 0u64
+        let idl: u64 = 0u64
+        let idx: u64 = 1u64
+        while idx < fields.len() && idx <= 8u64 {
+            let v = try { std.num.parse_u64(fields[idx])? } catch { _ => 0u64 }
+            tot += v
+            if idx == 4u64 || idx == 5u64 { idl += v }
+            idx += 1u64
+        }
+        if fields[0] == "cpu" {
+            all_tot = tot
+            all_idl = idl
+        } else {
+            ct.push(tot)
+            ci.push(idl)
+        }
+    }
+    (all_tot, all_idl, ct, ci)
+}
+
+priv fn cpu_pct(prev_t: u64, prev_i: u64, cur_t: u64, cur_i: u64) -> f64 {
+    if cur_t <= prev_t { return 0.0 }
+    let dt = cur_t - prev_t
+    let di = if cur_i >= prev_i { cur_i - prev_i } else { 0u64 }
+    let busy = if dt > di { dt - di } else { 0u64 }
+    let p = (busy.to_f64() * 100.0) / dt.to_f64()
+    if p < 0.0 { 0.0 } else if p > 100.0 { 100.0 } else { p }
+}
+
+pub fn sample_cpu(mut inner: SiteInner, now_mono_ns: u64) -> (CpuInfo, Vec<f64>, Vec<u64>) needs { std.sys.Fs } {
+    let (all_t, all_i, ct, ci) = read_proc_stat_raw()
+    let cores = ct.len()
+    let elapsed_ok = inner.prev_cpu_mono_ns != 0u64 && now_mono_ns > inner.prev_cpu_mono_ns && (now_mono_ns - inner.prev_cpu_mono_ns) > 150_000_000u64
+    let sampled = elapsed_ok && inner.prev_cpu_total.len() > 0u64
+    let overall = if sampled { cpu_pct(inner.prev_cpu_all_total, inner.prev_cpu_all_idle, all_t, all_i) } else { 0.0 }
+    let per_core: Vec<f64> = []
+    let freqs: Vec<u64> = []
+    let max_freq: u64 = 0u64
+    let i: u64 = 0u64
+    while i < cores {
+        let p = if sampled && i < inner.prev_cpu_total.len() {
+            cpu_pct(inner.prev_cpu_total[i], inner.prev_cpu_idle[i], ct[i], ci[i])
+        } else {
+            0.0
+        }
+        per_core.push(p)
+        let f_cur = try {
+            let s = std.sys.Fs.read_text("/sys/devices/system/cpu/cpu${i}/cpufreq/scaling_cur_freq")?
+            std.num.parse_u64(s.trim())? / 1000u64
+        } catch { _ => 0u64 }
+        freqs.push(f_cur)
+        let f_max = try {
+            let s = std.sys.Fs.read_text("/sys/devices/system/cpu/cpu${i}/cpufreq/cpuinfo_max_freq")?
+            std.num.parse_u64(s.trim())? / 1000u64
+        } catch { _ => 0u64 }
+        if f_max > max_freq { max_freq = f_max }
+        i += 1u64
+    }
+    inner.prev_cpu_all_total = all_t
+    inner.prev_cpu_all_idle = all_i
+    inner.prev_cpu_total = ct
+    inner.prev_cpu_idle = ci
+    inner.prev_cpu_mono_ns = now_mono_ns
+
+    let l0: f64 = 0.0
+    let l1: f64 = 0.0
+    let l2: f64 = 0.0
+    match read_text_opt("/proc/loadavg") {
+        .Some(lt) => {
+            let lf = parse_whitespace_fields(lt)
+            if lf.len() >= 1u64 { l0 = try { std.num.parse_f64(lf[0])? } catch { _ => 0.0 } }
+            if lf.len() >= 2u64 { l1 = try { std.num.parse_f64(lf[1])? } catch { _ => 0.0 } }
+            if lf.len() >= 3u64 { l2 = try { std.num.parse_f64(lf[2])? } catch { _ => 0.0 } }
+        }
+        .None => ()
+    }
+    (CpuInfo { cores, overall_percent: overall, max_freq_mhz: max_freq, sampled, load_0: l0, load_1: l1, load_2: l2 }, per_core, freqs)
+}
+
+pub fn read_storage_info() -> Vec<MountInfo> needs { std.sys.Fs, BiscuitSys } {
+    if !std.os.linux() { return [] }
+    let mounts_txt = try { std.sys.Fs.read_text("/proc/mounts")? } catch { _ => "" }
+    let targets: [str; 4] = ["/", "/data", "/cache", "/store"]
+    let out: Vec<MountInfo> = []
+    for target in targets {
+        let .Some((total, free, avail)) = sys_statfs(target) else { continue }
+        if total == 0u64 { continue }
+        let dev: str = ""
+        let fstype: str = ""
+        let ro = false
+        for line in mounts_txt.lines() {
+            let f = parse_whitespace_fields(line)
+            if f.len() >= 4u64 && f[1] == target {
+                dev = f[0].clone()
+                fstype = f[2].clone()
+                ro = ",${f[3]},".contains(",ro,")
+            }
+        }
+        let used = if total > free { total - free } else { 0u64 }
+        let pct = (used.to_f64() * 100.0) / total.to_f64()
+        out.push(MountInfo {
+            path: target.clone(),
+            device: dev,
+            fs_type: fstype,
+            read_only: ro,
+            total_bytes: total,
+            used_bytes: used,
+            avail_bytes: avail,
+            use_percent: pct,
+        })
+    }
+    out
+}
+
+pub fn read_thermal_zones() -> Vec<ThermalZone> needs { std.sys.Fs } {
+    if !std.os.linux() { return [] }
+    let entries = try { std.sys.Fs.list("/sys/class/thermal")? } catch { _ => return [] }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.name.starts_with("thermal_zone") {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort()
+    let out: Vec<ThermalZone> = []
+    for name in names {
+        let base = "/sys/class/thermal/${name}"
+        let raw_s = try { std.sys.Fs.read_text("${base}/temp")? } catch { _ => continue }
+        let raw = try { std.num.parse_i64(raw_s.trim())? } catch { _ => continue }
+        let c = if raw > 1000i64 { raw.to_f64() / 1000.0 } else { raw.to_f64() }
+        let ty = match read_text_opt("${base}/type") {
+            .Some(s) => { let t = s.trim(); if t.len > 0u64 { t } else { name.clone() } }
+            .None => name.clone(),
+        }
+        out.push(ThermalZone { name: name.clone(), kind: ty, celsius: c })
+    }
+    out
+}
+
+pub fn sample_net_rates(mut inner: SiteInner, now_mono_ns: u64) -> (f64, f64) needs { std.sys.Fs } {
+    let txt = try { std.sys.Fs.read_text("/proc/net/dev")? } catch { _ => return (0.0, 0.0) }
+    let rx_sum: u64 = 0u64
+    let tx_sum: u64 = 0u64
+    let line_idx: u64 = 0u64
+    for line in txt.lines() {
+        let cur = line_idx
+        line_idx += 1u64
+        if cur < 2u64 { continue }
+        let colon_opt: Option<u64> = .None
+        let ci: u64 = 0u64
+        while ci < line.len {
+            if line.byte(ci) == 58u8 { colon_opt = .Some(ci); break }
+            ci += 1u64
+        }
+        let .Some(colon) = colon_opt else { continue }
+        let iface = line[0u64 .. colon].trim()
+        if iface == "lo" { continue }
+        let fields = parse_whitespace_fields(line[colon + 1u64 .. line.len])
+        if fields.len() >= 10u64 {
+            rx_sum += try { std.num.parse_u64(fields[0])? } catch { _ => 0u64 }
+            tx_sum += try { std.num.parse_u64(fields[8])? } catch { _ => 0u64 }
+        }
+    }
+    let rx_sec: f64 = 0.0
+    let tx_sec: f64 = 0.0
+    if inner.prev_net_mono_ns != 0u64 && now_mono_ns > inner.prev_net_mono_ns {
+        let dt_ns = now_mono_ns - inner.prev_net_mono_ns
+        if dt_ns > 100_000_000u64 {
+            let dt_s = dt_ns.to_f64() / 1_000_000_000.0
+            if rx_sum >= inner.prev_net_rx { rx_sec = (rx_sum - inner.prev_net_rx).to_f64() / dt_s }
+            if tx_sum >= inner.prev_net_tx { tx_sec = (tx_sum - inner.prev_net_tx).to_f64() / dt_s }
+        }
+    }
+    inner.prev_net_rx = rx_sum
+    inner.prev_net_tx = tx_sum
+    inner.prev_net_mono_ns = now_mono_ns
+    (rx_sec, tx_sec)
+}
+
+priv fn read_cmdline_value(cmdline: str, key: str) -> str {
+    let prefix = "${key}="
+    for tok in parse_whitespace_fields(cmdline) {
+        if tok.starts_with(prefix) {
+            return tok[prefix.len .. tok.len].clone()
+        }
+    }
+    ""
+}
+
+priv fn write_runtime_json(mut w: std.json.Writer, rt: RuntimeState, now_ns: i64) {
+    let since_crash: f64 = if rt.last_crash_at_ns <= 0i64 {
+        -1.0
+    } else if now_ns >= rt.last_crash_at_ns {
+        round_to((now_ns - rt.last_crash_at_ns).to_f64() / 1_000_000_000.0, 0.1)
+    } else {
+        0.0
+    }
+    w.begin_object()
+    w.field_u64("serverStarts", rt.server_starts)
+    w.field_str("lastStartedAt", format_rfc3339(rt.last_started_at_ns, true))
+    w.field_str("lastCrashAt", format_rfc3339(rt.last_crash_at_ns, true))
+    w.field_i64("lastCrashExitStatus", rt.last_crash_exit_status.to_i64())
+    w.field_u64("crashCount", rt.crash_count)
+    json_field_f64(mut w, "secondsSinceLastCrash", since_crash)
+    w.field_i64("peakActiveVisitors", rt.peak_active_visitors)
+    w.field_str("peakActiveVisitorsAt", format_rfc3339(rt.peak_active_visitors_at_ns, true))
+    w.field_i64("peakConnections", rt.peak_connections)
+    w.field_str("peakConnectionsAt", format_rfc3339(rt.peak_connections_at_ns, true))
+    json_field_f64(mut w, "peakRequestsPerSecond", round_to(rt.peak_requests_per_second, 0.1))
+    w.field_str("peakRequestsPerSecondAt", format_rfc3339(rt.peak_requests_per_second_at_ns, true))
+    w.end_object()
+}
+
+priv fn write_engine_json(mut w: std.json.Writer, rss_kb: u64, bin_bytes: u64, io_uring_ok: bool, ha_target: u64) {
+    w.begin_object()
+    w.field_str("name", ENGINE_NAME)
+    w.field_str("version", ENGINE_VERSION)
+    w.field_str("transport", ENGINE_TRANSPORT)
+    w.field_u64("binaryBytes", bin_bytes)
+    w.field_u64("rssKB", rss_kb)
+    w.field_bool("gc", false)
+    w.field_bool("ioUring", io_uring_ok)
+    w.field_u64("haConnections", ha_target)
+    w.end_object()
+}
+
+priv fn write_ambient_json(mut w: std.json.Writer, als: AlsReading) {
+    w.begin_object()
+    json_field_f64(mut w, "lux", round_to(als.lux, 0.1))
+    json_field_f64(mut w, "rawCh0", als.raw_ch0)
+    json_field_f64(mut w, "rawCh1", als.raw_ch1)
+    w.field_bool("ringCompensated", als.ring_compensated)
+    w.field_bool("supported", als.supported)
+    w.end_object()
+}
+
+priv fn write_pmu_json(mut w: std.json.Writer, pmu: PmuSample, cycles_per_req: f64) {
+    let ipc = round_to(pmu.ipc(), 0.01)
+    let cpr = round_to(cycles_per_req, 0.1)
+    w.begin_object()
+    w.field_u64("cycles", pmu.cycles)
+    w.field_u64("instructions", pmu.instructions)
+    json_field_f64(mut w, "ipc", ipc)
+    w.field_u64("cacheMisses", pmu.cache_misses)
+    w.field_u64("branchMisses", pmu.branch_misses)
+    json_field_f64(mut w, "cyclesPerReq", cpr)
+    w.field_bool("supported", pmu.supported)
+    w.end_object()
+}
+
+priv fn write_watchdog_json(mut w: std.json.Writer, enabled: bool) {
+    w.begin_object()
+    w.field_bool("enabled", enabled)
+    w.field_u64("timeoutSec", WATCHDOG_TIMEOUT_SEC)
+    w.end_object()
+}
+
+/// Encodes `Pulse` JSON matching `SITE_CONTRACT.md` §2.3 + additive telemetry blocks.
+pub fn encode_pulse_json(
+    now_ns: i64,
+    cpu: CpuInfo,
+    per_core: Vec<f64>,
+    freqs: Vec<u64>,
+    mem: MemoryInfo,
+    storage: Vec<MountInfo>,
+    thermal: Vec<ThermalZone>,
+    rx_sec: f64,
+    tx_sec: f64,
+    total_visits: u64,
+    unique_visitors: u64,
+    active_visitors: i64,
+    ring: RingState,
+    ring_supported: bool,
+    rt: RuntimeState,
+    rps: f64,
+    rss_kb: u64,
+    bin_bytes: u64,
+    io_uring_ok: bool,
+    ha_target: u64,
+    als: AlsReading,
+    pmu: PmuSample,
+    cycles_per_req: f64,
+    wd_enabled: bool,
+) -> Vec<u8> {
+    let w = std.json.Writer.with_capacity(1536u64)
+    w.begin_object()
+    w.field_str("timestamp", format_rfc3339(now_ns, true))
+    w.key("cpu")
+    w.begin_object()
+    w.field_u64("cores", cpu.cores)
+    json_field_f64(mut w, "overallPercent", round_to(cpu.overall_percent, 0.1))
+    w.key("perCorePercent")
+    w.begin_array()
+    for p in per_core { json_push_f64(mut w, round_to(p, 0.1)) }
+    w.end_array()
+    w.key("frequenciesMHz")
+    w.begin_array()
+    for f in freqs { w.u64(f) }
+    w.end_array()
+    w.field_u64("maxFrequencyMHz", cpu.max_freq_mhz)
+    w.key("loadAvg")
+    w.begin_array()
+    json_push_f64(mut w, round_to(cpu.load_0, 0.01))
+    json_push_f64(mut w, round_to(cpu.load_1, 0.01))
+    json_push_f64(mut w, round_to(cpu.load_2, 0.01))
+    w.end_array()
+    w.end_object()
+
+    w.key("memory")
+    w.begin_object()
+    w.field_u64("totalKB", mem.total_kb)
+    w.field_u64("availableKB", mem.available_kb)
+    w.field_u64("buffersKB", mem.buffers_kb)
+    w.field_u64("cachedKB", mem.cached_kb)
+    json_field_f64(mut w, "usedPercent", round_to(mem.used_percent, 0.1))
+    w.end_object()
+
+    w.key("storage")
+    w.begin_array()
+    for m in storage {
+        if m.total_bytes == 0u64 { continue }
+        w.begin_object()
+        w.field_str("path", m.path)
+        json_field_f64(mut w, "usePercent", round_to(m.use_percent, 0.1))
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("thermal")
+    w.begin_array()
+    for tz in thermal {
+        w.begin_object()
+        w.field_str("type", tz.kind)
+        json_field_f64(mut w, "celsius", round_to(tz.celsius, 0.1))
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("network")
+    w.begin_object()
+    json_field_f64(mut w, "rxBytesSec", round_to(rx_sec, 1.0))
+    json_field_f64(mut w, "txBytesSec", round_to(tx_sec, 1.0))
+    w.end_object()
+
+    w.key("visitors")
+    w.begin_object()
+    w.field_u64("totalVisits", total_visits)
+    w.field_u64("uniqueVisitors", unique_visitors)
+    w.field_i64("activeVisitors", active_visitors)
+    w.end_object()
+
+    w.key("ring")
+    write_ring_state_json(mut w, ring, false, ring_supported)
+
+    w.key("runtime")
+    write_runtime_json(mut w, rt, now_ns)
+
+    w.key("http")
+    w.begin_object()
+    json_field_f64(mut w, "requestsPerSecond", round_to(rps, 0.1))
+    w.end_object()
+
+    w.key("engine")
+    write_engine_json(mut w, rss_kb, bin_bytes, io_uring_ok, ha_target)
+    w.key("ambient")
+    write_ambient_json(mut w, als)
+    w.key("pmu")
+    write_pmu_json(mut w, pmu, cycles_per_req)
+    w.key("watchdog")
+    write_watchdog_json(mut w, wd_enabled)
+
+    w.end_object()
+    std.bytes.Bytes.into_vec(w.finish_bytes())
+}
+
+/// Encodes full `Stats` JSON matching `SITE_CONTRACT.md` §2.3 + additive telemetry blocks.
+pub fn encode_stats_json(
+    now_ns: i64,
+    uptime_sec: f64,
+    server_uptime_sec: f64,
+    kernel: str,
+    build: str,
+    boot_slot: str,
+    unlocked: bool,
+    cpu: CpuInfo,
+    per_core: Vec<f64>,
+    freqs: Vec<u64>,
+    mem: MemoryInfo,
+    storage: Vec<MountInfo>,
+    thermal: Vec<ThermalZone>,
+    rx_sec: f64,
+    tx_sec: f64,
+    total_visits: u64,
+    unique_visitors: u64,
+    active_visitors: i64,
+    recent: Vec<StoredVisitor>,
+    ring: RingState,
+    ring_supported: bool,
+    rt: RuntimeState,
+    req_total: u64,
+    rps: f64,
+    active_conns: i64,
+    rss_kb: u64,
+    bin_bytes: u64,
+    io_uring_ok: bool,
+    ha_target: u64,
+    als: AlsReading,
+    pmu: PmuSample,
+    cycles_per_req: f64,
+    wd_enabled: bool,
+) -> Vec<u8> needs { BiscuitSys } {
+    let w = std.json.Writer.with_capacity(3072u64)
+    w.begin_object()
+    w.field_str("timestamp", format_rfc3339(now_ns, false))
+    if uptime_sec > 0.0 { json_field_f64(mut w, "uptimeSeconds", uptime_sec) }
+    if server_uptime_sec > 0.0 { json_field_f64(mut w, "serverUptimeSeconds", server_uptime_sec) }
+
+    w.key("device")
+    w.begin_object()
+    w.field_str("model", "AEOBC")
+    w.field_str("product", "biscuit_puffin")
+    w.field_str("build", build)
+    w.field_str("abi", if std.os.host_cpu() is .Aarch64 { "arm64-v8a" } else { "x86_64" })
+    w.field_str("kernel", kernel)
+    w.field_str("bootSlot", boot_slot)
+    w.field_bool("unlocked", unlocked)
+    w.field_bool("rooted", sys_getuid() == 0u32)
+    w.field_str("fireOS", "not running")
+    w.field_str("amazonOTA", "not present")
+    w.field_str("deviceClass", "Amazon Echo Dot 2 / RS03QR / biscuit")
+    w.end_object()
+
+    w.key("cpu")
+    w.begin_object()
+    w.field_u64("cores", cpu.cores)
+    json_field_f64(mut w, "overallPercent", cpu.overall_percent)
+    w.key("perCorePercent")
+    w.begin_array()
+    for p in per_core { json_push_f64(mut w, p) }
+    w.end_array()
+    w.key("frequenciesMHz")
+    w.begin_array()
+    for f in freqs { w.u64(f) }
+    w.end_array()
+    w.field_u64("maxFrequencyMHz", cpu.max_freq_mhz)
+    w.key("loadAvg")
+    w.begin_array()
+    json_push_f64(mut w, cpu.load_0)
+    json_push_f64(mut w, cpu.load_1)
+    json_push_f64(mut w, cpu.load_2)
+    w.end_array()
+    if cpu.sampled { w.field_bool("sampled", true) }
+    w.end_object()
+
+    w.key("memory")
+    w.begin_object()
+    w.field_u64("totalKB", mem.total_kb)
+    w.field_u64("freeKB", mem.free_kb)
+    w.field_u64("availableKB", mem.available_kb)
+    w.field_u64("buffersKB", mem.buffers_kb)
+    w.field_u64("cachedKB", mem.cached_kb)
+    w.field_u64("usedKB", mem.used_kb)
+    json_field_f64(mut w, "usedPercent", mem.used_percent)
+    w.end_object()
+
+    w.key("storage")
+    w.begin_array()
+    for m in storage {
+        w.begin_object()
+        w.field_str("path", m.path)
+        w.field_str("device", m.device)
+        w.field_str("fsType", m.fs_type)
+        w.field_bool("readOnly", m.read_only)
+        w.field_u64("totalBytes", m.total_bytes)
+        w.field_u64("usedBytes", m.used_bytes)
+        w.field_u64("availBytes", m.avail_bytes)
+        json_field_f64(mut w, "usePercent", m.use_percent)
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("thermal")
+    w.begin_array()
+    for tz in thermal {
+        w.begin_object()
+        w.field_str("name", tz.name)
+        w.field_str("type", tz.kind)
+        json_field_f64(mut w, "celsius", tz.celsius)
+        w.end_object()
+    }
+    w.end_array()
+
+    w.key("network")
+    w.begin_object()
+    json_field_f64(mut w, "rxBytesSec", rx_sec)
+    json_field_f64(mut w, "txBytesSec", tx_sec)
+    w.end_object()
+
+    w.key("visitors")
+    w.begin_object()
+    w.field_u64("totalVisits", total_visits)
+    w.field_u64("uniqueVisitors", unique_visitors)
+    w.field_i64("activeVisitors", active_visitors)
+    if recent.len() > 0u64 {
+        w.key("recent")
+        w.begin_array()
+        for sv in recent {
+            w.begin_object()
+            w.field_str("browser", sv.browser)
+            w.field_str("address", sv.address)
+            w.field_str("firstSeen", format_rfc3339(sv.first_seen_ns, false))
+            w.field_str("lastSeen", format_rfc3339(sv.last_seen_ns, false))
+            w.field_u64("count", sv.count)
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.field_str("notice", VISITOR_NOTICE)
+    w.end_object()
+
+    w.key("ring")
+    write_ring_state_json(mut w, ring, true, ring_supported)
+
+    w.key("runtime")
+    write_runtime_json(mut w, rt, now_ns)
+
+    w.key("http")
+    w.begin_object()
+    if req_total > 0u64 { w.field_u64("requestsTotal", req_total) }
+    json_field_f64(mut w, "requestsPerSecond", rps)
+    if active_conns > 0i64 { w.field_i64("activeConnections", active_conns) }
+    w.end_object()
+
+    w.key("engine")
+    write_engine_json(mut w, rss_kb, bin_bytes, io_uring_ok, ha_target)
+    w.key("ambient")
+    write_ambient_json(mut w, als)
+    w.key("pmu")
+    write_pmu_json(mut w, pmu, cycles_per_req)
+    w.key("watchdog")
+    write_watchdog_json(mut w, wd_enabled)
+
+    w.end_object()
+    std.bytes.Bytes.into_vec(w.finish_bytes())
+}
+
+pub fn gzip_best(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(raw.len / 2u64 + 64u64)
+    let _ = std.compress.gzip.compress_level_into(raw, 9u8, mut out)
+    out
+}
+
+/// Refreshes the cached `Pulse` (and `Stats` when `include_full` is true).
+pub fn refresh_snapshots(
+    site: SharedSite,
+    als_sensor: AlsSensor,
+    pmu: PmuCounters,
+    include_full: bool,
+) needs { std.sys.Fs, std.sys.Clock, BiscuitSys } {
+    let now_ns = std.sys.Clock.wall().ns
+    let now_mono = std.sys.Clock.now()
+
+    let rss_kb = read_self_rss_kb()
+    let req_total = std.sync.Shared.with(site.atomics, { a =>
+        std.sync.Atomic.store(a.last_rss_kb, rss_kb, std.sync.Ordering.Relaxed)
+        std.sync.Atomic.load(a.requests_total, std.sync.Ordering.Relaxed)
+    })
+    let active_conns = std.sync.Shared.with(site.atomics, { a =>
+        std.sync.Atomic.load(a.active_connections, std.sync.Ordering.Relaxed)
+    })
+    let drive_sum = std.sync.Shared.with(site.atomics, { a =>
+        std.sync.Atomic.load(a.ring_pwm_drive_sum, std.sync.Ordering.Relaxed).to_u32()
+    })
+    let bin_bytes = std.sync.Shared.with(site.atomics, { a =>
+        std.sync.Atomic.load(a.binary_bytes, std.sync.Ordering.Relaxed)
+    })
+    let io_uring_ok = std.sync.Shared.with(site.atomics, { a =>
+        std.sync.Atomic.load(a.io_uring_ok, std.sync.Ordering.Relaxed) != 0u32
+    })
+    let ha_target = std.sync.Shared.with(site.atomics, { a =>
+        std.sync.Atomic.load(a.target_ha_conns, std.sync.Ordering.Relaxed)
+    })
+    let wd_enabled = std.sync.Shared.with(site.atomics, { a =>
+        std.sync.Atomic.load(a.watchdog_enabled, std.sync.Ordering.Relaxed) != 0u32
+    })
+
+    let als = als_sensor.read(drive_sum)
+    let pmu_sample = pmu.read()
+    let mem = read_meminfo()
+    let thermal = read_thermal_zones()
+    let uptime_sec = read_system_uptime_sec()
+    let fresh_storage = if include_full { read_storage_info() } else { [] }
+
+    let (pulse_raw, stats_raw) = std.sync.Shared.with(site.inner, { m =>
+        std.sync.Mutex.with(m, { mut inner =>
+            let (cpu, per_core, freqs) = sample_cpu(mut inner, now_mono)
+            let (rx_sec, tx_sec) = sample_net_rates(mut inner, now_mono)
+            if include_full {
+                inner.cached_storage = fresh_storage.clone()
+                inner.cached_storage_mono_ns = now_mono
+            } else if inner.cached_storage_mono_ns == 0u64 || (now_mono > inner.cached_storage_mono_ns && (now_mono - inner.cached_storage_mono_ns) > 30_000_000_000u64) {
+                inner.cached_storage = read_storage_info()
+                inner.cached_storage_mono_ns = now_mono
+            }
+
+            // HTTP RPS
+            let rps: f64 = inner.current_rps
+            if inner.prev_req_mono_ns != 0u64 && now_mono > inner.prev_req_mono_ns {
+                let dt_ns = now_mono - inner.prev_req_mono_ns
+                let delta = if req_total >= inner.prev_req_total { req_total - inner.prev_req_total } else { 0u64 }
+                rps = (delta.to_f64() * 1_000_000_000.0) / dt_ns.to_f64()
+                inner.current_rps = rps
+                if delta > 0u64 && rps > inner.runtime.peak_requests_per_second {
+                    inner.runtime.peak_requests_per_second = rps
+                    inner.runtime.peak_requests_per_second_at_ns = now_ns
+                    inner.runtime.dirty = true
+                }
+            }
+            inner.prev_req_total = req_total
+            inner.prev_req_mono_ns = now_mono
+
+            let active_vis = sweep_active_visitors(mut inner, now_ns)
+            let cpr: f64 = inner.last_cycles_per_req
+            if pmu_sample.supported {
+                if inner.prev_pmu_cycles == 0u64 {
+                    cpr = if req_total > 0u64 && pmu_sample.cycles > 0u64 {
+                        pmu_sample.cycles.to_f64() / req_total.to_f64()
+                    } else {
+                        0.0
+                    }
+                } else if pmu_sample.cycles >= inner.prev_pmu_cycles && req_total >= inner.prev_pmu_req_total {
+                    let d_cyc = pmu_sample.cycles - inner.prev_pmu_cycles
+                    let d_req = req_total - inner.prev_pmu_req_total
+                    cpr = if d_req > 0u64 { d_cyc.to_f64() / d_req.to_f64() } else { 0.0 }
+                } else {
+                    cpr = 0.0
+                }
+                inner.prev_pmu_cycles = pmu_sample.cycles
+                inner.prev_pmu_req_total = req_total
+                inner.last_cycles_per_req = cpr
+            }
+            inner.last_cpu_info = cpu
+            inner.last_mem_info = mem
+            inner.last_thermal = thermal.clone()
+            inner.last_net_rx_sec = rx_sec
+            inner.last_net_tx_sec = tx_sec
+            inner.last_als = als
+            if pmu_sample.supported { inner.last_pmu = pmu_sample }
+            inner.last_uptime_sec = uptime_sec
+
+            let eff_pmu = if pmu_sample.supported { pmu_sample } else { inner.last_pmu }
+            let p_raw = encode_pulse_json(
+                now_ns, cpu, per_core, freqs, mem, inner.cached_storage, thermal,
+                rx_sec, tx_sec, inner.visits.total_visits, inner.visits.unique.len(),
+                active_vis, inner.ring, inner.ring_supported, inner.runtime,
+                rps, rss_kb, bin_bytes, io_uring_ok, ha_target, als, eff_pmu, cpr, wd_enabled,
+            )
+            let s_raw: Vec<u8> = if include_full {
+                let kernel = match read_text_opt("/proc/version") { .Some(s) => s.trim(), .None => "" }
+                let build = match read_text_opt("/etc/techo5-release") { .Some(s) => { let t = s.trim(); if t.len > 0u64 { t } else { "minimal Linux" } }, .None => "minimal Linux" }
+                let cmdline = match read_text_opt("/proc/cmdline") { .Some(s) => s.trim(), .None => "" }
+                let slot_cmd = read_cmdline_value(cmdline, "androidboot.slot_suffix")
+                let boot_slot = if slot_cmd.len > 0u64 {
+                    slot_cmd
+                } else {
+                    match read_text_opt("/run/techo5/slot") { .Some(s) => s.trim(), .None => "" }
+                }
+                let unlocked = cmdline.contains("androidboot.unlocked_kernel=true")
+                let srv_up = if now_mono > inner.start_mono_ns { (now_mono - inner.start_mono_ns).to_f64() / 1_000_000_000.0 } else { 0.0 }
+                encode_stats_json(
+                    now_ns, uptime_sec, srv_up, kernel, build, boot_slot, unlocked,
+                    cpu, per_core, freqs, mem, inner.cached_storage, thermal,
+                    rx_sec, tx_sec, inner.visits.total_visits, inner.visits.unique.len(),
+                    active_vis, inner.visits.recent, inner.ring, inner.ring_supported,
+                    inner.runtime, req_total, rps, active_conns,
+                    rss_kb, bin_bytes, io_uring_ok, ha_target, als, eff_pmu, cpr, wd_enabled,
+                )
+            } else {
+                []
+            }
+            (p_raw, s_raw)
+        })
+    })
+
+    let p_gz = gzip_best(pulse_raw.view_of())
+    let p_cl_raw = "${pulse_raw.len()}"
+    let p_cl_gz = "${p_gz.len()}"
+    let p_pub_hdrs_raw = encode_snapshot_cf_hdrs("public, max-age=2", false, p_cl_raw)
+    let p_pub_hdrs_gz = if p_gz.len() > 0u64 { encode_snapshot_cf_hdrs("public, max-age=2", true, p_cl_gz) } else { "" }
+    let p_priv_hdrs_raw = encode_snapshot_cf_hdrs("no-store", false, p_cl_raw)
+    let p_priv_hdrs_gz = if p_gz.len() > 0u64 { encode_snapshot_cf_hdrs("no-store", true, p_cl_gz) } else { "" }
+
+    let s_gz: Vec<u8> = if stats_raw.len() > 0u64 { gzip_best(stats_raw.view_of()) } else { [] }
+    let s_cl_raw = if stats_raw.len() > 0u64 { "${stats_raw.len()}" } else { "0" }
+    let s_cl_gz = if s_gz.len() > 0u64 { "${s_gz.len()}" } else { "0" }
+    let s_hdrs_raw = if stats_raw.len() > 0u64 { encode_snapshot_cf_hdrs("no-store", false, s_cl_raw) } else { "" }
+    let s_hdrs_gz = if s_gz.len() > 0u64 { encode_snapshot_cf_hdrs("no-store", true, s_cl_gz) } else { "" }
+    let ipc = pmu_sample.ipc()
+    let lux = als.lux
+
+    std.sync.Shared.with(site.snap, { m =>
+        std.sync.Mutex.with(m, { mut sc =>
+            sc.pulse_json = pulse_raw.clone()
+            sc.pulse_gz = p_gz.clone()
+            sc.pulse_public_cl_raw = p_cl_raw.clone()
+            sc.pulse_public_cl_gz = p_cl_gz.clone()
+            sc.pulse_public_cf_hdrs_raw = p_pub_hdrs_raw.clone()
+            sc.pulse_public_cf_hdrs_gz = p_pub_hdrs_gz.clone()
+            sc.pulse_private_cf_hdrs_raw = p_priv_hdrs_raw.clone()
+            sc.pulse_private_cf_hdrs_gz = p_priv_hdrs_gz.clone()
+            if stats_raw.len() > 0u64 {
+                sc.stats_json = stats_raw.clone()
+                sc.stats_gz = s_gz.clone()
+                sc.stats_cl_raw = s_cl_raw.clone()
+                sc.stats_cl_gz = s_cl_gz.clone()
+                sc.stats_cf_hdrs_raw = s_hdrs_raw.clone()
+                sc.stats_cf_hdrs_gz = s_hdrs_gz.clone()
+                sc.full_snapshot_at_mono_ns = now_mono
+            }
+            if pmu_sample.supported { sc.last_ipc = ipc }
+            sc.last_lux = lux
+        })
+    })
+    let pulse_str = try { std.bytes.to_str(pulse_raw.view_of())? } catch { std.Malformed { .. } => "" }
+    if pulse_str.len > 0u64 {
+        let _ = site.bus.publish_live("pulse", pulse_str)
+    }
+}

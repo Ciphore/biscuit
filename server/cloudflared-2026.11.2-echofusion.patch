@@ -1,0 +1,325 @@
+--- a/orchestration/orchestrator.go
++++ b/orchestration/orchestrator.go
+@@ -14,6 +14,7 @@
+ 	"github.com/cloudflare/cloudflared/cmd/cloudflared/flags"
+ 	"github.com/cloudflare/cloudflared/config"
+ 	"github.com/cloudflare/cloudflared/connection"
++	"github.com/cloudflare/cloudflared/echofusion"
+ 	cfdflow "github.com/cloudflare/cloudflared/flow"
+ 	"github.com/cloudflare/cloudflared/ingress"
+ 	"github.com/cloudflare/cloudflared/proxy"
+@@ -193,6 +194,12 @@
+ 	// Check if ingress rules are empty, and add the default route if so.
+ 	if ingressRules.IsEmpty() {
+ 		ingressRules.Rules = ingress.GetDefaultIngressRules(o.log)
++	}
++
++	// Process-local Echo integration must be reapplied to every remote ingress
++	// update, because token-managed tunnels replace the rule set after startup.
++	if echofusion.Apply(&ingressRules) {
++		o.log.Info().Msg("Enabled fused Echo site origin dispatch")
+ 	}
+ 
+ 	// Start new proxy before closing the ones from last version.
+@@ -303,6 +310,7 @@
+ 
+ func (o *Orchestrator) waitToCloseLastProxy() {
+ 	<-o.shutdownC
++	echofusion.Flush()
+ 	o.lock.Lock()
+ 	defer o.lock.Unlock()
+ 
+--- a/proxy/metrics.go
++++ b/proxy/metrics.go
+@@ -97,6 +97,14 @@
+ 	responseCounter503 = responseByCode.WithLabelValues("503")
+ )
+ 
++// CountResponseStatus records a response status for a locally served origin.
++// Ordinary HTTP origins already pass through incrementResponseByCode after a
++// RoundTrip; direct in-process handlers bypass that path but must preserve the
++// same observability.
++func CountResponseStatus(statusCode int) {
++	incrementResponseByCode(statusCode)
++}
++
+ func incrementResponseByCode(statusCode int) {
+ 	switch statusCode {
+ 	case 200:
+--- /dev/null
++++ b/echofusion/fusion.go
+@@ -0,0 +1,120 @@
++// Package echofusion embeds the Echo site's handlers in the tunnel connector.
++// It is intentionally environment-gated: normal cloudflared behavior is
++// unchanged unless ECHO_SITE_FUSED=1.
++package echofusion
++
++import (
++	"log"
++	"net/http"
++	"os"
++	"strings"
++	"sync"
++
++	"github.com/cloudflare/cloudflared/echosite"
++	"github.com/cloudflare/cloudflared/ingress"
++	"github.com/cloudflare/cloudflared/proxy"
++)
++
++type localSite struct {
++	ingress.OriginService
++	handler http.Handler
++}
++
++type siteWriter struct {
++	http.ResponseWriter
++	committed bool
++	head      bool
++	status    int
++}
++
++func (w *siteWriter) WriteHeader(code int) {
++	if !w.committed {
++		w.committed = true
++		w.status = code
++		w.ResponseWriter.WriteHeader(code)
++	}
++}
++
++func (w *siteWriter) Write(p []byte) (int, error) {
++	w.WriteHeader(http.StatusOK)
++	if w.head {
++		return len(p), nil
++	}
++	return w.ResponseWriter.Write(p)
++}
++
++func (s localSite) ServeHTTP(w http.ResponseWriter, r *http.Request) {
++	// The request did not arrive from a TCP client of the site. Mark it as a
++	// trusted proxy hop so the site's existing CF-Connecting-IP policy remains
++	// authoritative for visitor identity.
++	r.RemoteAddr = "@"
++	writer := &siteWriter{ResponseWriter: w, head: r.Method == http.MethodHead}
++	s.handler.ServeHTTP(writer, r)
++	writer.WriteHeader(http.StatusOK)
++	proxy.CountResponseStatus(writer.status)
++}
++
++var (
++	siteMu       sync.Mutex
++	site         *echosite.Server
++	fusedHandler http.Handler
++)
++
++func env(name, fallback string) string {
++	if value := os.Getenv(name); value != "" {
++		return value
++	}
++	return fallback
++}
++
++func sharedHandler() http.Handler {
++	siteMu.Lock()
++	defer siteMu.Unlock()
++	if fusedHandler != nil {
++		return fusedHandler
++	}
++	if site == nil {
++		site = echosite.NewServer(
++			env("ECHO_SITE_VISITS", "/data/local/echo-site-visitors.json"),
++			env("ECHO_SITE_RING_STATE", "/data/local/echo-site-ring.json"),
++			env("ECHO_SITE_OPERATOR_KEY", "/data/local/echo-site-operator.key"),
++			env("ECHO_SITE_RUNTIME_STATE", "/data/local/echo-site-runtime.json"),
++			env("ECHO_SITE_CRASH_RECORD", "/data/local/echo-site-crash.json"),
++		)
++		if err := site.StartDirectListeners(); err != nil {
++			// Tunnel service is the production-critical path. A direct LAN listener
++			// failure is visible in the connector log but must not prevent ingress.
++			log.Printf("echo-site direct listeners incomplete: %v", err)
++		}
++	}
++	return site.SiteHandler()
++}
++
++// Flush persists embedded-site state when the connector shuts down. It is a
++// no-op unless a real unix ingress rule caused the singleton site to start.
++func Flush() {
++	siteMu.Lock()
++	defer siteMu.Unlock()
++	if site != nil {
++		site.Flush()
++	}
++}
++
++// Apply rewrites unix ingress services to direct handler dispatch. It returns
++// whether any service was fused. A missing unix service is not an error because
++// token-managed tunnels can receive their real ingress configuration after
++// startup; Apply is evaluated again for every orchestration update.
++func Apply(ingressRules *ingress.Ingress) bool {
++	if os.Getenv("ECHO_SITE_FUSED") != "1" {
++		return false
++	}
++	replaced := false
++	for i := range ingressRules.Rules {
++		service := ingressRules.Rules[i].Service
++		if strings.HasPrefix(service.String(), "unix:") {
++			ingressRules.Rules[i].Service = localSite{OriginService: service, handler: sharedHandler()}
++			replaced = true
++		}
++	}
++	return replaced
++}
+--- /dev/null
++++ b/echofusion/fusion_test.go
+@@ -0,0 +1,82 @@
++package echofusion
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"testing"
++
++	"github.com/stretchr/testify/require"
++
++	"github.com/cloudflare/cloudflared/config"
++	"github.com/cloudflare/cloudflared/ingress"
++)
++
++func testUnixIngress(t *testing.T) ingress.Ingress {
++	t.Helper()
++	ing, err := ingress.ParseIngress(&config.Configuration{Ingress: []config.UnvalidatedIngressRule{{Service: "unix:/tmp/echo-site.sock"}}})
++	require.NoError(t, err)
++	require.Len(t, ing.Rules, 1)
++	return ing
++}
++
++func TestApplyDisabledLeavesUnixServiceUntouched(t *testing.T) {
++	t.Setenv("ECHO_SITE_FUSED", "0")
++	ing := testUnixIngress(t)
++	original := ing.Rules[0].Service
++
++	require.False(t, Apply(&ing))
++	require.Same(t, original, ing.Rules[0].Service)
++}
++
++func TestApplyWrapsUnixServiceAndPreservesTrustedVisitorIdentity(t *testing.T) {
++	t.Setenv("ECHO_SITE_FUSED", "1")
++	ing := testUnixIngress(t)
++
++	oldHandler := fusedHandler
++	defer func() { fusedHandler = oldHandler }()
++	var seenRemote string
++	fusedHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		seenRemote = r.RemoteAddr
++		w.WriteHeader(http.StatusNoContent)
++	})
++
++	require.True(t, Apply(&ing))
++	service := ing.Rules[0].Service
++	require.Equal(t, "unix:/tmp/echo-site.sock", service.String())
++	handler, ok := service.(http.Handler)
++	require.True(t, ok)
++
++	req := httptest.NewRequest(http.MethodGet, "https://biscuit.invalid/api/ping", nil)
++	req.RemoteAddr = "198.51.100.20:443"
++	recorder := httptest.NewRecorder()
++	handler.ServeHTTP(recorder, req)
++	require.Equal(t, "@", seenRemote)
++	require.Equal(t, http.StatusNoContent, recorder.Code)
++}
++
++func TestApplyCanReapplyToFreshRemoteIngress(t *testing.T) {
++	t.Setenv("ECHO_SITE_FUSED", "1")
++
++	oldHandler := fusedHandler
++	defer func() { fusedHandler = oldHandler }()
++	fusedHandler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++		w.WriteHeader(http.StatusOK)
++	})
++
++	first := testUnixIngress(t)
++	require.True(t, Apply(&first))
++
++	// Token-managed ingress updates construct a fresh rule set. Fusion must not
++	// depend on mutating startup-only configuration.
++	second := testUnixIngress(t)
++	require.True(t, Apply(&second))
++	_, ok := second.Rules[0].Service.(http.Handler)
++	require.True(t, ok)
++}
++
++func TestApplyWithoutUnixServiceIsNonFatal(t *testing.T) {
++	t.Setenv("ECHO_SITE_FUSED", "1")
++	ing, err := ingress.ParseIngress(&config.Configuration{Ingress: []config.UnvalidatedIngressRule{{Service: "http_status:503"}}})
++	require.NoError(t, err)
++	require.False(t, Apply(&ing))
++}
+--- /dev/null
++++ b/echosite/export.go
+@@ -0,0 +1,66 @@
++package echosite
++
++import (
++	"log"
++	"net"
++	"net/http"
++)
++
++// NewServer constructs the Echo site for embedding in the connector process.
++// State paths remain explicit so production and canary state are not hidden in
++// the integration layer.
++func NewServer(visitPath, ringStatePath, operatorPath, runtimePath, crashPath string) *Server {
++	return newServer(visitPath, ringStatePath, operatorPath, runtimePath, crashPath)
++}
++
++// SiteHandler exposes the production site handler without serializing it as
++// HTTP/1.1 on a Unix socket.
++func (s *Server) SiteHandler() http.Handler {
++	return s.siteHandler()
++}
++
++// Flush persists dirty visitor and runtime state. The embedded server cannot
++// own the process signal lifecycle, so the connector calls this during its own
++// graceful shutdown path.
++func (s *Server) Flush() {
++	s.flushRuntime()
++	s.flushVisits()
++}
++
++// StartDirectListeners preserves the standalone server's LAN access when the
++// site is embedded in the tunnel connector. The Unix socket is intentionally
++// not created: fused tunnel traffic dispatches in-process, and creating the
++// socket would suggest a split origin is still available.
++func (s *Server) StartDirectListeners() error {
++	addr := getenv("ECHO_SITE_ADDR", ":8081")
++	if addr != "" && addr != "off" {
++		listener, err := net.Listen("tcp", addr)
++		if err != nil {
++			return err
++		}
++		server := newEchoHTTPServer(addr, s.siteHandler(), s)
++		go func() {
++			if err := server.Serve(listener); err != nil {
++				log.Printf("echo-site direct tcp listener exited: %v", err)
++			}
++		}()
++		log.Printf("echo-site direct tcp listening on %s", addr)
++	}
++	httpsAddr := getenv("ECHO_SITE_HTTPS_ADDR", "")
++	if httpsAddr != "" {
++		certPath := getenv("ECHO_SITE_TLS_CERT", "/data/local/echo-site-tls/fullchain.pem")
++		keyPath := getenv("ECHO_SITE_TLS_KEY", "/data/local/echo-site-tls/privkey.pem")
++		listener, err := net.Listen("tcp", httpsAddr)
++		if err != nil {
++			return err
++		}
++		server := newEchoHTTPServer(httpsAddr, s.siteHandler(), s)
++		go func() {
++			if err := server.ServeTLS(listener, certPath, keyPath); err != nil {
++				log.Printf("echo-site direct https listener exited: %v", err)
++			}
++		}()
++		log.Printf("echo-site direct https listening on %s", httpsAddr)
++	}
++	return nil
++}

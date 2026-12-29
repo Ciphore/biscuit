@@ -1,0 +1,10 @@
+Workspace {
+    members: [
+        "."
+        "vendor/tls"
+        "vendor/tls/io"
+        "vendor/html"
+        "vendor/schedule"
+        "vendor/http"
+    ]
+}

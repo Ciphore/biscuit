@@ -1,0 +1,28 @@
+Package {
+    name: "biscuit"
+    src: "src"
+    entry: "biscuit.main"
+    caps: [.Stdio, .Fs, .Net, .Clock, .Random, .Process, .Scheduler, .Env]
+    deps: [
+        Dep { name: "tls", caps: [.Fs] }
+        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls.io", caps: [.Fs, .Net] }
+        Dep { name: "html" }
+        Dep { name: "schedule", caps: [.Clock] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "open",
+            "read",
+            "write",
+            "close",
+            "ioctl",
+            "syscall",
+            "statfs",
+            "getpid",
+            "getuid",
+            "fchmod",
+            "setsockopt",
+        ]
+    }
+}

@@ -1,0 +1,34 @@
+    <section class="dashboard-grid">
+      <article class="card span4">
+        <div class="card-header"><div><h2 class="card-title">Hardware specimen</h2><p class="card-description">Amazon Echo Dot, second generation · 2016</p></div></div>
+        <div class="card-content">
+          <div class="spec-list">
+            <div class="spec-row"><span>model / codename</span><b>RS03QR / biscuit</b></div>
+            <div class="spec-row"><span>SoC</span><b>MediaTek MT8163V/B</b></div>
+            <div class="spec-row"><span>CPU</span><b>4× Cortex‑A53 · 1.5 GHz undervolted here</b></div>
+            <div class="spec-row"><span>RAM</span><b>512 MB LPDDR3</b></div>
+            <div class="spec-row"><span>storage</span><b>4 GB eMMC</b></div>
+            <div class="spec-row"><span>wireless</span><b>2.4/5 GHz 802.11a/b/g/n</b></div>
+            <div class="spec-row"><span>input</span><b>7 far‑field microphones</b></div>
+            <div class="spec-row"><span>ring</span><b>12 RGB LEDs</b></div>
+            <div class="spec-row"><span>ports / power</span><b>micro‑USB · 3.5 mm · 5 V/1.8 A</b></div>
+            <div class="spec-row"><span>release / launch price</span><b>Oct 2016 · $49.99</b></div>
+          </div>
+          <div class="hero-actions"><a class="button" href="https://www.amazon.com/Amazon-Echo-Dot-Portable-Bluetooth-Speaker-with-Alexa-White/dp/B015TJD0Y4" target="_blank" rel="noopener noreferrer">Amazon listing</a><a class="button" href="https://www.techinsights.com/products/ddt-1706-803" target="_blank" rel="noopener noreferrer">Teardown</a></div>
+          <p class="story-copy" style="margin:.8rem 0 0">It is discontinued as a new retail product. The official Amazon listing sometimes surfaces used/refurbished inventory; availability varies.</p>
+        </div>
+      </article>
+      <article class="card span8">
+        <div class="card-header"><div><h2 class="card-title">Migration methodology</h2><p class="card-description">the short version of how a speaker became the server</p></div></div>
+        <div class="card-content">
+          <p class="story-copy" style="margin:0">The original Fire OS installation was preserved as a full eMMC backup before migration. The current system is a custom Linux server image <strong>assembled, stripped, automated, and optimized by Cognition’s SWE‑2.1 agent</strong> on a TECHO5/Alpine-style base — not a claim that the kernel was written from scratch.</p>
+          <div class="timeline">
+            <div class="timeline-step"><span class="step-number">1</span><b>Rooted Fire OS baseline</b><span>Alexa/Fire OS middleware remained installed. Roughly 300 MiB RAM was available, and the best compressed-page burst measured about 885 requests/s over the fragile USB/ADB path.</span></div>
+            <div class="timeline-step"><span class="step-number">2</span><b>Static Go server</b><span>The site became one dependency-free ARMv7 binary: embedded HTML, precompressed Brotli/gzip responses, cached telemetry snapshots, supervised restarts, and no database or runtime.</span></div>
+            <div class="timeline-step"><span class="step-number">3</span><b>Custom Linux migration</b><span>Amazon’s userland was removed. The boot payload shrank to roughly 41 MiB, about ten small services remained, all four cores were pinned at performance, and available RAM rose to roughly 459 MiB.</span></div>
+            <div class="timeline-step"><span class="step-number">4</span><b>Mainline aarch64 and measured overclock</b><span>The server now boots a native aarch64 mainline kernel, uses a purpose-built Unix-socket origin path, and runs a reversible mild-undervolted 1.5 GHz configuration with a safe 1.4 GHz boot fallback.</span></div>
+            <div class="timeline-step"><span class="step-number">5</span><b>Current bottleneck</b><span>A 60-second controlled public test sustained about 3.70k tiny requests/s with zero errors at roughly 0.531 CPU-ms/request. A later USB experiment compared the production Unix transport with a connector that calls the site handlers directly. At 1,400 mixed requests/s, direct dispatch used about 28% less service CPU per request.</span></div>
+          </div>
+        </div>
+      </article>
+    </section>

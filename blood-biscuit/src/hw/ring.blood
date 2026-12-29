@@ -1,0 +1,549 @@
+namespace biscuit
+
+/// IS31FL3236A 12-segment RGB LED ring driver, gamma-1.6 LUT, all 9 animation patterns,
+/// and global/per-IP rate limiter (`SITE_CONTRACT.md` §4).
+pub const RING_MAX_PWM: u32 = 223u32
+pub const RING_I2C_ADDR: u64 = 0x3fu64
+pub const RING_GLOBAL_LIMIT_MS: u64 = 100u64
+pub const RING_IP_LIMIT_MS: u64 = 350u64
+pub const RING_RATE_MAP_CAP: u64 = 512u64
+pub const PI_F64: f64 = 3.14159265358979323846
+
+@derive(Copy, Eq, Show)
+pub struct RingRgb {
+    pub r: u32,
+    pub g: u32,
+    pub b: u32,
+}
+
+@derive(Copy, Eq, Show)
+pub enum RingBackend {
+    None,
+    Frame,
+    I2c,
+    Sysfs,
+}
+
+@derive(Eq, Show)
+pub struct RingState {
+    pub color: str,
+    pub secondary_color: str,
+    pub pattern: str,
+    pub brightness: i32,
+    pub speed: f64,
+    pub direction: str,
+    pub set_by: str,
+    pub updated_at_ns: i64,
+    pub changes: u64,
+    pub supported: bool,
+}
+
+pub fn ring_default_state() -> RingState {
+    RingState {
+        color: "#00e5ff",
+        secondary_color: "",
+        pattern: "spin",
+        brightness: 100i32,
+        speed: 1.0,
+        direction: "clockwise",
+        set_by: "",
+        updated_at_ns: 0i64,
+        changes: 0u64,
+        supported: false,
+    }
+}
+
+pub fn ring_pattern_cycle() -> Vec<str> {
+    ["solid", "spin", "comet", "chase", "breathe", "pulse", "wave", "aurora", "rainbow"]
+}
+
+pub fn ring_color_cycle() -> Vec<str> {
+    ["#00ff00", "#00e5ff", "#0000ff", "#7a00ff", "#ff00a8", "#ff0000", "#ff6a00", "#ffffff"]
+}
+
+pub fn ring_is_valid_pattern(p: str) -> bool {
+    p == "solid" || p == "spin" || p == "comet" || p == "chase"
+        || p == "breathe" || p == "pulse" || p == "wave" || p == "aurora" || p == "rainbow"
+}
+
+pub fn next_ring_value(current: str, cycle: Vec<str>) -> str {
+    if cycle.len() == 0u64 { return current.clone() }
+    let i: u64 = 0u64
+    while i < cycle.len() {
+        if cycle[i] == current {
+            return cycle[(i + 1u64) % cycle.len()].clone()
+        }
+        i += 1u64
+    }
+    cycle[0].clone()
+}
+
+/// Validates and normalizes a 6-digit hex RGB string (with or without leading `#`) to `#rrggbb`.
+pub fn normalize_hex_color(raw: str) -> Option<str> {
+    let t = raw.trim()
+    let s = if t.starts_with("#") { t[1u64 .. t.len].clone() } else { t.clone() }
+    if s.len != 6u64 { return .None }
+    let out = std.bytes.Bytes.with_capacity(7u64)
+    out.push_byte(35u8) // '#'
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let b = std.text.ascii_lower(s.byte(i))
+        let is_hex = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)
+        if !is_hex { return .None }
+        out.push_byte(b)
+        i += 1u64
+    }
+    let res = try { std.bytes.to_str(out.view_of())? } catch { std.Malformed { .. } => return .None }
+    .Some(res)
+}
+
+pub fn rgb_from_hex(raw: str) -> RingRgb {
+    let .Some(norm) = normalize_hex_color(raw) else {
+        return RingRgb { r: 0u32, g: 223u32, b: 0u32 }
+    }
+    let r = (std.enc.hex_nibble(norm.byte(1u64)).unwrap_or(0u8).to_u32() << 4)
+        | std.enc.hex_nibble(norm.byte(2u64)).unwrap_or(0u8).to_u32()
+    let g = (std.enc.hex_nibble(norm.byte(3u64)).unwrap_or(0u8).to_u32() << 4)
+        | std.enc.hex_nibble(norm.byte(4u64)).unwrap_or(0u8).to_u32()
+    let b = (std.enc.hex_nibble(norm.byte(5u64)).unwrap_or(0u8).to_u32() << 4)
+        | std.enc.hex_nibble(norm.byte(6u64)).unwrap_or(0u8).to_u32()
+    normalize_ring_rgb(RingRgb { r, g, b })
+}
+
+/// Scales RGB channels downward if max exceeds the `223` (`0xdf`) ceiling.
+pub fn normalize_ring_rgb(c: RingRgb) -> RingRgb {
+    let mx = if c.r >= c.g && c.r >= c.b { c.r }
+        else if c.g >= c.b { c.g }
+        else { c.b }
+    if mx <= RING_MAX_PWM { return c }
+    RingRgb {
+        r: (c.r * RING_MAX_PWM) / mx,
+        g: (c.g * RING_MAX_PWM) / mx,
+        b: (c.b * RING_MAX_PWM) / mx,
+    }
+}
+
+pub fn scale_ring_rgb(c: RingRgb, factor: f64) -> RingRgb {
+    let k = if factor < 0.0 { 0.0 } else if factor > 1.0 { 1.0 } else { factor }
+    RingRgb {
+        r: (c.r.to_f64() * k + 0.5).to_u32(),
+        g: (c.g.to_f64() * k + 0.5).to_u32(),
+        b: (c.b.to_f64() * k + 0.5).to_u32(),
+    }
+}
+
+/// Gamma-1.6 lookup helper matching `byte(math.Pow(i/223.0, 1.6) * 223.0 + 0.5)`.
+pub fn build_gamma_lut() -> [u8; 224] {
+    let lut: [u8; 224] = [0u8; 224]
+    let i: u64 = 0u64
+    while i < 224u64 {
+        let v = std.f64.pow(i.to_f64() / 223.0, 1.6) * 223.0 + 0.5
+        lut[i] = if v >= 223.0 { 223u8 } else if v <= 0.0 { 0u8 } else { v.to_u8() }
+        i += 1u64
+    }
+    lut
+}
+
+pub fn gamma_ring_channel(v: u32, lut: [u8; 224]) -> u8 {
+    let clamped = if v > 223u32 { 223u64 } else { v.to_u64() }
+    lut[clamped]
+}
+
+/// IS31FL3236A physical channel mapping:
+///   segment 0..10 -> PWM registers 4..36
+///   segment 11    -> PWM registers 1..3
+pub fn ring_channel_for(segment: u64, color: u64) -> u64 {
+    (segment * 3u64 + color + 3u64) % 36u64 + 1u64
+}
+
+/// Inverse mapping for mainline Linux LED-class sysfs paths.
+pub fn mainline_ring_led_path(root: str, channel: u64) -> str {
+    let seg: u64 = if channel >= 4u64 { (channel - 4u64) / 3u64 } else { 11u64 }
+    let col: u64 = if channel >= 4u64 { (channel - 4u64) % 3u64 } else { channel - 1u64 }
+    let col_name = if col == 0u64 { "red" } else if col == 1u64 { "green" } else { "blue" }
+    let seg_str = if seg < 10u64 { "0${seg}" } else { "${seg}" }
+    "${root}/biscuit:ring:segment-${seg_str}:${col_name}/brightness"
+}
+
+pub fn hsv_ring_rgb(hue_in: f64, sat: f64, val: f64) -> RingRgb {
+    let h = hue_in - std.f64.floor(hue_in)
+    let sector = h * 6.0
+    let idx = std.f64.floor(sector).to_i64() % 6i64
+    let f = sector - std.f64.floor(sector)
+    let p = val * (1.0 - sat)
+    let q = val * (1.0 - sat * f)
+    let t = val * (1.0 - sat * (1.0 - f))
+    let (rf, gf, bf) = if idx == 0i64 { (val, t, p) }
+        else if idx == 1i64 { (q, val, p) }
+        else if idx == 2i64 { (p, val, t) }
+        else if idx == 3i64 { (p, q, val) }
+        else if idx == 4i64 { (t, p, val) }
+        else { (val, p, q) }
+    RingRgb {
+        r: (rf * 255.0 + 0.5).to_u32(),
+        g: (gf * 255.0 + 0.5).to_u32(),
+        b: (bf * 255.0 + 0.5).to_u32(),
+    }
+}
+
+priv fn ring_pos(direction: i64, step: i64, offset: i64) -> u64 {
+    let raw = (direction * step + offset) % 12i64
+    ((raw + 12i64) % 12i64).to_u64()
+}
+
+/// Computes the 36 gamma-corrected PWM values (segment-major RGB) for `state` at animation `step`.
+/// Also returns the total PWM drive sum (0..9180) for `TSL2584TSV` self-illumination subtraction.
+pub fn ring_effect_pwm(state: RingState, step: i64, lut: [u8; 224]) -> ([u8; 36], u32) {
+    let segs: [RingRgb; 12] = [RingRgb { r: 0u32, g: 0u32, b: 0u32 }; 12]
+    let brightness = if state.brightness <= 0i32 || state.brightness > 100i32 {
+        1.0
+    } else {
+        state.brightness.to_f64() / 100.0
+    }
+    let dir: i64 = if state.direction == "counterclockwise" { -1i64 } else { 1i64 }
+    let base = rgb_from_hex(state.color)
+    let secondary = if state.secondary_color.len > 0u64 {
+        rgb_from_hex(state.secondary_color)
+    } else {
+        scale_ring_rgb(base, 0.35)
+    }
+    let pat = state.pattern
+    if pat == "solid" {
+        let i: u64 = 0u64
+        while i < 12u64 { segs[i] = base; i += 1u64 }
+    } else if pat == "spin" {
+        let head = ring_pos(dir, step, 0i64).to_i64()
+        let tails: [f64; 4] = [1.0, 0.52, 0.2, 0.055]
+        let t: u64 = 0u64
+        while t < 4u64 {
+            let idx = (((head - t.to_i64()) % 12i64) + 12i64) % 12i64
+            segs[idx.to_u64()] = scale_ring_rgb(base, tails[t])
+            t += 1u64
+        }
+    } else if pat == "comet" {
+        let head = ring_pos(dir, step, 0i64).to_i64()
+        let tails: [f64; 5] = [1.0, 0.72, 0.42, 0.2, 0.07]
+        let t: u64 = 0u64
+        while t < 5u64 {
+            let idx = (((head - t.to_i64()) % 12i64) + 12i64) % 12i64
+            segs[idx.to_u64()] = scale_ring_rgb(base, tails[t])
+            t += 1u64
+        }
+    } else if pat == "chase" {
+        let h0 = ring_pos(dir, step, 0i64).to_i64()
+        let h1 = ring_pos(dir, step, 6i64).to_i64()
+        let tails: [f64; 2] = [1.0, 0.28]
+        let t: u64 = 0u64
+        while t < 2u64 {
+            let i0 = (((h0 - t.to_i64()) % 12i64) + 12i64) % 12i64
+            let i1 = (((h1 - t.to_i64()) % 12i64) + 12i64) % 12i64
+            segs[i0.to_u64()] = scale_ring_rgb(base, tails[t])
+            segs[i1.to_u64()] = scale_ring_rgb(base, tails[t])
+            t += 1u64
+        }
+    } else if pat == "breathe" {
+        let phase = ((step % 32i64) + 32i64) % 32i64
+        let k = 0.18 + 0.82 * (std.f64.sin(2.0 * PI_F64 * phase.to_f64() / 32.0) + 1.0) / 2.0
+        let c = scale_ring_rgb(base, k)
+        let i: u64 = 0u64
+        while i < 12u64 { segs[i] = c; i += 1u64 }
+    } else if pat == "pulse" {
+        let phase = ((step % 16i64) + 16i64) % 16i64
+        let k = if phase < 4i64 { 1.0 } else { 0.28 }
+        let c = scale_ring_rgb(base, k)
+        let i: u64 = 0u64
+        while i < 12u64 { segs[i] = c; i += 1u64 }
+    } else if pat == "wave" {
+        let i: u64 = 0u64
+        while i < 12u64 {
+            let ph = (((i.to_i64() - dir * step) % 12i64) + 12i64) % 12i64
+            let k = 0.18 + 0.82 * (std.f64.sin(2.0 * PI_F64 * ph.to_f64() / 12.0) + 1.0) / 2.0
+            segs[i] = scale_ring_rgb(base, k)
+            i += 1u64
+        }
+    } else if pat == "aurora" {
+        let i: u64 = 0u64
+        while i < 12u64 {
+            let ph = (((i.to_i64() - dir * step) % 12i64) + 12i64) % 12i64
+            let w = (std.f64.sin(2.0 * PI_F64 * ph.to_f64() / 12.0) + 1.0) / 2.0
+            let r = (base.r.to_f64() * (1.0 - w) + secondary.r.to_f64() * w).to_u32()
+            let g = (base.g.to_f64() * (1.0 - w) + secondary.g.to_f64() * w).to_u32()
+            let b = (base.b.to_f64() * (1.0 - w) + secondary.b.to_f64() * w).to_u32()
+            segs[i] = normalize_ring_rgb(RingRgb { r, g, b })
+            i += 1u64
+        }
+    } else if pat == "rainbow" {
+        let i: u64 = 0u64
+        while i < 12u64 {
+            let off = (dir * step) % 48i64
+            let hue = (i.to_f64() / 12.0) + (off.to_f64() / 48.0)
+            let c = hsv_ring_rgb(hue, 1.0, 223.0 / 255.0)
+            segs[i] = scale_ring_rgb(c, brightness)
+            i += 1u64
+        }
+    } else {
+        let i: u64 = 0u64
+        while i < 12u64 { segs[i] = base; i += 1u64 }
+    }
+
+    if pat != "rainbow" && brightness < 1.0 {
+        let i: u64 = 0u64
+        while i < 12u64 {
+            segs[i] = normalize_ring_rgb(scale_ring_rgb(segs[i], brightness))
+            i += 1u64
+        }
+    }
+
+    let out: [u8; 36] = [0u8; 36]
+    let drive_sum: u32 = 0u32
+    let s: u64 = 0u64
+    while s < 12u64 {
+        let r = gamma_ring_channel(segs[s].r, lut)
+        let g = gamma_ring_channel(segs[s].g, lut)
+        let b = gamma_ring_channel(segs[s].b, lut)
+        out[s * 3u64] = r
+        out[s * 3u64 + 1u64] = g
+        out[s * 3u64 + 2u64] = b
+        drive_sum += r.to_u32() + g.to_u32() + b.to_u32()
+        s += 1u64
+    }
+    (out, drive_sum)
+}
+
+/// Formats 36 segment-major RGB bytes into the 72-char lowercase hex frame string.
+pub fn pwm_to_hex_frame(pwm: [u8; 36]) -> str {
+    let b = std.bytes.Bytes.with_capacity(72u64)
+    let i: u64 = 0u64
+    while i < 36u64 {
+        b.push_hex(pwm[i].to_u64(), 2u64, std.enc.Case.Lower)
+        i += 1u64
+    }
+    try { std.bytes.to_str(b.view_of())? } catch { std.Malformed { .. } => "" }
+}
+
+/// Builds the 38-byte IS31FL3236A single auto-increment I²C transaction:
+///   burst[0] = 0x01 (PWM1 start register)
+///   burst[1..37] = mapped PWM registers 1..36
+///   burst[37] = 0x00 (update register 0x25 latch)
+pub fn build_i2c_burst(seg_rgb: [u8; 36]) -> [u8; 38] {
+    let burst: [u8; 38] = [0u8; 38]
+    burst[0] = 0x01u8
+    let seg: u64 = 0u64
+    while seg < 12u64 {
+        let col: u64 = 0u64
+        while col < 3u64 {
+            let ch = ring_channel_for(seg, col)
+            burst[ch] = seg_rgb[seg * 3u64 + col]
+            col += 1u64
+        }
+        seg += 1u64
+    }
+    burst[37] = 0x00u8
+    burst
+}
+
+/// Animation frame delay in milliseconds: `80ms / clamp(speed, 0.35, 3.0)`.
+pub fn ring_step_delay_ms(speed: f64) -> u64 {
+    let s = if speed <= 0.0 { 1.0 }
+        else if speed < 0.35 { 0.35 }
+        else if speed > 3.0 { 3.0 }
+        else { speed }
+    let ms = (80.0 / s + 0.5).to_u64()
+    if ms < 10u64 { 10u64 } else { ms }
+}
+
+/// Rate limiter for HTTP `POST /api/ring` (`100ms` global / `350ms` per-IP, map cap `512`).
+pub struct RingRateLimiter {
+    pub last_global_ns: u64,
+    pub per_ip: Map<str, u64>,
+}
+
+pub fn RingRateLimiter.new() -> RingRateLimiter {
+    RingRateLimiter {
+        last_global_ns: 0u64,
+        per_ip: Map.new<str, u64>(),
+    }
+}
+
+/// Returns `(allowed, retry_after_ms, retry_after_sec)`.
+pub fn RingRateLimiter.check(mut rl: RingRateLimiter, ip: str, now_ns: u64) -> (bool, u64, u64) {
+    if rl.per_ip.len() > RING_RATE_MAP_CAP {
+        rl.per_ip = Map.new<str, u64>()
+    }
+    let global_gap = RING_GLOBAL_LIMIT_MS * 1_000_000u64
+    if rl.last_global_ns != 0u64 && now_ns >= rl.last_global_ns {
+        let elapsed = now_ns - rl.last_global_ns
+        if elapsed < global_gap {
+            let rem_ms = (global_gap - elapsed) / 1_000_000u64
+            let rem_s = (rem_ms + 999u64) / 1000u64
+            return (false, rem_ms, rem_s)
+        }
+    }
+    let ip_gap = RING_IP_LIMIT_MS * 1_000_000u64
+    match rl.per_ip.lookup(ip) {
+        .Some(prev) => {
+        if now_ns >= prev {
+            let elapsed = now_ns - prev
+            if elapsed < ip_gap {
+                let rem_ms = (ip_gap - elapsed) / 1_000_000u64
+                let rem_s = (rem_ms + 999u64) / 1000u64
+                return (false, rem_ms, rem_s)
+            }
+        }
+    }
+        .None => ()
+    }
+    rl.last_global_ns = now_ns
+    rl.per_ip.insert(ip.clone(), now_ns)
+    (true, 0u64, 0u64)
+}
+
+/// Stateful hardware handle for writing frames to the detected backend.
+pub struct RingHardware {
+    pub backend: RingBackend,
+    pub frame_path: str,
+    pub boot_anim_path: str,
+    pub i2c_path: str,
+    pub leds_root: str,
+    pub i2c_fd: i32,
+    pub last_burst: [u8; 38],
+    pub cache_valid: bool,
+    pub gamma_lut: [u8; 224],
+}
+
+priv fn dirname_str(path: str) -> str {
+    let last: u64 = 0u64
+    let found = false
+    let i: u64 = 0u64
+    while i < path.len {
+        if path.byte(i) == 47u8 { // '/'
+            last = i
+            found = true
+        }
+        i += 1u64
+    }
+    if !found { return "." }
+    if last == 0u64 { return "/" }
+    path[0u64 .. last].clone()
+}
+
+pub fn RingHardware.probe(
+    frame_path: str,
+    i2c_path: str,
+    leds_root: str,
+) -> RingHardware needs { std.sys.Fs, BiscuitSys } {
+    let boot_anim_path = "${dirname_str(frame_path)}/boot_animation"
+    let lut = build_gamma_lut()
+    let empty: [u8; 38] = [0u8; 38]
+
+    let has_frame = try { std.sys.Fs.exists(frame_path)? } catch { _ => false }
+    if has_frame {
+        let _ = try std.sys.write_text(boot_anim_path, "0")
+        return RingHardware {
+            backend: RingBackend.Frame,
+            frame_path: frame_path.clone(),
+            boot_anim_path,
+            i2c_path: i2c_path.clone(),
+            leds_root: leds_root.clone(),
+            i2c_fd: -1i32,
+            last_burst: empty,
+            cache_valid: false,
+            gamma_lut: lut,
+        }
+    }
+
+    let fd = sys_open(i2c_path, O_RDWR, 0u32)
+    if fd >= 0i32 {
+        if sys_ioctl_u64(fd, I2C_SLAVE_FORCE, RING_I2C_ADDR) >= 0i32 {
+            return RingHardware {
+                backend: RingBackend.I2c,
+                frame_path: frame_path.clone(),
+                boot_anim_path,
+                i2c_path: i2c_path.clone(),
+                leds_root: leds_root.clone(),
+                i2c_fd: fd,
+                last_burst: empty,
+                cache_valid: false,
+                gamma_lut: lut,
+            }
+        }
+        sys_close(fd)
+    }
+
+    let test_led = "${leds_root}/biscuit:ring:segment-00:red/brightness"
+    let has_sysfs = try { std.sys.Fs.exists(test_led)? } catch { _ => false }
+    if has_sysfs {
+        return RingHardware {
+            backend: RingBackend.Sysfs,
+            frame_path: frame_path.clone(),
+            boot_anim_path,
+            i2c_path: i2c_path.clone(),
+            leds_root: leds_root.clone(),
+            i2c_fd: -1i32,
+            last_burst: empty,
+            cache_valid: false,
+            gamma_lut: lut,
+        }
+    }
+
+    RingHardware {
+        backend: RingBackend.None,
+        frame_path: frame_path.clone(),
+        boot_anim_path,
+        i2c_path: i2c_path.clone(),
+        leds_root: leds_root.clone(),
+        i2c_fd: -1i32,
+        last_burst: empty,
+        cache_valid: false,
+        gamma_lut: lut,
+    }
+}
+
+pub fn RingHardware.supported(hw: RingHardware) -> bool {
+    !(hw.backend is RingBackend.None)
+}
+
+pub fn RingHardware.close(mut hw: RingHardware) needs { BiscuitSys } {
+    if hw.i2c_fd >= 0i32 {
+        sys_close(hw.i2c_fd)
+        hw.i2c_fd = -1i32
+    }
+}
+
+pub fn RingHardware.write_pwm(mut hw: RingHardware, seg_rgb: [u8; 36]) needs { std.sys.Fs, BiscuitSys } {
+    let burst = build_i2c_burst(seg_rgb)
+    if hw.cache_valid {
+        let same = true
+        let i: u64 = 1u64
+        while i <= 36u64 {
+            if burst[i] != hw.last_burst[i] { same = false; break }
+            i += 1u64
+        }
+        if same { return }
+    }
+    match hw.backend {
+        RingBackend.None => return,
+        RingBackend.Frame => {
+            let _ = try std.sys.write_text(hw.boot_anim_path, "0")
+            let hex = pwm_to_hex_frame(seg_rgb)
+            let _ = try std.sys.write_text(hw.frame_path, hex)
+        }
+        RingBackend.I2c => {
+            if hw.i2c_fd >= 0i32 {
+                let _ = sys_write(hw.i2c_fd, burst)
+            }
+        }
+        RingBackend.Sysfs => {
+            let ch: u64 = 1u64
+            while ch <= 36u64 {
+                if !hw.cache_valid || burst[ch] != hw.last_burst[ch] {
+                    let p = mainline_ring_led_path(hw.leds_root, ch)
+                    let _ = try std.sys.write_text(p, "${burst[ch]}")
+                }
+                ch += 1u64
+            }
+        }
+    }
+    hw.last_burst = burst
+    hw.cache_valid = true
+}

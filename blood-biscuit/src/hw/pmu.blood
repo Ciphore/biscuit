@@ -1,0 +1,113 @@
+namespace biscuit
+
+/// Cortex-A53 hardware PMUv3 counters via Linux `perf_event_open` (syscall 241 on aarch64).
+/// Gracefully reports `supported: false` on macOS or when unpermitted.
+pub const PERF_TYPE_HARDWARE: u32 = 0u32
+pub const PERF_COUNT_HW_CPU_CYCLES: u64 = 0u64
+pub const PERF_COUNT_HW_INSTRUCTIONS: u64 = 1u64
+pub const PERF_COUNT_HW_CACHE_MISSES: u64 = 3u64
+pub const PERF_COUNT_HW_BRANCH_MISSES: u64 = 5u64
+pub const PERF_EVENT_IOC_ENABLE: u64 = 0x2400u64
+pub const PERF_EVENT_IOC_DISABLE: u64 = 0x2401u64
+pub const PERF_EVENT_IOC_RESET: u64 = 0x2403u64
+
+@derive(Copy, Show)
+pub struct PmuSample {
+    pub cycles: u64,
+    pub instructions: u64,
+    pub cache_misses: u64,
+    pub branch_misses: u64,
+    pub supported: bool,
+}
+
+pub fn pmu_empty_sample() -> PmuSample {
+    PmuSample {
+        cycles: 0u64,
+        instructions: 0u64,
+        cache_misses: 0u64,
+        branch_misses: 0u64,
+        supported: false,
+    }
+}
+
+pub fn PmuSample.ipc(s: PmuSample) -> f64 {
+    if s.cycles == 0u64 { 0.0 } else { s.instructions.to_f64() / s.cycles.to_f64() }
+}
+
+pub struct PmuCounters {
+    pub fds: [i32; 4],
+    pub supported: bool,
+}
+
+priv fn build_perf_attr(config: u64) -> [u8; 112] {
+    let attr: [u8; 112] = [0u8; 112]
+    // offset 0: u32 type = PERF_TYPE_HARDWARE (0)
+    // offset 4: u32 size = 112
+    std.bytes.store_u32_le_slice(mut attr, 0u64, PERF_TYPE_HARDWARE)
+    std.bytes.store_u32_le_slice(mut attr, 4u64, 112u32)
+    // offset 8: u64 config
+    std.bytes.store_u64_le_slice(mut attr, 8u64, config)
+    // offset 40: u64 flags: disabled=1 (bit 0), inherit=1 (bit 1), exclude_kernel=1 (bit 5), exclude_hv=1 (bit 6)
+    let flags: u64 = (1u64 << 0) | (1u64 << 1) | (1u64 << 5) | (1u64 << 6)
+    std.bytes.store_u64_le_slice(mut attr, 40u64, flags)
+    attr
+}
+
+pub fn PmuCounters.open() -> PmuCounters needs { BiscuitSys } {
+    if !std.os.linux() {
+        return PmuCounters { fds: [-1i32; 4], supported: false }
+    }
+    let configs: [u64; 4] = [
+        PERF_COUNT_HW_CPU_CYCLES,
+        PERF_COUNT_HW_INSTRUCTIONS,
+        PERF_COUNT_HW_CACHE_MISSES,
+        PERF_COUNT_HW_BRANCH_MISSES,
+    ]
+    let fds: [i32; 4] = [-1i32; 4]
+    let any = false
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let attr = build_perf_attr(configs[i])
+        let fd = sys_perf_event_open(attr, 0i64, -1i64, -1i64, 0u64)
+        if fd >= 0i32 {
+            let _ = sys_ioctl_u64(fd, PERF_EVENT_IOC_RESET, 0u64)
+            let _ = sys_ioctl_u64(fd, PERF_EVENT_IOC_ENABLE, 0u64)
+            fds[i] = fd
+            any = true
+        }
+        i += 1u64
+    }
+    PmuCounters { fds, supported: any }
+}
+
+priv fn read_perf_fd(fd: i32) -> u64 needs { BiscuitSys } {
+    if fd < 0i32 { return 0u64 }
+    let buf: [u8; 8] = [0u8; 8]
+    let n = sys_read(fd, mut buf)
+    if n != 8i64 { return 0u64 }
+    std.bytes.load_u64_le(buf, 0u64)
+}
+
+pub fn PmuCounters.read(p: PmuCounters) -> PmuSample needs { BiscuitSys } {
+    if !p.supported { return pmu_empty_sample() }
+    PmuSample {
+        cycles: read_perf_fd(p.fds[0]),
+        instructions: read_perf_fd(p.fds[1]),
+        cache_misses: read_perf_fd(p.fds[2]),
+        branch_misses: read_perf_fd(p.fds[3]),
+        supported: true,
+    }
+}
+
+pub fn PmuCounters.close(mut p: PmuCounters) needs { BiscuitSys } {
+    let i: u64 = 0u64
+    while i < 4u64 {
+        if p.fds[i] >= 0i32 {
+            let _ = sys_ioctl_u64(p.fds[i], PERF_EVENT_IOC_DISABLE, 0u64)
+            sys_close(p.fds[i])
+            p.fds[i] = -1i32
+        }
+        i += 1u64
+    }
+    p.supported = false
+}

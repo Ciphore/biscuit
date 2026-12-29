@@ -1,0 +1,115 @@
+namespace biscuit
+
+/// HA tunnel supervisor: discovers edge IPs (SRV -> region1/2 -> fallback), connects conn 0 first,
+/// then staggers conns 1..N-1 by 1s each.
+pub struct SupervisorArgs {
+    pub site: SharedSite,
+    pub token_file: str,
+    pub ha_connections: u8,
+    pub use_io_uring: bool,
+}
+
+priv fn make_client_id() -> [u8; 16] needs { std.sys.Random } {
+    let cid: [u8; 16] = [0u8; 16]
+    match try std.sys.Random.bytes(16u64) {
+        .Ok(bs) => {
+        let i: u64 = 0u64
+        while i < 16u64 { cid[i] = bs[i]; i += 1u64 }
+        // RFC 4122 v4 bits
+        cid[6] = (cid[6] & 0x0fu8) | 0x40u8
+        cid[8] = (cid[8] & 0x3fu8) | 0x80u8
+    }
+        .Err(_) => ()
+    }
+    cid
+}
+
+pub fn run_tunnel_supervisor(move args: SupervisorArgs) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Threads, std.os.Libc, BiscuitSys } {
+    let token = try {
+        load_token_file(args.token_file)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("blood-biscuit: tunnel token load failed: ${e}")
+            args.site.drop()
+            return
+        }
+    }
+    let pool = discover_edges(token.endpoint)
+    std.sys.Stdio.eprintln("blood-biscuit: discovered edges r1=${pool.region1.len()} r2=${pool.region2.len()} ha=${args.ha_connections}")
+    let client_id = make_client_id()
+
+    let handles: Vec<std.sys.Thread<()>> = []
+
+    // Start connection 0 first.
+    let c0_args = TunnelConnArgs {
+        site: args.site.share(),
+        token: TunnelToken {
+            account_tag: token.account_tag.clone(),
+            tunnel_id: token.tunnel_id,
+            tunnel_id_str: token.tunnel_id_str.clone(),
+            tunnel_secret: token.tunnel_secret.clone(),
+            endpoint: token.endpoint.clone(),
+        },
+        pool: EdgePool { region1: pool.region1.clone(), region2: pool.region2.clone() },
+        conn_index: 0u8,
+        client_id,
+        use_io_uring: args.use_io_uring,
+    }
+    match std.sys.Thread.spawn(move c0_args, std.sys.Thread.Options { name: .Some("cf-conn0") }, { move a => run_tunnel_conn_worker(move a) }) {
+        .Ok(h) => handles.push(move h),
+        .Err(e) => {
+            e.arg.site.drop()
+            std.sys.Stdio.eprintln("blood-biscuit: failed to spawn cf-conn0")
+        }
+    }
+
+    // Wait until conn 0 registers (or 10s max so a flaky IP doesn't stall HA conns 1..N-1).
+    let wait_ms: u64 = 0u64
+    while wait_ms < 10_000u64 && !args.site.is_shutdown() {
+        let ready = std.sync.Shared.with(args.site.atomics, { a =>
+            std.sync.Atomic.load(a.conn0_registered, std.sync.Ordering.Acquire) != 0u32
+        })
+        if ready { break }
+        std.time.sleep(std.time.millis(100i64))
+        wait_ms += 100u64
+    }
+
+    let ci: u8 = 1u8
+    while ci < args.ha_connections && !args.site.is_shutdown() {
+        let st_ms: u64 = 0u64
+        while st_ms < 1000u64 && !args.site.is_shutdown() {
+            std.time.sleep(std.time.millis(100i64))
+            st_ms += 100u64
+        }
+        if args.site.is_shutdown() { break }
+        let idx = ci
+        let c_args = TunnelConnArgs {
+            site: args.site.share(),
+            token: TunnelToken {
+                account_tag: token.account_tag.clone(),
+                tunnel_id: token.tunnel_id,
+                tunnel_id_str: token.tunnel_id_str.clone(),
+                tunnel_secret: token.tunnel_secret.clone(),
+                endpoint: token.endpoint.clone(),
+            },
+            pool: EdgePool { region1: pool.region1.clone(), region2: pool.region2.clone() },
+            conn_index: idx,
+            client_id,
+            use_io_uring: args.use_io_uring,
+        }
+        match std.sys.Thread.spawn(move c_args, std.sys.Thread.Options { name: .Some("cf-conn${idx}") }, { move a => run_tunnel_conn_worker(move a) }) {
+            .Ok(h) => handles.push(move h),
+            .Err(e) => {
+                e.arg.site.drop()
+                std.sys.Stdio.eprintln("blood-biscuit: failed to spawn cf-conn${idx}")
+            }
+        }
+        ci += 1u8
+    }
+
+    // Join all HA connection workers on shutdown.
+    for h in move handles {
+        std.sys.Thread.join(move h)
+    }
+    args.site.drop()
+}

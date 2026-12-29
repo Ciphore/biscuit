@@ -1,0 +1,38 @@
+# Private device data, credentials, and backups (NEVER commit)
+AGENTS.md
+secrets/
+backup-*/
+backups-local/
+research/techo5-dot/backups/
+*.key
+*.pem
+*.token
+*.priv
+known_hosts*
+.env
+.env.*
+
+# Local toolchains, scratch files, and profiling outputs
+scratch/
+.playwright-cli/
+*.profraw
+*.profdata
+
+# Compiled binaries, upstream clones, and large build artifacts
+cloudflared/
+server/.local-run/
+research/pmaports-biscuit/
+research/techo5-dot/
+rust-biscuit/target/
+blood-biscuit/dist/
+rust-biscuit/dist/
+engine/build/
+__pycache__/
+*.pyc
+server/dist/techo5-echo-site-rootfs.tar.gz
+server/dist/echo-site-*
+server/dist/cloudflared-*
+!server/dist/*.sh
+
+# OS metadata
+.DS_Store

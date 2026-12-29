@@ -1,0 +1,5 @@
+service echo-site /system/bin/sh /data/local/start-echo-site.sh
+    class late_start
+    user root
+    group root
+    seclabel u:r:su:s0

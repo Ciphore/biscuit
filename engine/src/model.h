@@ -1,0 +1,148 @@
+#ifndef BISCUIT_MODEL_H
+#define BISCUIT_MODEL_H
+
+#include "bsct.h"
+#include "fsm.h"
+#include "kernels.h"
+#include "tokenizer.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define BISCUIT_TOP_N 5
+#define BISCUIT_SAMPLE_TOPK 64
+
+typedef struct {
+    uint32_t id;
+    float    prob;
+    float    logprob;
+    char     text[48];
+} biscuit_cand_t;
+
+typedef struct {
+    uint32_t       token_id;
+    char           text[64];
+    biscuit_cand_t top5[BISCUIT_TOP_N];
+    float          entropy_bits;
+    char           fsm_state[16];
+    int            fsm_allowed;
+    double         decode_ms;
+    uint64_t       pmu_cycles;
+    uint64_t       pmu_instrs;
+    double         eff_gbps;
+} biscuit_token_event_t;
+
+typedef struct {
+    int   act_mode;           /* BSCT_ACT_Q8 (0) or BSCT_ACT_Q5 (1) */
+    int   fsm_enabled;        /* 0 or 1 */
+    float temperature;        /* <= 0 means greedy */
+    float top_p;              /* 0..1 */
+    float repetition_penalty; /* 1.0 = off */
+    int   max_tokens;
+} biscuit_gen_cfg_t;
+
+typedef struct {
+    bsct_model_t  model;
+    tokenizer_t   tok;
+    biscuit_fsm_t fsm;
+    biscuit_pool_t pool;
+
+    /* Single aligned static arena allocated ONCE at startup! */
+    uint8_t *arena;
+    size_t   arena_bytes;
+
+    /* Arena pointers */
+    uint16_t *k_cache[BSCT_MAX_LAYERS];
+    uint16_t *v_cache[BSCT_MAX_LAYERS];
+    uint16_t *k_snap[BSCT_MAX_LAYERS];
+    uint16_t *v_snap[BSCT_MAX_LAYERS];
+    uint32_t  layer_cap[BSCT_MAX_LAYERS];
+    uint32_t  snap_cap[BSCT_MAX_LAYERS];
+    uint32_t  prefix_cap;
+
+    float *x;
+    float *h;
+    float *qkv;
+    float *attn_out;
+    float *o;
+    float *gate_up;
+    float *ff;
+    float *d;
+    float *logits;
+    float *scores;
+
+    act_q8_0_t *xq;
+    lut16_t    *l16;
+    lut8_t     *l8;
+    int32_t    *bsum;
+
+    float *rope_inv_local;
+    float *rope_inv_global;
+    float *rope_cos_local;
+    float *rope_sin_local;
+    float *rope_cos_global;
+    float *rope_sin_global;
+
+    uint32_t *gen_history;
+    int       gen_hist_len;
+
+    uint32_t *cand_ids;
+    float    *cand_logits;
+    float    *cand_probs;
+
+    /* Runtime sequence state */
+    uint32_t prefix_len;
+    uint32_t cur_pos;
+    int      act_mode;
+    int      pmu_cycles_fd;
+    int      pmu_instrs_fd;
+    int      pmu_available;
+    uint64_t rng_state;
+    tok_utf8_state_t utf8_st;
+    size_t   bytes_per_token;
+} biscuit_engine_t;
+
+int  engine_init(biscuit_engine_t *e, const char *model_path, int num_threads, uint32_t prefix_cap, char *err_buf, size_t err_cap);
+void engine_free(biscuit_engine_t *e);
+
+/* Open/close Linux PMUv3 hardware counters on the calling thread. */
+void engine_pmu_open(biscuit_engine_t *e);
+void engine_pmu_close(biscuit_engine_t *e);
+
+/* Reset full KV cache to empty (pos = 0). */
+void engine_reset(biscuit_engine_t *e);
+
+/* Boot-time KV prefix pinning: prefills tokens once and snapshots KV state. */
+int  engine_pin_prefix(biscuit_engine_t *e, const uint32_t *tokens, int n);
+
+/* Restore KV cache to the pinned prefix snapshot (<0.8 ms memcpy). */
+void engine_reset_to_prefix(biscuit_engine_t *e);
+
+/* Run one token forward pass at sequence position `pos`. */
+int  engine_forward_token(
+    biscuit_engine_t *e,
+    uint32_t token_id,
+    uint32_t pos,
+    int compute_logits,
+    double *out_ms,
+    uint64_t *out_cycles,
+    uint64_t *out_instrs
+);
+
+/* Prefill a sequence of tokens starting at e->cur_pos. */
+int  engine_prefill(biscuit_engine_t *e, const uint32_t *tokens, int n, int compute_last_logits);
+
+/* Compute glass-box telemetry, apply FSM mask & sampling, and advance FSM state. */
+uint32_t engine_sample_next(
+    biscuit_engine_t *e,
+    const biscuit_gen_cfg_t *cfg,
+    double decode_ms,
+    uint64_t pmu_cycles,
+    uint64_t pmu_instrs,
+    biscuit_token_event_t *ev_out
+);
+
+/* Read Echo Dot thermal sensors in Celsius (-1.0 if unavailable). */
+void engine_read_thermals(double *cpu_c, double *soc_c);
+
+#endif /* BISCUIT_MODEL_H */

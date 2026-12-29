@@ -1,0 +1,248 @@
+namespace biscuit
+
+/// Cloudflare HTTP/2 Tunnel data-plane adapter (`cloudflared` 2026.11.2 wire format).
+@derive(Copy, Eq, Show)
+pub enum CfStreamKind {
+    Configuration,
+    WebSocket,
+    Tcp,
+    ControlStream,
+    Http,
+}
+
+/// ASCII lowercase helper for header name comparisons.
+pub fn ascii_lower_str(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len)
+    let i: u64 = 0u64
+    while i < s.len {
+        b.push_byte(std.text.ascii_lower(s.byte(i)))
+        i += 1u64
+    }
+    try { std.bytes.to_str(b.view_of())? } catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Exact stream classification order from `PROTOCOL_SPEC.md` §5:
+///   1. `cf-cloudflared-proxy-connection-upgrade == "update-configuration"` -> Configuration
+///   2. `cf-cloudflared-proxy-connection-upgrade == "websocket"` -> WebSocket
+///   3. `cf-cloudflared-proxy-src != ""` -> Tcp
+///   4. `cf-cloudflared-proxy-connection-upgrade == "control-stream"` -> ControlStream
+///   5. else -> Http
+pub fn classify_cf_stream(headers: Vec<http.H2Field>) -> CfStreamKind {
+    let upgrade_val: str = ""
+    let has_proxy_src = false
+    for f in headers {
+        if f.named("cf-cloudflared-proxy-connection-upgrade") {
+            let v = try { std.bytes.to_str(f.value.view_of())? } catch { std.Malformed { .. } => "" }
+            upgrade_val = ascii_lower_str(v)
+        } else if f.named("cf-cloudflared-proxy-src") {
+            if f.value.len() > 0u64 {
+                has_proxy_src = true
+            }
+        }
+    }
+    if upgrade_val == "update-configuration" { return CfStreamKind.Configuration }
+    if upgrade_val == "websocket" { return CfStreamKind.WebSocket }
+    if has_proxy_src { return CfStreamKind.Tcp }
+    if upgrade_val == "control-stream" { return CfStreamKind.ControlStream }
+    CfStreamKind.Http
+}
+
+pub fn classify_cf_stream_parts(upgrade_raw: str, proxy_src: str) -> CfStreamKind {
+    let upgrade_val = if upgrade_raw.len > 0u64 { ascii_lower_str(upgrade_raw) } else { "" }
+    if upgrade_val == "update-configuration" { return CfStreamKind.Configuration }
+    if upgrade_val == "websocket" { return CfStreamKind.WebSocket }
+    if proxy_src.len > 0u64 { return CfStreamKind.Tcp }
+    if upgrade_val == "control-stream" { return CfStreamKind.ControlStream }
+    CfStreamKind.Http
+}
+
+/// Pre-encoded `cf-cloudflared-response-headers` helper for cached snapshot endpoints.
+pub fn encode_snapshot_cf_hdrs(cache_control: str, is_gz: bool, cl_str: str) -> str {
+    let hdrs: Vec<(str, str)> = [
+        ("Content-Type", "application/json; charset=utf-8"),
+        ("Cache-Control", cache_control.clone()),
+        ("Vary", "Accept-Encoding"),
+        ("X-Content-Type-Options", "nosniff"),
+    ]
+    if is_gz { hdrs.push(("Content-Encoding", "gzip")) }
+    hdrs.push(("Content-Length", cl_str.clone()))
+    encode_cf_response_headers(hdrs)
+}
+
+/// Pre-encoded `cf-cloudflared-response-headers` helper for uncompressed JSON endpoints (`/api/ring`).
+pub fn encode_json_cf_hdrs(cl_str: str) -> str {
+    encode_cf_response_headers([
+        ("Content-Type", "application/json; charset=utf-8"),
+        ("Cache-Control", "no-store"),
+        ("X-Content-Type-Options", "nosniff"),
+        ("Content-Length", cl_str.clone()),
+    ])
+}
+
+/// Fast path returning pre-encoded `base64.RawStdEncoding` constants for the 9 common
+/// response header names from `server/cloudflared-2026.11.2-performance.patch`.
+pub fn b64_raw_header_name(name: str) -> str {
+    let low = ascii_lower_str(name)
+    if low == "content-type" { return "Q29udGVudC1UeXBl" }
+    if low == "content-length" { return "Q29udGVudC1MZW5ndGg" }
+    if low == "cache-control" { return "Q2FjaGUtQ29udHJvbA" }
+    if low == "x-content-type-options" { return "WC1Db250ZW50LVR5cGUtT3B0aW9ucw" }
+    if low == "content-encoding" { return "Q29udGVudC1FbmNvZGluZw" }
+    if low == "vary" { return "VmFyeQ" }
+    if low == "etag" { return "RXRhZw" }
+    if low == "expires" { return "RXhwaXJlcw" }
+    if low == "last-modified" { return "TGFzdC1Nb2RpZmllZA" }
+    std.enc.base64_str(name, std.enc.Base64.StandardNoPad)
+}
+
+/// Returns whether header `name_low` is included in `cf-cloudflared-response-headers`.
+pub fn should_serialize_response_header(name_low: str) -> bool {
+    if name_low == "sec-websocket-accept" || name_low == "connection" || name_low == "upgrade" {
+        return true
+    }
+    if name_low.starts_with(":") || name_low.starts_with("cf-int-") || name_low.starts_with("cf-cloudflared-") || name_low.starts_with("cf-proxy-") {
+        return false
+    }
+    true
+}
+
+/// Encodes response headers into `b64raw(name1):b64raw(val1);b64raw(name2):b64raw(val2)`.
+/// Never includes trailing semicolon; uses `StandardNoPad` (`+/` without `=`).
+pub fn encode_cf_response_headers(headers: Vec<(str, str)>) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    let first = true
+    for pair in headers {
+        let (name, val) = pair
+        let low = ascii_lower_str(name)
+        if !should_serialize_response_header(low) { continue }
+        if !first {
+            out.push_byte(59u8) // ';'
+        }
+        first = false
+        out.push_str(b64_raw_header_name(name))
+        out.push_byte(58u8) // ':'
+        let val_b64 = std.enc.base64_str(val, std.enc.Base64.StandardNoPad)
+        out.push_str(val_b64)
+    }
+    try { std.bytes.to_str(out.view_of())? } catch { std.Malformed { .. } => "" }
+}
+
+/// Builds the exact HTTP/2 response header block expected by Cloudflare `origintunneld`:
+///   - Rewrites `101 -> 200`
+///   - Emits `cf-cloudflared-response-meta`
+///   - Emits `cf-cloudflared-response-headers`
+///   - Duplicates top-level `content-length` if present
+///   - Passes `cf-int-cloudflared-tracing` top-level if present
+///   - NEVER synthesizes `date` or `content-type`
+pub fn build_cf_h2_response_head(
+    status: u16,
+    headers: Vec<(str, str)>,
+    is_cloudflared_err: bool,
+    flow_limited: bool,
+) -> Vec<http.H2Field> {
+    let wire_status: u16 = if status == 101u16 { 200u16 } else { status }
+    let out: Vec<http.H2Field> = [http.H2Field.new(":status", "${wire_status}")]
+    let meta = if !is_cloudflared_err {
+        "{\"src\":\"origin\"}"
+    } else if flow_limited {
+        "{\"src\":\"cloudflared\",\"flow_rate_limited\":true}"
+    } else {
+        "{\"src\":\"cloudflared\"}"
+    }
+    out.push(http.H2Field.new("cf-cloudflared-response-meta", meta))
+    let serialized = encode_cf_response_headers(headers)
+    if serialized.len > 0u64 {
+        out.push(http.H2Field.new("cf-cloudflared-response-headers", serialized))
+    }
+    for pair in headers {
+        let (name, val) = pair
+        let low = ascii_lower_str(name)
+        if low == "content-length" {
+            out.push(http.H2Field.new("content-length", val))
+        } else if low == "cf-int-cloudflared-tracing" {
+            out.push(http.H2Field.new("cf-int-cloudflared-tracing", val))
+        }
+    }
+    out
+}
+
+pub const CF_META_ORIGIN: str = "{\"src\":\"origin\"}"
+pub const HEALTHZ_CF_HDRS: str = "Q29udGVudC1UeXBl:dGV4dC9wbGFpbjsgY2hhcnNldD11dGYtOA;Q29udGVudC1MZW5ndGg:Mw"
+pub const PING_CF_HDRS: str = "Q2FjaGUtQ29udHJvbA:bm8tc3RvcmU;WC1Db250ZW50LVR5cGUtT3B0aW9ucw:bm9zbmlmZg"
+
+/// Zero-base64 fast-path HTTP/2 response headers for `200 /healthz` (`ok\n`).
+pub fn build_fast_healthz_h2_head() -> Vec<http.H2Field> {
+    [
+        http.H2Field.new(":status", "200"),
+        http.H2Field.new("cf-cloudflared-response-meta", CF_META_ORIGIN),
+        http.H2Field.new("cf-cloudflared-response-headers", HEALTHZ_CF_HDRS),
+        http.H2Field.new("content-length", "3"),
+    ]
+}
+
+/// Zero-base64 fast-path HTTP/2 response headers for `204 /api/ping`.
+pub fn build_fast_ping_h2_head() -> Vec<http.H2Field> {
+    [
+        http.H2Field.new(":status", "204"),
+        http.H2Field.new("cf-cloudflared-response-meta", CF_META_ORIGIN),
+        http.H2Field.new("cf-cloudflared-response-headers", PING_CF_HDRS),
+    ]
+}
+
+/// Drops unused eyeball metadata headers before origin dispatch (matching
+/// `server/cloudflared-2026.11.2-performance.patch`), preserving `user-agent`,
+/// `cf-connecting-ip`, `accept-encoding`, `authorization`, `origin`, `content-type`,
+/// `content-length`, `if-none-match`, and custom headers.
+pub fn should_drop_inbound_header(name_low: str) -> bool {
+    if name_low.starts_with(":") || name_low.starts_with("cf-int-") || name_low.starts_with("cf-cloudflared-") || name_low.starts_with("sec-ch-") || name_low.starts_with("sec-fetch-") {
+        return true
+    }
+    name_low == "accept"
+        || name_low == "accept-language"
+        || name_low == "cache-control"
+        || name_low == "cdn-loop"
+        || name_low == "cookie"
+        || name_low == "cf-device-type"
+        || name_low == "cf-ipcountry"
+        || name_low == "cf-ray"
+        || name_low == "cf-visitor"
+        || name_low == "dnt"
+        || name_low == "pragma"
+        || name_low == "priority"
+        || name_low == "purpose"
+        || name_low == "referer"
+        || name_low == "sec-gpc"
+        || name_low == "upgrade-insecure-requests"
+        || name_low == "x-forwarded-for"
+        || name_low == "x-forwarded-proto"
+        || name_low == "x-real-ip"
+}
+
+/// Parses `{"version": N, "config": ...}` from an `update-configuration` stream body.
+pub fn parse_update_config_version(body: [u8]) -> u64 {
+    let doc = try { std.json.Value.parse_bytes(body)? } catch { _ => return 0u64 }
+    match doc.get_view("version") {
+        .Some(v) => match v.as_u64() {
+            .Some(n) => n,
+            .None => 0u64,
+        },
+        .None => 0u64,
+    }
+}
+
+/// Formats the exact `update-configuration` response JSON.
+pub fn format_update_config_ack(version: u64) -> str {
+    "{\"lastAppliedVersion\":${version},\"err\":null}"
+}
+
+/// Splits `/path?query` into `(path, query)`.
+pub fn split_path_query(target: str) -> (str, str) {
+    let i: u64 = 0u64
+    while i < target.len {
+        if target.byte(i) == 63u8 { // '?'
+            return (target[0u64 .. i].clone(), target[i + 1u64 .. target.len].clone())
+        }
+        i += 1u64
+    }
+    (target.clone(), "")
+}

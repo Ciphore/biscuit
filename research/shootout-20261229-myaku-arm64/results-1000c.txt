@@ -1,0 +1,77 @@
+Project Biscuit — 1,000-Client Concurrency Scaling Proof (/api/wait?ms=200 & 1,000 SSE) on 2016 Echo Dot
+Date: 2026-12-29T08:56:12Z
+
+================================================================
+CONTENDER (1,000 clients): blood-os-threads
+================================================================
+--- 1,000 LIVE SSE SPECTATORS (5s @ 1Hz) ---
+VmHWM:	   30240 kB
+VmRSS:	   30240 kB
+RssAnon:	   29392 kB
+Threads:	255
+CONNECTED: 251/1000 in 8.01s (conn_err=0 bad=0)
+TOTAL_EVENTS=3263 mid_eof=0 FULL_BROADCAST_ROUNDS=0
+--- 1,000 CONCURRENT /api/wait?ms=200 (8s) ---
+VmHWM:	   30288 kB
+VmRSS:	   30288 kB
+RssAnon:	   29440 kB
+Threads:	255
+WAIT_BENCH path=/api/wait?ms=200 conc=1000 dur=8.54s ok=7697 err=749 conn_err=0 rps=901.6 p50=252.0ms p99=598.9ms
+================================================================
+CONTENDER (1,000 clients): myaku-arm64-fibers
+================================================================
+--- 1,000 LIVE SSE SPECTATORS (5s @ 1Hz) ---
+CONNECTED: 1000/1000 in 1.00s (conn_err=0 bad=0)
+VmHWM:	   13772 kB
+VmRSS:	   13772 kB
+RssAnon:	   12924 kB
+Threads:	5
+TOTAL_EVENTS=5930 mid_eof=0 FULL_BROADCAST_ROUNDS=0
+--- 1,000 CONCURRENT /api/wait?ms=200 (8s) ---
+VmHWM:	   19564 kB
+VmRSS:	   19564 kB
+RssAnon:	   18716 kB
+Threads:	5
+WAIT_BENCH path=/api/wait?ms=200 conc=1000 dur=8.78s ok=16778 err=0 conn_err=0 rps=1910.4 p50=456.0ms p99=858.8ms
+================================================================
+CONTENDER (1,000 clients): go-1.27-goroutines
+================================================================
+--- 1,000 LIVE SSE SPECTATORS (5s @ 1Hz) ---
+CONNECTED: 1000/1000 in 1.00s (conn_err=0 bad=0)
+VmHWM:	   33440 kB
+VmRSS:	   33440 kB
+RssAnon:	   28776 kB
+Threads:	8
+TOTAL_EVENTS=5973 mid_eof=0 FULL_BROADCAST_ROUNDS=6
+  id=4 delivered=1000/1000 fanout_p50=81.85ms fanout_p99=176.90ms last=177.09ms
+  id=5 delivered=1000/1000 fanout_p50=252.39ms fanout_p99=271.39ms last=271.49ms
+  id=6 delivered=1000/1000 fanout_p50=334.95ms fanout_p99=395.30ms last=395.44ms
+  id=7 delivered=1000/1000 fanout_p50=12.62ms fanout_p99=37.47ms last=37.61ms
+MEDIAN_FANOUT_P99_MS=185.63
+--- 1,000 CONCURRENT /api/wait?ms=200 (8s) ---
+VmHWM:	   49404 kB
+VmRSS:	   49404 kB
+RssAnon:	   44744 kB
+Threads:	8
+WAIT_BENCH path=/api/wait?ms=200 conc=1000 dur=8.47s ok=17774 err=0 conn_err=0 rps=2098.7 p50=439.9ms p99=762.2ms
+================================================================
+CONTENDER (1,000 clients): rust-tokio-async
+================================================================
+--- 1,000 LIVE SSE SPECTATORS (5s @ 1Hz) ---
+CONNECTED: 1000/1000 in 1.11s (conn_err=0 bad=0)
+VmHWM:	    5556 kB
+VmRSS:	    5556 kB
+RssAnon:	    5096 kB
+Threads:	5
+TOTAL_EVENTS=5931 mid_eof=0 FULL_BROADCAST_ROUNDS=6
+  id=5 delivered=1000/1000 fanout_p50=135.98ms fanout_p99=252.15ms last=252.41ms
+  id=6 delivered=1000/1000 fanout_p50=70.92ms fanout_p99=161.05ms last=161.30ms
+  id=7 delivered=1000/1000 fanout_p50=87.22ms fanout_p99=177.91ms last=178.09ms
+  id=8 delivered=1000/1000 fanout_p50=41.85ms fanout_p99=132.85ms last=133.06ms
+MEDIAN_FANOUT_P99_MS=201.97
+--- 1,000 CONCURRENT /api/wait?ms=200 (8s) ---
+VmHWM:	    5560 kB
+VmRSS:	    5560 kB
+RssAnon:	    5100 kB
+Threads:	5
+WAIT_BENCH path=/api/wait?ms=200 conc=1000 dur=8.54s ok=17701 err=0 conn_err=0 rps=2073.6 p50=437.5ms p99=687.9ms
