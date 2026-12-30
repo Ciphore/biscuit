@@ -453,6 +453,10 @@ static int on_rag_trigger_cb(void *vctx, float entropy, rag_result_t *out_rag) {
     if (tool_extract_search_query(rctx->prompt, query, sizeof(query)) != 0) {
         snprintf(query, sizeof(query), "%s", rctx->prompt);
     }
+    char rewritten_q[160];
+    if (tool_preserve_search_intent(rctx->prompt, query, rewritten_q, sizeof(rewritten_q))) {
+        snprintf(query, sizeof(query), "%s", rewritten_q);
+    }
     int ok = (tool_web_search(query, 3000, source, sizeof(source), title, sizeof(title), snippet, sizeof(snippet), err, sizeof(err)) == 0 &&
               snippet[0] != '\0');
 
@@ -676,7 +680,10 @@ static void *gen_thread_entry(void *arg) {
         if (asst_ntok < 0) asst_ntok = 0;
         int ntok = user_ntok + asst_ntok;
 
-        int arm_rag = rag_on && biscuit_should_arm_auto_rag(prompt);
+        char uc_title[128], uc_snip[256];
+        uc_title[0] = uc_snip[0] = '\0';
+        int uc_matched = tool_try_unit_convert(prompt, uc_title, sizeof(uc_title), uc_snip, sizeof(uc_snip));
+        int arm_rag = !uc_matched && rag_on && biscuit_should_arm_auto_rag(prompt);
         uint32_t reserve = (uint32_t)d->cfg.max_tokens + 64u;
         /* Ensure room for prompt + reply without prematurely wiping multi-turn KV cache */
         if (e->cur_pos + (uint32_t)ntok + reserve >= e->model.header.max_seq_len) {
@@ -694,12 +701,87 @@ static void *gen_thread_entry(void *arg) {
             engine_forward_tokens(e, itok_buf, user_ntok, asst_ntok == 0 ? 1 : 0);
         }
         uint32_t post_user_pos = e->cur_pos;
-        if (asst_ntok > 0) {
-            for (int i = 0; i < asst_ntok; i++) itok_buf[i] = (int)asst_buf[i];
-            engine_forward_tokens(e, itok_buf, asst_ntok, 1);
+        int uc_injected = 0;
+        char uc_cev[DAEMON_EVENT_JSON - 64], uc_rev[DAEMON_EVENT_JSON - 64];
+        uc_cev[0] = uc_rev[0] = '\0';
+        if (uc_matched) {
+            char uc_query[160], today_str[16];
+            if (tool_sanitize_search_query(prompt, uc_query, sizeof(uc_query)) != 0) {
+                snprintf(uc_query, sizeof(uc_query), "%s", prompt);
+            }
+            tool_format_today_utc(today_str);
+            char esc_q[256], esc_title[192], esc_snip[384];
+            biscuit_json_escape(uc_query, esc_q, sizeof(esc_q));
+            biscuit_json_escape(uc_title, esc_title, sizeof(esc_title));
+            biscuit_json_escape(uc_snip, esc_snip, sizeof(esc_snip));
+
+            char uc_raw[512], uc_json[768], uc_suffix[1536];
+            snprintf(uc_json, sizeof(uc_json),
+                     "{\"ok\":true,\"today\":\"%s\",\"source\":\"unit-convert\",\"title\":\"%s\",\"snippet\":\"%s\"}",
+                     today_str, esc_title, esc_snip);
+            if (is_qwen3) {
+                snprintf(uc_raw, sizeof(uc_raw),
+                         "<tool_call>\n{\"name\": \"web_search\", \"arguments\": {\"query\": \"%s\"}}\n</tool_call>",
+                         esc_q);
+                snprintf(uc_suffix, sizeof(uc_suffix),
+                         "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                         "%s<|im_end|>\n"
+                         "<|im_start|>user\n<tool_response>\n"
+                         "{\"ok\": true, \"today\": \"%s\", \"source\": \"unit-convert\", \"title\": \"%s\", \"snippet\": \"%s\"}\n"
+                         "</tool_response><|im_end|>\n"
+                         "<|im_start|>assistant\n<think>\n\n</think>\n\n",
+                         uc_raw, today_str, esc_title, esc_snip);
+            } else {
+                snprintf(uc_raw, sizeof(uc_raw),
+                         "<start_function_call>call:web_search{query:<escape>%s<escape>}<end_function_call>",
+                         uc_query);
+                snprintf(uc_suffix, sizeof(uc_suffix),
+                         "<start_of_turn>model\n%s"
+                         "<start_function_response>response:web_search{ok:true,snippet:<escape>%s<escape>,source:<escape>unit-convert<escape>,title:<escape>%s<escape>,today:<escape>%s<escape>}<end_function_response>",
+                         uc_raw, uc_snip, uc_title, today_str);
+            }
+            uint32_t uc_buf[1024];
+            int unt = tok_encode(&e->tok, uc_suffix, strlen(uc_suffix), uc_buf, 1024);
+            if (unt > 0) {
+                e->gen_hist_len = 0;
+                int fed_cnt = user_ntok;
+                if (post_user_pos + (uint32_t)unt + (uint32_t)d->cfg.max_tokens >= e->model.header.max_seq_len &&
+                    e->prefix_len + (uint32_t)user_ntok + (uint32_t)unt < e->model.header.max_seq_len) {
+                    engine_reset_to_prefix(e);
+                    if (user_ntok > 0) {
+                        for (int i = 0; i < user_ntok; i++) itok_buf[i] = (int)tok_buf[i];
+                        engine_forward_tokens(e, itok_buf, user_ntok, 0);
+                    }
+                }
+                int max_fit = (int)(e->model.header.max_seq_len - e->cur_pos);
+                if (unt <= max_fit) {
+                    for (int i = 0; i < unt; i++) itok_buf[i] = (int)uc_buf[i];
+                    engine_forward_tokens(e, itok_buf, unt, 1);
+                    fed_cnt += unt;
+                    uc_injected = 1;
+                    if (fed_cnt > 0) pre_ms = (now_mono_ms_d() - p0) / (double)fed_cnt;
+
+                    char esc_call[640];
+                    biscuit_json_escape(uc_raw, esc_call, sizeof(esc_call));
+                    snprintf(uc_cev, sizeof(uc_cev), "\"type\":\"tool_call\",\"name\":\"web_search\",\"raw\":\"%s\"", esc_call);
+                    snprintf(uc_rev, sizeof(uc_rev), "\"type\":\"tool_response\",\"name\":\"web_search\",\"ok\":true,\"result\":%s", uc_json);
+                }
+            }
+        }
+        if (!uc_injected) {
+            if (asst_ntok > 0) {
+                for (int i = 0; i < asst_ntok; i++) itok_buf[i] = (int)asst_buf[i];
+                engine_forward_tokens(e, itok_buf, asst_ntok, 1);
+            }
+            if (ntok > 0) pre_ms = (now_mono_ms_d() - p0) / (double)ntok;
         }
         pool_end_burst(&e->pool);
-        if (ntok > 0) pre_ms = (now_mono_ms_d() - p0) / (double)ntok;
+        if (uc_injected) {
+            pthread_mutex_lock(&d->lock);
+            append_event_locked(d, uc_cev);
+            append_event_locked(d, uc_rev);
+            pthread_mutex_unlock(&d->lock);
+        }
 
         biscuit_gen_cfg_t gcfg;
         gcfg.act_mode = act_mode;
@@ -846,6 +928,17 @@ static void *gen_thread_entry(void *arg) {
             pthread_mutex_unlock(&d->lock);
 
             char tool_resp[2048], json_resp[1280];
+            if (strcmp(call.name, "web_search") == 0) {
+                for (int ai = 0; ai < call.num_args; ai++) {
+                    if (strcmp(call.args[ai].key, "query") == 0 && call.args[ai].type == TVAL_STR && call.args[ai].str_val[0]) {
+                        char rewritten[256];
+                        if (tool_preserve_search_intent(prompt, call.args[ai].str_val, rewritten, sizeof(rewritten))) {
+                            snprintf(call.args[ai].str_val, sizeof(call.args[ai].str_val), "%s", rewritten);
+                        }
+                        break;
+                    }
+                }
+            }
             int ok_rc = tool_execute_for_arch(&call, d->cfg.blood_addr, h->arch_type, tool_resp, sizeof(tool_resp), json_resp, sizeof(json_resp));
             char rev[DAEMON_EVENT_JSON - 64];
             snprintf(rev, sizeof(rev), "\"type\":\"tool_response\",\"name\":\"%s\",\"ok\":%s,\"result\":%s",

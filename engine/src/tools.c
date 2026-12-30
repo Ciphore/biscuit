@@ -1537,6 +1537,7 @@ int tool_extract_entity_candidate(const char *query, char *out, size_t out_cap) 
         "what is the population of ", "what's the population of ",
         "population of ",
         "what is the capital of ", "what's the capital of ",
+        "the capital of ", "capital city of ", "capital of ",
         "what is the height of ", "what's the height of ",
         "what is the headquarters of ", "what's the headquarters of ",
         "headquarters of ",
@@ -2191,6 +2192,9 @@ static wd_query_kind_t classify_wikidata_query(const char *query) {
     if (ci_find_word(query, "population", 0) != NULL || ci_strstr(query, "how many people live") != NULL) {
         return WD_KIND_POPULATION;
     }
+    if (ci_find_word(query, "capital", 0) != NULL) {
+        return WD_KIND_CAPITAL;
+    }
     return WD_KIND_NONE;
 }
 
@@ -2518,7 +2522,8 @@ static int wd_score_search_item(const char *entity, const char *label, const cha
         }
     }
     if (!desc || !desc[0]) {
-        return (kind == WD_KIND_CEO || kind == WD_KIND_FOUNDER || kind == WD_KIND_POPULATION) ? -10 : score;
+        return (kind == WD_KIND_CEO || kind == WD_KIND_FOUNDER ||
+                kind == WD_KIND_POPULATION || kind == WD_KIND_CAPITAL) ? -10 : score;
     }
 
     if (kind == WD_KIND_CEO || kind == WD_KIND_FOUNDER) {
@@ -2603,6 +2608,34 @@ static int wd_score_search_item(const char *entity, const char *label, const cha
                 score += (pos == 0) ? 20 : 4;
                 pos++;
                 if (pos >= 2) break;
+            }
+        }
+        for (int i = 0; kNeg[i]; i++) {
+            if (ci_strstr(desc, kNeg[i]) != NULL) { score -= 25; break; }
+        }
+        return (score >= 10) ? score : -1;
+    }
+
+    if (kind == WD_KIND_CAPITAL) {
+        static const char *kPos[] = {
+            "sovereign", "country", "state", "region", "republic", "kingdom",
+            "federation", "commonwealth", "nation", "province", "territory",
+            "principality", "emirate", "prefecture", "canton", "autonomous",
+            "constituent country", "city-state", "administrative", "union", NULL
+        };
+        static const char *kNeg[] = {
+            "album", "song", "film", "movie", "episode", "video game", "novel",
+            "book", "company", "corporation", "band", "singer", "actor",
+            "surname", "given name", "disambiguation", "wikimedia", "station",
+            "airport", "university", "river", "murder", "television", "tv series",
+            "currency", "language", "football", "club", "team", "newspaper", NULL
+        };
+        int pos = 0;
+        for (int i = 0; kPos[i]; i++) {
+            if (ci_strstr(desc, kPos[i]) != NULL) {
+                score += (pos == 0) ? 20 : 4;
+                pos++;
+                if (pos >= 3) break;
             }
         }
         for (int i = 0; kNeg[i]; i++) {
@@ -3090,6 +3123,19 @@ int tool_parse_wikipedia_search(
         if (clen < 16) continue;
 
         int sc = score_wiki_search_hit(query, ctitle, csnip);
+        if (sc > 0 && ctitle[0]) {
+            if (strncasecmp(ctitle, "List of ", 8) == 0 &&
+                (!query || (ci_strstr(query, "list of") == NULL && ci_find_word(query, "list", 0) == NULL))) {
+                sc -= 12;
+            }
+            static const char *kLowValue[] = {"murder", "book", "novel", NULL};
+            for (int i = 0; kLowValue[i]; i++) {
+                if (ci_find_word(ctitle, kLowValue[i], 1) != NULL &&
+                    (!query || ci_find_word(query, kLowValue[i], 1) == NULL)) {
+                    sc -= 12;
+                }
+            }
+        }
         if (sc > best_score) {
             best_score = sc;
             snprintf(best_title, sizeof(best_title), "%s", ctitle);
@@ -4125,6 +4171,38 @@ int tool_parse_hn_frontpage(
     return 0;
 }
 
+int tool_preserve_search_intent(const char *prompt, const char *query, char *out, size_t out_cap) {
+    if (!prompt || !prompt[0] || !query || !query[0] || !out || out_cap < 2) return 0;
+    const char *p = query;
+    while (*p == ' ' || *p == '\t') p++;
+    if (!*p) return 0;
+
+    if (strncasecmp(p, "define ", 7) == 0 ||
+        strncasecmp(p, "slang ", 6) == 0 ||
+        strncasecmp(p, "definition of ", 14) == 0 ||
+        strncasecmp(p, "meaning of ", 11) == 0 ||
+        strncasecmp(p, "urban dictionary ", 17) == 0) {
+        return 0;
+    }
+
+    int has_def_intent = (
+        ci_strstr(prompt, "define ") != NULL ||
+        ci_strstr(prompt, "definition of ") != NULL ||
+        ci_strstr(prompt, "meaning of ") != NULL ||
+        (ci_find_word(prompt, "mean", 0) != NULL && ci_strstr(prompt, "mean of ") == NULL)
+    );
+    if (!has_def_intent) return 0;
+
+    int is_slang = (
+        ci_find_word(prompt, "slang", 0) != NULL ||
+        ci_find_word(prompt, "urban", 0) != NULL
+    );
+    const char *prefix = is_slang ? "slang" : "define";
+    int n = snprintf(out, out_cap, "%s %s", prefix, p);
+    if (n <= 0 || (size_t)n >= out_cap) return 0;
+    return 1;
+}
+
 /* 6. Word Definitions & Slang — Free Dictionary + Urban Dictionary */
 int tool_parse_dict_query(const char *query, char *out_term, size_t term_cap, int *out_slang_only) {
     if (out_term && term_cap > 0) out_term[0] = '\0';
@@ -4411,6 +4489,19 @@ int tool_parse_grokipedia_search(
         if (clen < 24) { p = oe; continue; }
 
         int sc = score_wiki_search_hit(query, ctitle, csnip);
+        if (sc > 0 && ctitle[0]) {
+            if (strncasecmp(ctitle, "List of ", 8) == 0 &&
+                (!query || (ci_strstr(query, "list of") == NULL && ci_find_word(query, "list", 0) == NULL))) {
+                sc -= 12;
+            }
+            static const char *kLowValue[] = {"murder", "book", "novel", NULL};
+            for (int i = 0; kLowValue[i]; i++) {
+                if (ci_find_word(ctitle, kLowValue[i], 1) != NULL &&
+                    (!query || ci_find_word(query, kLowValue[i], 1) == NULL)) {
+                    sc -= 12;
+                }
+            }
+        }
         if (sc > best_score) {
             best_score = sc;
             snprintf(best_title, sizeof(best_title), "%s", ctitle);
@@ -4617,7 +4708,8 @@ static int try_wikidata_lookup(
 
     const char *prop = (kind == WD_KIND_CEO) ? "P169" :
                        (kind == WD_KIND_FOUNDER) ? "P112" :
-                       (kind == WD_KIND_POPULATION) ? "P1082" : "P569";
+                       (kind == WD_KIND_POPULATION) ? "P1082" :
+                       (kind == WD_KIND_CAPITAL) ? "P36" : "P569";
     rem = deadline - tools_now_ms();
     if (rem < 350) return 0;
     step_ms = (int)(rem < 1100 ? rem : 1100);
@@ -4667,8 +4759,8 @@ static int try_wikidata_lookup(
         return 1;
     }
 
-    /* CEO (P169) or Founder (P112): resolve target Q-ID label(s) via one batched wbgetentities call. */
-    int max_q = (kind == WD_KIND_CEO) ? 1 : 4;
+    /* CEO (P169), Founder (P112), or Capital (P36): resolve target Q-ID label(s) via one batched wbgetentities call. */
+    int max_q = (kind == WD_KIND_CEO || kind == WD_KIND_CAPITAL) ? 1 : 4;
     char tqids[4][24];
     int tcnt = 0;
     if (tool_parse_wikidata_claims_qids(resp, prop, max_q, tqids, &tcnt) != 0 || tcnt <= 0) {
@@ -4708,6 +4800,8 @@ static int try_wikidata_lookup(
     if (out_snippet && snip_cap > 0) {
         if (kind == WD_KIND_CEO) {
             snprintf(out_snippet, snip_cap, "%s (%s): Current CEO is %s.", label, qid, names[0]);
+        } else if (kind == WD_KIND_CAPITAL) {
+            snprintf(out_snippet, snip_cap, "%s (%s): Capital is %s.", label, qid, names[0]);
         } else {
             char listbuf[320];
             size_t lw = 0;
@@ -4988,9 +5082,10 @@ int tool_web_search(
         goto done;
     }
 
-    /* 9. Structured Wikidata lookup first for CEO, Founder, and Population. */
+    /* 9. Structured Wikidata lookup first for CEO, Founder, Population, and Capital. */
     wd_query_kind_t wd_kind = classify_wikidata_query(qclean);
-    if (wd_kind == WD_KIND_CEO || wd_kind == WD_KIND_FOUNDER || wd_kind == WD_KIND_POPULATION) {
+    if (wd_kind == WD_KIND_CEO || wd_kind == WD_KIND_FOUNDER ||
+        wd_kind == WD_KIND_POPULATION || wd_kind == WD_KIND_CAPITAL) {
         int wrc = try_wikidata_lookup(qclean, wd_kind, today, deadline, resp, resp_cap,
                                       out_source, src_cap, out_title, title_cap, out_snippet, snip_cap);
         if (wrc == 1) { ret = 0; goto done; }

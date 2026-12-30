@@ -862,10 +862,10 @@ static void gpt2_cp_utf8(uint16_t cp, char out[4]) {
     }
 }
 
-static void build_test_qwen3_bsct_v2(const char *path, uint32_t L) {
+static void build_test_qwen3_bsct_v2_maxs(const char *path, uint32_t L, uint32_t maxs) {
     /* V=288: 0..255 = GPT-2 byte-level base tokens; 256..264 = Qwen3 specials;
      * 265..287 = multi-char BPE & JSON syntax tokens. */
-    const uint32_t V = 304, H = 64, FF = 128, NH = 4, NKV = 2, HD = 32, MAXS = 64;
+    const uint32_t V = 304, H = 64, FF = 128, NH = 4, NKV = 2, HD = 32, MAXS = maxs;
     uint16_t b2u[256];
     uint8_t direct[256];
     memset(direct, 0, sizeof(direct));
@@ -1039,6 +1039,10 @@ static void build_test_qwen3_bsct_v2(const char *path, uint32_t L) {
     assert(fwrite(filebuf, 1, total, f) == total);
     fclose(f);
     free(filebuf);
+}
+
+static void build_test_qwen3_bsct_v2(const char *path, uint32_t L) {
+    build_test_qwen3_bsct_v2_maxs(path, L, 64);
 }
 
 static void test_qwen3_bpe_fsm_forward_and_greedy(const char *tmp_q3) {
@@ -1648,6 +1652,61 @@ static void test_daemon_qwen3_status_and_kv_boundary(const char *tmp_q3) {
     engine_free(&eng);
     unlink(sock);
     printf("PASS: test_daemon_qwen3_status_and_kv_boundary\n");
+}
+
+static void test_daemon_unit_convert_fast_path(const char *tmp_q3_uc) {
+    const char *sock = "/tmp/biscuit-test-q3-uc.sock";
+    unlink(sock);
+    biscuit_engine_t eng;
+    char err[128];
+    assert(engine_init(&eng, tmp_q3_uc, 2, 16, err, sizeof(err)) == 0);
+    uint32_t pref[4] = {257, 268, 258, 10};
+    assert(engine_pin_prefix(&eng, pref, 4) == 0);
+
+    dthread_arg_t da;
+    da.engine = &eng;
+    memset(&da.cfg, 0, sizeof(da.cfg));
+    da.cfg.unix_path = sock;
+    da.cfg.blood_addr = "127.0.0.1:1";
+    da.cfg.max_tokens = 6;
+    da.cfg.fsm_enabled = 1;
+    da.cfg.act_mode = BSCT_ACT_Q8;
+    da.cfg.top_p = 0.95f;
+
+    pthread_t th;
+    assert(pthread_create(&th, NULL, daemon_runner, &da) == 0);
+    for (int i = 0; i < 50 && access(sock, F_OK) != 0; i++) usleep(10000);
+    assert(access(sock, F_OK) == 0);
+
+    char resp[16384];
+    unix_http(sock, "POST /ai/lease HTTP/1.1\r\nHost: local\r\nX-Client-IP: 10.0.0.9\r\nContent-Length: 2\r\n\r\n{}", resp, sizeof(resp));
+    assert(strstr(resp, "\"you_are_active\":true"));
+
+    const char *uc_body = "{\"prompt\":\"convert 72F to Celsius\"}";
+    char uc_req[256];
+    snprintf(uc_req, sizeof(uc_req),
+             "POST /ai/prompt HTTP/1.1\r\nHost: local\r\nX-Client-IP: 10.0.0.9\r\nContent-Length: %zu\r\n\r\n%s",
+             strlen(uc_body), uc_body);
+    unix_http(sock, uc_req, resp, sizeof(resp));
+    assert(strstr(resp, "202 Accepted"));
+
+    int saw_uc_done = 0;
+    for (int i = 0; i < 80; i++) {
+        usleep(25000);
+        unix_http(sock, "GET /ai/poll?since=0&client_id=ucs HTTP/1.1\r\nHost: local\r\nX-Client-IP: 10.0.0.8\r\n\r\n", resp, sizeof(resp));
+        if (strstr(resp, "\"type\":\"turn_done\"")) { saw_uc_done = 1; break; }
+    }
+    assert(saw_uc_done);
+    assert(strstr(resp, "\"type\":\"tool_call\",\"name\":\"web_search\"") != NULL);
+    assert(strstr(resp, "\"type\":\"tool_response\",\"name\":\"web_search\",\"ok\":true") != NULL);
+    assert(strstr(resp, "\"source\":\"unit-convert\"") != NULL);
+    assert(strstr(resp, "72\xC2\xB0""F = 22.22\xC2\xB0""C.") != NULL);
+
+    kill(getpid(), SIGTERM);
+    pthread_join(th, NULL);
+    engine_free(&eng);
+    unlink(sock);
+    printf("PASS: test_daemon_unit_convert_fast_path\n");
 }
 
 /* Mock HTTP proxy server for testing web_search cleanly without network access */
@@ -2328,6 +2387,25 @@ static void test_track2_wikidata_age_distance_guards(void) {
         "]}", "population of Tokyo", WD_KIND_POPULATION, qid, sizeof(qid), label, sizeof(label)) == 0);
     assert(strcmp(qid, "Q1490") == 0);
 
+    /* 4b. Wikidata P36 (capital) entity extraction & country/state/region/sovereign scoring */
+    char ent[96];
+    assert(tool_extract_entity_candidate("capital of Australia", ent, sizeof(ent)) == 0 && strcmp(ent, "Australia") == 0);
+    assert(tool_extract_entity_candidate("the capital of Australia", ent, sizeof(ent)) == 0 && strcmp(ent, "Australia") == 0);
+    assert(tool_extract_entity_candidate("Australia capital", ent, sizeof(ent)) == 0 && strcmp(ent, "Australia") == 0);
+    assert(tool_extract_entity_candidate("what is the capital of Japan?", ent, sizeof(ent)) == 0 && strcmp(ent, "Japan") == 0);
+    assert(tool_parse_wikidata_search(
+        "{\"search\":["
+        "{\"id\":\"Q184266\",\"label\":\"Australia\",\"description\":\"2008 film directed by Baz Luhrmann\"},"
+        "{\"id\":\"Q408\",\"label\":\"Australia\",\"description\":\"sovereign state and country in Oceania\"}"
+        "]}", "capital of Australia", WD_KIND_CAPITAL, qid, sizeof(qid), label, sizeof(label)) == 0);
+    assert(strcmp(qid, "Q408") == 0 && strcmp(label, "Australia") == 0);
+    assert(tool_parse_wikidata_search(
+        "{\"search\":["
+        "{\"id\":\"Q60\",\"label\":\"New York City\",\"description\":\"most populous city in the United States\"},"
+        "{\"id\":\"Q1384\",\"label\":\"New York\",\"description\":\"state of the United States of America\"}"
+        "]}", "capital of New York", WD_KIND_CAPITAL, qid, sizeof(qid), label, sizeof(label)) == 0);
+    assert(strcmp(qid, "Q1384") == 0);
+
     /* 5. Wikidata claims: P169 / P112 / P569 / P1082 + mul label fallback */
     char qids[4][24];
     int qcnt = 0;
@@ -2338,6 +2416,16 @@ static void test_track2_wikidata_age_distance_guards(void) {
         "{\"rank\":\"preferred\",\"mainsnak\":{\"snaktype\":\"value\",\"datavalue\":{\"value\":{\"id\":\"Q265852\"}}}}"
         "]}}", "P169", 1, qids, &qcnt) == 0);
     assert(qcnt == 1 && strcmp(qids[0], "Q265852") == 0);
+
+    assert(tool_parse_wikidata_claims_qids(
+        "{\"claims\":{\"P36\":["
+        "{\"rank\":\"normal\",\"mainsnak\":{\"snaktype\":\"value\",\"datavalue\":{\"value\":{\"id\":\"Q3114\"}}}}"
+        "]}}", "P36", 1, qids, &qcnt) == 0);
+    assert(qcnt == 1 && strcmp(qids[0], "Q3114") == 0);
+    assert(tool_parse_wikidata_label(
+        "{\"entities\":{\"Q3114\":{\"labels\":{\"en\":{\"language\":\"en\",\"value\":\"Canberra\"}}}}}",
+        "Q3114", label, sizeof(label)) == 0);
+    assert(strcmp(label, "Canberra") == 0);
 
     assert(tool_parse_wikidata_label(
         "{\"entities\":{\"Q265852\":{\"labels\":{\"mul\":{\"language\":\"mul\",\"value\":\"Tim Cook\"}}}}}",
@@ -2521,15 +2609,51 @@ static void test_zero_key_providers(void) {
         "{\"results\":[{\"slug\":\"X\",\"title\":\"Super Bowl LVII\",\"snippet\":\"The 2023 Super Bowl was played in Arizona.\"}]}",
         "2024 Super Bowl winner", title, sizeof(title), snip, sizeof(snip)) != 0);
 
+    /* Grokipedia penalizes "List of " / "murder" / "book" / "novel" unless requested */
+    assert(tool_parse_grokipedia_search(
+        "{\"results\":["
+        "{\"slug\":\"List_of_Australia\",\"title\":\"List of Australia capitals and cities\",\"snippet\":\"Australia cities and capitals overview across Australia territories.\"},"
+        "{\"slug\":\"Australia\",\"title\":\"Australia\",\"snippet\":\"Australia is a sovereign country whose capital is Canberra.\"}"
+        "]}", "capital of Australia", title, sizeof(title), snip, sizeof(snip)) == 0);
+    assert(strcmp(title, "Australia") == 0);
+    assert(tool_parse_grokipedia_search(
+        "{\"results\":["
+        "{\"slug\":\"Murder_of_X\",\"title\":\"Murder of X\",\"snippet\":\"Australia murder case involving Australia police.\"},"
+        "{\"slug\":\"Novel_X\",\"title\":\"Australia (novel)\",\"snippet\":\"Australia novel written in 1950 about Australia.\"},"
+        "{\"slug\":\"Book_X\",\"title\":\"Australia book\",\"snippet\":\"Australia book published in 2001 about Australia.\"}"
+        "]}", "Australia", title, sizeof(title), snip, sizeof(snip)) != 0);
+    assert(tool_parse_grokipedia_search(
+        "{\"results\":[{\"slug\":\"Australia_novel\",\"title\":\"Australia (novel)\",\"snippet\":\"Australia novel written in 1950.\"}]}",
+        "Australia novel", title, sizeof(title), snip, sizeof(snip)) == 0);
+
+    /* 8. Definition / slang intent preservation for web_search */
+    char rew[160];
+    assert(tool_preserve_search_intent("define ephemeral", "ephemeral", rew, sizeof(rew)) == 1 &&
+           strcmp(rew, "define ephemeral") == 0);
+    assert(tool_preserve_search_intent("what does rizz mean?", "rizz", rew, sizeof(rew)) == 1 &&
+           strcmp(rew, "define rizz") == 0);
+    assert(tool_preserve_search_intent("what does brainrot mean in slang?", "brainrot", rew, sizeof(rew)) == 1 &&
+           strcmp(rew, "slang brainrot") == 0);
+    assert(tool_preserve_search_intent("urban definition of cap", "cap", rew, sizeof(rew)) == 1 &&
+           strcmp(rew, "slang cap") == 0);
+    assert(tool_preserve_search_intent("define ephemeral", "define ephemeral", rew, sizeof(rew)) == 0);
+    assert(tool_preserve_search_intent("define rizz slang", "slang rizz", rew, sizeof(rew)) == 0);
+    assert(tool_preserve_search_intent("define suburban", "suburban", rew, sizeof(rew)) == 1 &&
+           strcmp(rew, "define suburban") == 0);
+    assert(tool_preserve_search_intent("capital of Australia", "Australia", rew, sizeof(rew)) == 0);
+    assert(tool_preserve_search_intent("what is the mean of 2 and 4?", "2 and 4", rew, sizeof(rew)) == 0);
+
     printf("PASS: test_zero_key_providers (unit-convert, coinbase, er-api, espn, hn, dict/urban, grokipedia OK)\n");
 }
 
 int main(void) {
     const char *tmp = "/tmp/biscuit-unit-test.bsct";
     const char *tmp_q3 = "/tmp/biscuit-unit-test-qwen3.bsct";
+    const char *tmp_q3_uc = "/tmp/biscuit-unit-test-qwen3-uc.bsct";
     const char *tmp_mix = "/tmp/biscuit-unit-test-mixed.bsct";
     build_test_bsct(tmp, 1);
     build_test_qwen3_bsct_v2(tmp_q3, 28);
+    build_test_qwen3_bsct_v2_maxs(tmp_q3_uc, 2, 512);
     test_fp16_and_dequant();
     test_quant_lut_gelu_attn_parity();
     test_gemv_parity();
@@ -2544,8 +2668,10 @@ int main(void) {
     test_daemon_turnstile(tmp);
     test_daemon_sse_stream(tmp);
     test_daemon_qwen3_status_and_kv_boundary(tmp_q3);
+    test_daemon_unit_convert_fast_path(tmp_q3_uc);
     unlink(tmp);
     unlink(tmp_q3);
+    unlink(tmp_q3_uc);
     unlink(tmp_mix);
     printf("ALL C UNIT & INTEGRATION TESTS PASSED!\n");
     return 0;

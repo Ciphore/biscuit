@@ -104,7 +104,8 @@ typedef enum {
     WD_KIND_CEO,
     WD_KIND_FOUNDER,
     WD_KIND_POPULATION,
-    WD_KIND_DOB
+    WD_KIND_DOB,
+    WD_KIND_CAPITAL
 } wd_query_kind_t;
 
 int tool_parse_iso_date(const char *s, int *out_y, int *out_m, int *out_d);
@@ -142,6 +143,7 @@ int tool_parse_wikidata_population(const char *json, int64_t *out_pop, int *out_
 
 /* Zero-key live knowledge & utility router helpers (exported for unit tests). */
 int tool_try_unit_convert(const char *query, char *out_title, size_t title_cap, char *out_snippet, size_t snip_cap);
+int tool_preserve_search_intent(const char *prompt, const char *query, char *out, size_t out_cap);
 int tool_match_crypto_query(const char *query, char out_sym[8], char out_name[24]);
 int tool_parse_coinbase_spot(
     const char *json,
