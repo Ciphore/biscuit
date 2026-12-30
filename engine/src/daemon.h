@@ -8,6 +8,7 @@ typedef struct {
     const char *unix_path;       /* e.g. /data/local/biscuit-ai.sock (optional) */
     const char *tcp_addr;        /* e.g. 127.0.0.1:8082 (optional) */
     const char *blood_addr;      /* e.g. 127.0.0.1:8081 */
+    const char *flash_index_path;/* optional BFIX v1 eMMC encyclopedia path */
     const char *operator_token;  /* optional; checked on /ai/config if non-empty */
     int         apply_limits;    /* nice(10) + RLIMIT_AS 256 MiB on Linux */
     int         max_tokens;

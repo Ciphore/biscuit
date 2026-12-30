@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 extern void biscuit_format_date_utc_ymd_day(time_t t, char ymd[16], char day_name[16]);
 extern int  biscuit_format_qwen35_system_prefix(char *buf, size_t cap, const char *date_iso, const char *day_name);
@@ -418,7 +419,8 @@ static void print_usage(const char *argv0) {
         "  --serve-unix <path>        Run Turnstile daemon on Unix socket\n"
         "  --serve-tcp <host:port>    Run Turnstile daemon on TCP socket\n"
         "  --daemon-limits            Apply nice(10) + RLIMIT_AS 448 MiB\n"
-        "  --blood-addr <host:port>   Blood API address (default 127.0.0.1:8081)\n",
+        "  --blood-addr <host:port>   Blood API address (default 127.0.0.1:8081)\n"
+        "  --flash-index <path|none>  BFIX v1 eMMC fact index (default auto /data/local/ai/biscuit-facts.bfix)\n",
         argv0);
 }
 
@@ -430,6 +432,7 @@ int main(int argc, char **argv) {
     const char *serve_unix = NULL;
     const char *serve_tcp = NULL;
     const char *blood_addr = "127.0.0.1:8081";
+    const char *flash_index_path = NULL;
     const char *op_token = getenv("BISCUIT_OPERATOR_TOKEN");
     int num_threads = 3;
     int act_override = -1;
@@ -475,6 +478,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--serve-tcp") == 0 && i + 1 < argc) serve_tcp = argv[++i];
         else if (strcmp(argv[i], "--daemon-limits") == 0) daemon_limits = 1;
         else if (strcmp(argv[i], "--blood-addr") == 0 && i + 1 < argc) blood_addr = argv[++i];
+        else if (strcmp(argv[i], "--flash-index") == 0 && i + 1 < argc) flash_index_path = argv[++i];
         else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) { print_usage(argv[0]); return 0; }
         else { fprintf(stderr, "unknown argument: %s\n", argv[i]); print_usage(argv[0]); return 1; }
     }
@@ -483,7 +487,23 @@ int main(int argc, char **argv) {
         return run_bench_kernels(num_threads);
     }
 
+    if (!flash_index_path) {
+        const char *kDefaultFlash = "/data/local/ai/biscuit-facts.bfix";
+        if (access(kDefaultFlash, R_OK) == 0 && tool_set_flash_index(kDefaultFlash) == 0) {
+            fprintf(stderr, "biscuit-llm: loaded flash index %s (%u entries)\n",
+                    kDefaultFlash, tool_flash_index_entries());
+        }
+    } else if (flash_index_path[0] && strcmp(flash_index_path, "none") != 0) {
+        if (tool_set_flash_index(flash_index_path) == 0) {
+            fprintf(stderr, "biscuit-llm: loaded flash index %s (%u entries)\n",
+                    flash_index_path, tool_flash_index_entries());
+        } else {
+            fprintf(stderr, "biscuit-llm: warning: failed to load flash index %s\n", flash_index_path);
+        }
+    }
+
     if (!model_path) {
+        tool_close_flash_index();
         print_usage(argv[0]);
         return 1;
     }
@@ -557,6 +577,7 @@ int main(int argc, char **argv) {
         dcfg.unix_path = serve_unix;
         dcfg.tcp_addr = serve_tcp;
         dcfg.blood_addr = blood_addr;
+        dcfg.flash_index_path = (flash_index_path && strcmp(flash_index_path, "none") != 0) ? flash_index_path : NULL;
         dcfg.operator_token = op_token;
         dcfg.apply_limits = daemon_limits;
         dcfg.max_tokens = max_tokens;
@@ -781,6 +802,7 @@ int main(int argc, char **argv) {
         rc = 1;
     }
 
+    tool_close_flash_index();
     engine_free(&engine);
     return rc;
 }

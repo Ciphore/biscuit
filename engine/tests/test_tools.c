@@ -6,12 +6,14 @@
  *   /tmp/test_tools --live   # unit tests + live zero-key API verification
  */
 #include "tools.h"
+#include "flash_index.h"
 
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 /* Stub for engine_read_thermals (normally in model.c) so test_tools links standalone. */
 void engine_read_thermals(double *out_cpu_c, double *out_soc_c) {
@@ -682,6 +684,365 @@ static void test_live_endpoints(void) {
     printf("PASS: test_live_endpoints\n");
 }
 
+static void write_u16le(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+}
+
+static void write_u32le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static void write_u64le(uint8_t *p, uint64_t v) {
+    write_u32le(p, (uint32_t)(v & 0xFFFFFFFFu));
+    write_u32le(p + 4, (uint32_t)(v >> 32));
+}
+
+static size_t append_bfix_entry(uint8_t *dst, const char *key, const char *title, const char *snip) {
+    size_t kl = strlen(key), tl = strlen(title), sl = strlen(snip);
+    dst[0] = (uint8_t)kl;
+    memcpy(dst + 1, key, kl);
+    dst[1 + kl] = (uint8_t)tl;
+    memcpy(dst + 2 + kl, title, tl);
+    write_u16le(dst + 2 + kl + tl, (uint16_t)sl);
+    memcpy(dst + 4 + kl + tl, snip, sl);
+    return 4 + kl + tl + sl;
+}
+
+static void test_flash_index_core(void) {
+    /* 1. Normalization */
+    char norm[220];
+    assert(flash_index_normalize_key("  The   Eiffel-Tower! ", norm, sizeof(norm)) > 0 &&
+           strcmp(norm, "eiffel tower") == 0);
+    assert(flash_index_normalize_key("A Tale of Two Cities", norm, sizeof(norm)) > 0 &&
+           strcmp(norm, "tale of two cities") == 0);
+    assert(flash_index_normalize_key("An Atom?", norm, sizeof(norm)) > 0 &&
+           strcmp(norm, "atom") == 0);
+    assert(flash_index_normalize_key("A", norm, sizeof(norm)) == 1 && strcmp(norm, "a") == 0);
+    assert(flash_index_normalize_key("DNS", norm, sizeof(norm)) == 3 && strcmp(norm, "dns") == 0);
+    assert(flash_index_normalize_key("TCP/IP", norm, sizeof(norm)) == 6 && strcmp(norm, "tcp ip") == 0);
+    assert(flash_index_normalize_key("   !!!  ", norm, sizeof(norm)) == 0);
+
+    /* 2. LZ4-block decompression: literals, extended literals, RLE overlap, non-overlap, malformed */
+    uint8_t out[512];
+    {
+        /* Pure literals: "hello" */
+        const uint8_t src[] = { 0x50, 'h', 'e', 'l', 'l', 'o' };
+        assert(flash_index_lz4_decompress(src, sizeof(src), out, sizeof(out)) == 5);
+        assert(memcmp(out, "hello", 5) == 0);
+    }
+    {
+        /* Extended literal length: 15 + 5 = 20 'X' bytes */
+        uint8_t src[22];
+        src[0] = 0xF0;
+        src[1] = 5;
+        memset(src + 2, 'X', 20);
+        assert(flash_index_lz4_decompress(src, sizeof(src), out, sizeof(out)) == 20);
+        for (int i = 0; i < 20; i++) assert(out[i] == 'X');
+    }
+    {
+        /* Overlapping RLE match: literal "A", offset=1, match_len = 15 + 10 + 4 = 29 -> 30 'A's */
+        const uint8_t src[] = { 0x1F, 'A', 0x01, 0x00, 10 };
+        assert(flash_index_lz4_decompress(src, sizeof(src), out, sizeof(out)) == 30);
+        for (int i = 0; i < 30; i++) assert(out[i] == 'A');
+    }
+    {
+        /* Non-overlapping match + trailing literals: "abcd" + copy(off=4, len=4) + "!" -> "abcdabcd!" */
+        const uint8_t src[] = { 0x40, 'a', 'b', 'c', 'd', 0x04, 0x00, 0x10, '!' };
+        assert(flash_index_lz4_decompress(src, sizeof(src), out, sizeof(out)) == 9);
+        assert(memcmp(out, "abcdabcd!", 9) == 0);
+    }
+    {
+        /* Empty */
+        const uint8_t empty[1] = { 0 };
+        assert(flash_index_lz4_decompress(empty, 0, out, sizeof(out)) == 0);
+        /* Malformed: offset = 0 */
+        const uint8_t bad_off0[] = { 0x10, 'A', 0x00, 0x00 };
+        assert(flash_index_lz4_decompress(bad_off0, sizeof(bad_off0), out, sizeof(out)) == -1);
+        /* Malformed: offset > dst_pos */
+        const uint8_t bad_off[] = { 0x10, 'A', 0x05, 0x00 };
+        assert(flash_index_lz4_decompress(bad_off, sizeof(bad_off), out, sizeof(out)) == -1);
+        /* Malformed: truncated match offset */
+        const uint8_t bad_trunc[] = { 0x10, 'A', 0x01 };
+        assert(flash_index_lz4_decompress(bad_trunc, sizeof(bad_trunc), out, sizeof(out)) == -1);
+        /* Malformed: output overflow */
+        const uint8_t src_ov[] = { 0x50, 'h', 'e', 'l', 'l', 'o' };
+        assert(flash_index_lz4_decompress(src_ov, sizeof(src_ov), out, 4) == -1);
+    }
+
+    /* 3. Strict timeless-fact guard */
+    static const char *kReject[] = {
+        "Who is the current US President?",
+        "US President",
+        "NVDA stock",
+        "iPhone 18 Pro release date",
+        "Seattle weather",
+        "New Year's Eve",
+        "Tokyo population",
+        "What is the BTC price today?",
+        "ETH price now",
+        "100 USD to EUR",
+        "translate hello to Spanish",
+        "set the ring blue",
+        "turn off the LED",
+        "split $80 with 20% tip",
+        "sha256 hello",
+        "base64 encode test",
+        "Who is the CEO of Apple?",
+        "How old is Taylor Swift?",
+        "Who is the king of Spain?",
+        "Who is the queen of Denmark?",
+        "Who is the prime minister of Canada?",
+        "Who is the chancellor of Germany?",
+        "Who is the governor of Texas?",
+        "Who is the mayor of New York?",
+        "Seattle AQI",
+        "latest news",
+        "Lakers score",
+        "weather forecast tomorrow",
+        "recent events yesterday",
+        "event in 2024", "event in 2025", "event in 2026", "event in 2027",
+        "event in 2028", "event in 2029", "event in 2030",
+        "what is the net worth of Elon Musk",
+        "when does the next movie come out",
+        "when did it came out",
+        "holiday schedule",
+        NULL
+    };
+    for (int i = 0; kReject[i]; i++) {
+        if (flash_index_query_is_static(kReject[i]) != 0) {
+            fprintf(stderr, "FAIL: expected static=0 for '%s'\n", kReject[i]);
+            assert(0);
+        }
+    }
+
+    static const char *kAllow[] = {
+        "telephone",
+        "photosynthesis",
+        "mercury",
+        "dns",
+        "mount everest",
+        "sodium",
+        "What is photosynthesis?",
+        "What is the chemical symbol for sodium?",
+        "Who invented the telephone?",
+        "What is DNS?",
+        "What is the speed of light?",
+        "Who wrote 1984?",
+        "What is osmosis?",
+        "What is language?",
+        "What is snow?",
+        "What is methane?",
+        "What is a string?",
+        "What is knowledge?",
+        "Who were the Vikings?",
+        "What is binary search?",
+        NULL
+    };
+    for (int i = 0; kAllow[i]; i++) {
+        if (flash_index_query_is_static(kAllow[i]) != 1) {
+            fprintf(stderr, "FAIL: expected static=1 for '%s'\n", kAllow[i]);
+            assert(0);
+        }
+    }
+
+    /* 4. Synthetic BFIX v1 file: LZ4 block + uncompressed block + forced hash collision across blocks */
+    const char *tmp_path = "/tmp/test_biscuit_flash.bfix";
+    uint8_t blk0_raw[256], blk1_raw[256];
+    size_t b0_off0 = 0;
+    size_t b0_len0 = append_bfix_entry(blk0_raw + b0_off0, "alpha", "Alpha", "First colliding test key.");
+    size_t b0_off1 = b0_off0 + b0_len0;
+    size_t b0_len1 = append_bfix_entry(blk0_raw + b0_off1, "sodium", "Sodium",
+                                       "Sodium (symbol Na) is an alkali metal with atomic number 11.");
+    size_t b0_raw_sz = b0_off1 + b0_len1;
+
+    size_t b1_off0 = 0;
+    size_t b1_len0 = append_bfix_entry(blk1_raw + b1_off0, "beta", "Beta", "Second colliding test key.");
+    size_t b1_raw_sz = b1_len0;
+
+    /* LZ4-encode block 0 as a single literal run (comp_size > raw_size? Wait: use a repetitive match
+     * by adding a padding entry so block 0 is genuinely smaller when LZ4-compressed!). */
+    const char *pad_snip = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    size_t b0_off2 = b0_raw_sz;
+    size_t b0_len2 = append_bfix_entry(blk0_raw + b0_off2, "telephone", "Telephone", pad_snip);
+    b0_raw_sz = b0_off2 + b0_len2;
+
+    /* Compress block 0 cleanly: literals up to the 'A' run, then RLE match of offset=1! */
+    uint8_t blk0_comp[512];
+    size_t lit_prefix = b0_raw_sz - strlen(pad_snip) + 1; /* include first 'A' */
+    size_t rem_As = strlen(pad_snip) - 1;
+    size_t cpos = 0;
+    blk0_comp[cpos++] = (uint8_t)((15u << 4) | 15u);
+    {
+        size_t x = lit_prefix - 15u;
+        while (x >= 255u) { blk0_comp[cpos++] = 255; x -= 255u; }
+        blk0_comp[cpos++] = (uint8_t)x;
+    }
+    memcpy(blk0_comp + cpos, blk0_raw, lit_prefix);
+    cpos += lit_prefix;
+    blk0_comp[cpos++] = 0x01; /* offset = 1 */
+    blk0_comp[cpos++] = 0x00;
+    {
+        size_t x = (rem_As - 4u) - 15u;
+        while (x >= 255u) { blk0_comp[cpos++] = 255; x -= 255u; }
+        blk0_comp[cpos++] = (uint8_t)x;
+    }
+    assert(cpos < b0_raw_sz);
+
+    /* Index records: force "alpha" and "beta" to share hash 0x1111111111111111ULL! */
+    const uint64_t forced_hash = 0x1111111111111111ULL;
+    const uint64_t sod_hash = flash_index_fnv1a64("sodium", 6);
+    const uint64_t tel_hash = flash_index_fnv1a64("telephone", 9);
+
+    typedef struct { uint64_t h; uint32_t blk; uint16_t off; uint16_t len; } irec_t;
+    irec_t irecs[4] = {
+        { forced_hash, 0, (uint16_t)b0_off0, (uint16_t)b0_len0 },
+        { forced_hash, 1, (uint16_t)b1_off0, (uint16_t)b1_len0 },
+        { sod_hash,    0, (uint16_t)b0_off1, (uint16_t)b0_len1 },
+        { tel_hash,    0, (uint16_t)b0_off2, (uint16_t)b0_len2 },
+    };
+    /* Bubble-sort ascending by hash */
+    for (int i = 0; i < 4; i++) {
+        for (int j = i + 1; j < 4; j++) {
+            if (irecs[j].h < irecs[i].h) {
+                irec_t t = irecs[i]; irecs[i] = irecs[j]; irecs[j] = t;
+            }
+        }
+    }
+
+    uint64_t idx_off = 64;
+    uint64_t btbl_off = idx_off + 4 * 16;
+    uint64_t data_off = btbl_off + 2 * 16;
+
+    uint8_t hdr[64];
+    memset(hdr, 0, sizeof(hdr));
+    memcpy(hdr, "BFIX", 4);
+    write_u32le(hdr + 4, 1);
+    write_u32le(hdr + 8, 0);
+    write_u32le(hdr + 12, 4);
+    write_u32le(hdr + 16, 2);
+    write_u64le(hdr + 20, idx_off);
+    write_u64le(hdr + 28, btbl_off);
+    write_u64le(hdr + 36, data_off);
+    write_u32le(hdr + 44, 16384);
+    write_u32le(hdr + 48, flash_index_crc32(hdr, 48));
+
+    FILE *f = fopen(tmp_path, "wb");
+    assert(f != NULL);
+    assert(fwrite(hdr, 1, 64, f) == 64);
+    for (int i = 0; i < 4; i++) {
+        uint8_t rec[16];
+        write_u64le(rec, irecs[i].h);
+        write_u32le(rec + 8, irecs[i].blk);
+        write_u16le(rec + 12, irecs[i].off);
+        write_u16le(rec + 14, irecs[i].len);
+        assert(fwrite(rec, 1, 16, f) == 16);
+    }
+    uint8_t brec[16];
+    write_u64le(brec, data_off);
+    write_u32le(brec + 8, (uint32_t)cpos);
+    write_u32le(brec + 12, (uint32_t)b0_raw_sz);
+    assert(fwrite(brec, 1, 16, f) == 16);
+    write_u64le(brec, data_off + cpos);
+    write_u32le(brec + 8, (uint32_t)b1_raw_sz); /* uncompressed fallback! */
+    write_u32le(brec + 12, (uint32_t)b1_raw_sz);
+    assert(fwrite(brec, 1, 16, f) == 16);
+    assert(fwrite(blk0_comp, 1, cpos, f) == cpos);
+    assert(fwrite(blk1_raw, 1, b1_raw_sz, f) == b1_raw_sz);
+    fclose(f);
+
+    flash_index_t fi;
+    assert(flash_index_open(&fi, tmp_path) == 0);
+    assert(fi.num_entries == 4 && fi.num_blocks == 2);
+
+    char title[128], snip[512];
+    assert(flash_index_lookup(&fi, "The Sodium!", title, sizeof(title), snip, sizeof(snip)) == 0);
+    assert(strcmp(title, "Sodium") == 0 && strstr(snip, "atomic number 11") != NULL);
+    assert(flash_index_lookup(&fi, "telephone", title, sizeof(title), snip, sizeof(snip)) == 0);
+    assert(strcmp(title, "Telephone") == 0 && strcmp(snip, pad_snip) == 0);
+    assert(flash_index_lookup(&fi, "missing-entity", title, sizeof(title), snip, sizeof(snip)) != 0);
+    flash_index_close(&fi);
+
+    /* Corrupt CRC32 must fail open cleanly */
+    hdr[48] ^= 0xFFu;
+    f = fopen(tmp_path, "r+b");
+    assert(f != NULL);
+    assert(fwrite(hdr, 1, 64, f) == 64);
+    fclose(f);
+    assert(flash_index_open(&fi, tmp_path) != 0);
+
+    /* Rewrite valid CRC32 + real hashes for colliding key verification via normal lookup */
+    /* Actually test direct collision by using two distinct keys with same real hash? Even better:
+     * verify tools.c integration with valid sodium entry! */
+    hdr[48] ^= 0xFFu;
+    f = fopen(tmp_path, "r+b");
+    assert(f != NULL);
+    assert(fwrite(hdr, 1, 64, f) == 64);
+    fclose(f);
+
+    assert(tool_set_flash_index(tmp_path) == 0);
+    assert(tool_has_flash_index() == 1);
+    assert(tool_flash_index_entries() == 4);
+    char src[32], err[128];
+    assert(tool_web_search("What is the chemical symbol for sodium?", 1000,
+                           src, sizeof(src), title, sizeof(title), snip, sizeof(snip),
+                           err, sizeof(err)) == 0);
+    assert(strcmp(src, "flash_emmc") == 0 && strcmp(title, "Sodium") == 0 &&
+           strstr(snip, "symbol Na") != NULL);
+    tool_close_flash_index();
+    assert(tool_has_flash_index() == 0);
+
+    /* Verify actual cross-block hash-collision scan using two real blocks with same hash bucket
+     * on a clean temporary file whose index records match beta's REAL hash alongside a decoy key! */
+    {
+        uint64_t beta_h = flash_index_fnv1a64("beta", 4);
+        uint8_t cblk0[128], cblk1[128];
+        size_t cl0 = append_bfix_entry(cblk0, "decoy", "Decoy", "Wrong key sharing bucket.");
+        size_t cl1 = append_bfix_entry(cblk1, "beta", "Beta", "Real colliding winner.");
+        uint64_t ci = 64, cb = ci + 32, cd = cb + 32;
+        memset(hdr, 0, sizeof(hdr));
+        memcpy(hdr, "BFIX", 4);
+        write_u32le(hdr + 4, 1);
+        write_u32le(hdr + 12, 2);
+        write_u32le(hdr + 16, 2);
+        write_u64le(hdr + 20, ci);
+        write_u64le(hdr + 28, cb);
+        write_u64le(hdr + 36, cd);
+        write_u32le(hdr + 44, 16384);
+        write_u32le(hdr + 48, flash_index_crc32(hdr, 48));
+
+        f = fopen(tmp_path, "wb");
+        assert(f != NULL);
+        assert(fwrite(hdr, 1, 64, f) == 64);
+        uint8_t rec[16];
+        write_u64le(rec, beta_h); write_u32le(rec + 8, 0); write_u16le(rec + 12, 0); write_u16le(rec + 14, (uint16_t)cl0);
+        assert(fwrite(rec, 1, 16, f) == 16);
+        write_u64le(rec, beta_h); write_u32le(rec + 8, 1); write_u16le(rec + 12, 0); write_u16le(rec + 14, (uint16_t)cl1);
+        assert(fwrite(rec, 1, 16, f) == 16);
+        write_u64le(brec, cd); write_u32le(brec + 8, (uint32_t)cl0); write_u32le(brec + 12, (uint32_t)cl0);
+        assert(fwrite(brec, 1, 16, f) == 16);
+        write_u64le(brec, cd + cl0); write_u32le(brec + 8, (uint32_t)cl1); write_u32le(brec + 12, (uint32_t)cl1);
+        assert(fwrite(brec, 1, 16, f) == 16);
+        assert(fwrite(cblk0, 1, cl0, f) == cl0);
+        assert(fwrite(cblk1, 1, cl1, f) == cl1);
+        fclose(f);
+
+        assert(flash_index_open(&fi, tmp_path) == 0);
+        /* Searching "beta" must skip decoy in block 0, decompress block 1, and return Beta! */
+        assert(flash_index_lookup(&fi, "beta", title, sizeof(title), snip, sizeof(snip)) == 0);
+        assert(strcmp(title, "Beta") == 0 && strcmp(snip, "Real colliding winner.") == 0);
+        /* Searching "gamma" hashed? Even better: "fake" won't match decoy either. */
+        assert(flash_index_lookup(&fi, "gamma", title, sizeof(title), snip, sizeof(snip)) != 0);
+        flash_index_close(&fi);
+    }
+
+    unlink(tmp_path);
+    printf("PASS: test_flash_index_core\n");
+}
+
 int main(int argc, char **argv) {
     test_hardware_ring_guard();
     test_stocks_and_yahoo_parser();
@@ -691,6 +1052,7 @@ int main(int argc, char **argv) {
     test_wikidata_officeholder_filtering();
     test_bill_split_and_dev_utils();
     test_audit_regressions_p0_p1();
+    test_flash_index_core();
     if (argc > 1 && strcmp(argv[1], "--live") == 0) {
         test_live_endpoints();
     }

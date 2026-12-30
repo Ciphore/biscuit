@@ -2610,6 +2610,15 @@ int biscuit_daemon_run(biscuit_engine_t *engine, const biscuit_daemon_cfg_t *cfg
     d->auto_rag_enabled = 1;
     d->prompt_auto_rag = 1;
     d->auto_rag_threshold = AUTO_RAG_ENTROPY_THRESHOLD;
+    if (cfg->flash_index_path && cfg->flash_index_path[0] && !tool_has_flash_index()) {
+        if (tool_set_flash_index(cfg->flash_index_path) == 0) {
+            fprintf(stderr, "biscuit-llm: loaded flash index %s (%u entries)\n",
+                    cfg->flash_index_path, tool_flash_index_entries());
+        }
+    } else if (tool_has_flash_index()) {
+        fprintf(stderr, "biscuit-llm: flash index active (%u entries)\n",
+                tool_flash_index_entries());
+    }
     if (engine->model.header.arch_type == BSCT_ARCH_QWEN3_5) {
         pthread_mutex_lock(&g_q35_pin_lock);
         if (g_q35_default_pinned_date[0]) {

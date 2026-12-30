@@ -7,8 +7,8 @@ CROSS_SYSROOT ?= ../scratch/blood-probe/musl-sysroot
 OBJDUMP ?= /opt/homebrew/opt/llvm/bin/llvm-objdump
 STRIP ?= /opt/homebrew/opt/llvm/bin/llvm-strip
 
-SRCS := src/bsct.c src/tokenizer.c src/kernels.c src/fsm.c src/model.c src/tools.c src/daemon.c
-HEADERS := src/bsct.h src/tokenizer.h src/kernels.h src/fsm.h src/model.h src/tools.h src/daemon.h
+SRCS := src/bsct.c src/tokenizer.c src/kernels.c src/fsm.c src/model.c src/flash_index.c src/tools.c src/daemon.c
+HEADERS := src/bsct.h src/tokenizer.h src/kernels.h src/fsm.h src/model.h src/flash_index.h src/tools.h src/daemon.h
 
 NATIVE_CFLAGS := -O3 -std=c11 -Wall -Wextra -Werror -pthread -Isrc
 NATIVE_LDFLAGS := -pthread -lm
@@ -40,8 +40,8 @@ $(NATIVE_BIN): $(SRCS) src/main.c $(HEADERS) | $(BUILD_DIR)
 $(TEST_BIN): $(SRCS) tests/test_engine.c $(HEADERS) | $(BUILD_DIR)
 	$(CC) $(NATIVE_CFLAGS) $(SRCS) tests/test_engine.c -o $@ $(NATIVE_LDFLAGS)
 
-$(TOOLS_TEST_BIN): src/tools.c tests/test_tools.c src/tools.h | $(BUILD_DIR)
-	$(CC) $(NATIVE_CFLAGS) src/tools.c tests/test_tools.c -o $@ $(NATIVE_LDFLAGS)
+$(TOOLS_TEST_BIN): src/flash_index.c src/tools.c tests/test_tools.c src/flash_index.h src/tools.h | $(BUILD_DIR)
+	$(CC) $(NATIVE_CFLAGS) src/flash_index.c src/tools.c tests/test_tools.c -o $@ $(NATIVE_LDFLAGS)
 
 aarch64: $(ARM64_BIN) check-isa
 

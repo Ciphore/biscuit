@@ -1,4 +1,5 @@
 #include "tools.h"
+#include "flash_index.h"
 #include "model.h"
 
 #include <arpa/inet.h>
@@ -8,6 +9,7 @@
 #include <math.h>
 #include <netdb.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -8603,6 +8605,269 @@ int tool_try_fast_path(
     return ok;
 }
 
+static pthread_rwlock_t g_flash_lock = PTHREAD_RWLOCK_INITIALIZER;
+static flash_index_t    g_flash_idx = { .fd = -1 };
+static int              g_flash_open = 0;
+
+int tool_set_flash_index(const char *path) {
+    pthread_rwlock_wrlock(&g_flash_lock);
+    if (g_flash_open) {
+        flash_index_close(&g_flash_idx);
+        g_flash_open = 0;
+    }
+    int rc = -1;
+    if (path && path[0]) {
+        if (flash_index_open(&g_flash_idx, path) == 0) {
+            g_flash_open = 1;
+            rc = 0;
+        }
+    }
+    pthread_rwlock_unlock(&g_flash_lock);
+    return rc;
+}
+
+void tool_close_flash_index(void) {
+    pthread_rwlock_wrlock(&g_flash_lock);
+    if (g_flash_open) {
+        flash_index_close(&g_flash_idx);
+        g_flash_open = 0;
+    }
+    pthread_rwlock_unlock(&g_flash_lock);
+}
+
+int tool_has_flash_index(void) {
+    pthread_rwlock_rdlock(&g_flash_lock);
+    int has = g_flash_open;
+    pthread_rwlock_unlock(&g_flash_lock);
+    return has;
+}
+
+uint32_t tool_flash_index_entries(void) {
+    pthread_rwlock_rdlock(&g_flash_lock);
+    uint32_t n = g_flash_open ? g_flash_idx.num_entries : 0u;
+    pthread_rwlock_unlock(&g_flash_lock);
+    return n;
+}
+
+static int flash_has_ci_substr(const char *hay, const char *needle) {
+    return (hay && needle && ci_strstr(hay, needle) != NULL);
+}
+
+static int flash_hit_satisfies_query(const char *qclean, const char *title, const char *snip) {
+    if (!qclean || !snip || !snip[0]) return 0;
+
+    /* Exact year tokens in query must appear in title or snippet. */
+    int qyears[4];
+    int nyears = extract_query_years(qclean, qyears);
+    for (int i = 0; i < nyears; i++) {
+        if (!contains_year_token(title, qyears[i]) && !contains_year_token(snip, qyears[i])) {
+            return 0;
+        }
+    }
+
+    if (is_numeric_fact_query(qclean) && !snippet_has_digit(snip)) return 0;
+    if (is_release_date_query(qclean) && !snippet_has_year(snip)) return 0;
+
+    if (ci_find_word(qclean, "height", 0) || ci_strstr(qclean, "how tall")) {
+        if (!snippet_has_digit(snip)) return 0;
+        if (!flash_has_ci_substr(snip, "height") && !flash_has_ci_substr(snip, "tall") &&
+            !flash_has_ci_substr(snip, "high") && !flash_has_ci_substr(snip, "meter") &&
+            !flash_has_ci_substr(snip, "metre") && !flash_has_ci_substr(snip, "feet") &&
+            !flash_has_ci_substr(snip, " ft")) {
+            return 0;
+        }
+    }
+    if (ci_strstr(qclean, "boiling point") || ci_find_word(qclean, "boil", 1)) {
+        if (!snippet_has_digit(snip) || !flash_has_ci_substr(snip, "boil")) return 0;
+    }
+    if (ci_strstr(qclean, "melting point") || ci_find_word(qclean, "melt", 1)) {
+        if (!snippet_has_digit(snip) || !flash_has_ci_substr(snip, "melt")) return 0;
+    }
+    if (ci_strstr(qclean, "atomic number")) {
+        if (!snippet_has_digit(snip) || !flash_has_ci_substr(snip, "atomic")) return 0;
+    }
+    if (ci_strstr(qclean, "atomic mass") || ci_strstr(qclean, "atomic weight")) {
+        if (!snippet_has_digit(snip) ||
+            (!flash_has_ci_substr(snip, "mass") && !flash_has_ci_substr(snip, "weight"))) {
+            return 0;
+        }
+    }
+    if (ci_strstr(qclean, "chemical symbol") || ci_find_word(qclean, "symbol", 0)) {
+        if (!flash_has_ci_substr(snip, "symbol")) return 0;
+    }
+    if (ci_strstr(qclean, "speed of")) {
+        if (!snippet_has_digit(snip)) return 0;
+    }
+    if (ci_find_word(qclean, "invented", 0) || ci_find_word(qclean, "inventor", 0)) {
+        if (!flash_has_ci_substr(snip, "invent") && !flash_has_ci_substr(snip, "patent")) return 0;
+    }
+    if (ci_find_word(qclean, "discovered", 0) || ci_find_word(qclean, "discoverer", 0)) {
+        if (!flash_has_ci_substr(snip, "discover")) return 0;
+    }
+    if (ci_find_word(qclean, "wrote", 0) || ci_find_word(qclean, "author", 0) ||
+        ci_find_word(qclean, "written", 0)) {
+        if (!flash_has_ci_substr(snip, "wrote") && !flash_has_ci_substr(snip, "written") &&
+            !flash_has_ci_substr(snip, "author") && !flash_has_ci_substr(snip, "by ")) {
+            return 0;
+        }
+    }
+    if (ci_find_word(qclean, "painted", 0)) {
+        if (!flash_has_ci_substr(snip, "paint")) return 0;
+    }
+    if (ci_find_word(qclean, "composed", 0)) {
+        if (!flash_has_ci_substr(snip, "compos")) return 0;
+    }
+    if (ci_find_word(qclean, "causes", 0) || ci_find_word(qclean, "cause", 0)) {
+        if (!flash_has_ci_substr(snip, "caus") && !flash_has_ci_substr(snip, "because") &&
+            !flash_has_ci_substr(snip, "due to") && !flash_has_ci_substr(snip, "result")) {
+            return 0;
+        }
+    }
+    if (ci_find_word(qclean, "when", 0) || ci_find_word(qclean, "year", 0)) {
+        if (!snippet_has_year(snip) && !flash_has_ci_substr(snip, "century") &&
+            !flash_has_ci_substr(snip, "bc") && !flash_has_ci_substr(snip, "bce")) {
+            return 0;
+        }
+    }
+    if (ci_find_word(qclean, "where", 0)) {
+        if (!flash_has_ci_substr(snip, " in ") && !flash_has_ci_substr(snip, "located") &&
+            !flash_has_ci_substr(snip, "border") && !flash_has_ci_substr(snip, "continent") &&
+            !flash_has_ci_substr(snip, "country") && !flash_has_ci_substr(snip, "ocean") &&
+            !flash_has_ci_substr(snip, "mountain") && !flash_has_ci_substr(snip, "river") &&
+            !flash_has_ci_substr(snip, "sea")) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int flash_extract_key_candidate(const char *qclean, char *out, size_t out_cap) {
+    if (!qclean || !out || out_cap < 2) return -1;
+    out[0] = '\0';
+    char buf[160];
+    snprintf(buf, sizeof(buf), "%s", qclean);
+    size_t len = strlen(buf);
+    while (len > 0 && (buf[len - 1] == '?' || buf[len - 1] == '!' ||
+                       buf[len - 1] == '.' || buf[len - 1] == ' ')) {
+        buf[--len] = '\0';
+    }
+    if (len < 1) return -1;
+
+    const char *p = buf;
+    static const char *kPrefixes[] = {
+        "what is the chemical symbol for ", "what's the chemical symbol for ",
+        "what is the chemical symbol of ", "chemical symbol for ", "chemical symbol of ",
+        "what is the symbol for ", "symbol for ", "symbol of ",
+        "what is the atomic number of ", "what's the atomic number of ", "atomic number of ",
+        "what is the atomic mass of ", "what's the atomic mass of ", "atomic mass of ",
+        "what is the atomic weight of ", "atomic weight of ",
+        "what is the boiling point of ", "what's the boiling point of ", "boiling point of ",
+        "what is the melting point of ", "what's the melting point of ", "melting point of ",
+        "what is the height of ", "what's the height of ", "height of ",
+        "how tall is ", "how high is ", "how deep is ",
+        "who invented ", "who wrote ", "who discovered ", "who painted ",
+        "who composed ", "who created ", "who designed ", "who built ",
+        "what causes ", "what caused ", "what is the meaning of ", "meaning of ",
+        "explain ", "define ", "tell me about ",
+        "when was ", "when did ", "where is ", "where was ",
+        "what is ", "what was ", "what were ", "what are ",
+        "who is ", "who was ", "who were ",
+        NULL
+    };
+    int matched = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        int step = 0;
+        for (int i = 0; kPrefixes[i]; i++) {
+            size_t pl = strlen(kPrefixes[i]);
+            if (strncasecmp(p, kPrefixes[i], pl) == 0 && p[pl] != '\0') {
+                p += pl;
+                while (*p == ' ') p++;
+                step = 1;
+                matched = 1;
+                break;
+            }
+        }
+        if (!step) break;
+    }
+    if (!matched) return -1;
+
+    char tmp[160];
+    snprintf(tmp, sizeof(tmp), "%s", p);
+    static const char *kSuffixes[] = {
+        " invented", " discovered", " written", " built", " founded", " ended",
+        " started", " start", " began", " begin", " born", " died", " created",
+        " made", " happen", " happened", " painted", " composed", " work",
+        NULL
+    };
+    size_t tl = strlen(tmp);
+    for (int i = 0; kSuffixes[i]; i++) {
+        size_t sl = strlen(kSuffixes[i]);
+        if (tl > sl && strcasecmp(tmp + tl - sl, kSuffixes[i]) == 0) {
+            tl -= sl;
+            tmp[tl] = '\0';
+            break;
+        }
+    }
+    if (tl == 0) return -1;
+    snprintf(out, out_cap, "%s", tmp);
+    return 0;
+}
+
+static int try_flash_index_lookup(
+    const char *qclean,
+    char *out_source,
+    size_t src_cap,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap
+) {
+    if (!qclean || !qclean[0]) return 0;
+    if (!flash_index_query_is_static(qclean)) return 0;
+    if (classify_wikidata_query(qclean) != WD_KIND_NONE) return 0;
+    if (has_corporate_intent(qclean)) return 0;
+    if (is_superlative_query(qclean)) return 0;
+
+    pthread_rwlock_rdlock(&g_flash_lock);
+    if (!g_flash_open) {
+        pthread_rwlock_unlock(&g_flash_lock);
+        return 0;
+    }
+
+    char cands[3][160];
+    int nc = 0;
+
+    /* 1. Cleaned full query (catches exact multi-word entries like "speed of light", "boiling point of water"). */
+    snprintf(cands[nc++], sizeof(cands[0]), "%s", qclean);
+    /* 2. Specialized static-fact stripped key (e.g. "chemical symbol for sodium" -> "sodium"). */
+    if (flash_extract_key_candidate(qclean, cands[nc], sizeof(cands[0])) == 0) nc++;
+    /* 3. Standard entity candidate (e.g. "What is photosynthesis?" -> "Photosynthesis"). */
+    if (nc < 3 && tool_extract_entity_candidate(qclean, cands[nc], sizeof(cands[0])) == 0) nc++;
+
+    char ftitle[160], fsnip[512];
+    int hit = 0;
+    for (int i = 0; i < nc; i++) {
+        ftitle[0] = fsnip[0] = '\0';
+        if (flash_index_lookup(&g_flash_idx, cands[i], ftitle, sizeof(ftitle), fsnip, sizeof(fsnip)) == 0) {
+            if (flash_hit_satisfies_query(qclean, ftitle, fsnip)) {
+                hit = 1;
+                break;
+            }
+        }
+    }
+    pthread_rwlock_unlock(&g_flash_lock);
+
+    if (!hit) return 0;
+    if (out_source && src_cap > 0) snprintf(out_source, src_cap, "flash_emmc");
+    if (out_title && title_cap > 0) {
+        tool_clean_and_truncate_snippet(ftitle, out_title, title_cap, title_cap - 1);
+    }
+    if (out_snippet && snip_cap > 0) {
+        tool_clean_and_truncate_snippet(fsnip, out_snippet, snip_cap, WEB_SEARCH_SNIPPET_MAX);
+    }
+    return 1;
+}
+
 int tool_web_search(
     const char *query,
     int timeout_ms,
@@ -8905,6 +9170,12 @@ int tool_web_search(
             }
         }
         if (err_buf && err_cap) snprintf(err_buf, err_cap, "news headlines unavailable");
+        goto done;
+    }
+
+    /* 6b. Zero-RAM eMMC offline encyclopedia index (BFIX v1, < 2 ms, timeless static facts only). */
+    if (try_flash_index_lookup(qclean, out_source, src_cap, out_title, title_cap, out_snippet, snip_cap)) {
+        ret = 0;
         goto done;
     }
 

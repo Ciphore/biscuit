@@ -349,6 +349,12 @@ int tool_try_fast_path(
     size_t snip_cap
 );
 
+/* Optional zero-RAM eMMC offline encyclopedia index (BFIX v1). */
+int tool_set_flash_index(const char *path);
+void tool_close_flash_index(void);
+int tool_has_flash_index(void);
+uint32_t tool_flash_index_entries(void);
+
 int tool_web_search(
     const char *query,
     int timeout_ms,
