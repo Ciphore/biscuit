@@ -581,6 +581,19 @@ static void test_audit_regressions_p0_p1(void) {
                                        rew, sizeof(rew)) == 1);
     assert(strcasecmp(rew, "tallest building in los angeles") == 0);
 
+    /* Release-date fast-path matcher & guards */
+    assert(tool_is_release_date_fast_path("when did nokia 3310 come out?", 2026) == 1);
+    assert(tool_is_release_date_fast_path("iphone 18 pro release date", 2026) == 1);
+    assert(tool_is_release_date_fast_path("when was PS5 launched?", 2026) == 1);
+    assert(tool_is_release_date_fast_path("Nintendo Switch 2 release date", 2026) == 1);
+    assert(tool_is_release_date_fast_path("when should I release my stress?", 2026) == 0);
+    assert(tool_is_release_date_fast_path("what is a press release?", 2026) == 0);
+    assert(tool_is_release_date_fast_path("set the ring red when iphone 18 pro comes out", 2026) == 0);
+    assert(tool_is_release_date_fast_path("iPhone 20 release date in 2030", 2026) == 0);
+    assert(tool_is_release_date_fast_path("when did I eat breakfast?", 2026) == 0);
+    assert(tool_is_release_date_fast_path("when is Thanksgiving 2026", 2026) == 0);
+    assert(tool_is_release_date_fast_path("when was Albert Einstein born?", 2026) == 0);
+
     printf("PASS: test_audit_regressions_p0_p1\n");
 }
 
@@ -610,6 +623,8 @@ static void test_live_endpoints(void) {
         "Who is the CEO of AMD?",
         "tallest building in los angeles",
         "tallest building in new york",
+        "when did nokia 3310 come out?",
+        "iphone 18 pro release date",
         NULL
     };
     for (int i = 0; kPrompts[i]; i++) {
@@ -619,6 +634,8 @@ static void test_live_endpoints(void) {
         printf("  LIVE [%s] -> ok=%d src=%s title=%s | %s\n",
                kPrompts[i], ok, src, title, snip);
         assert(ok == 1);
+        if (strcasecmp(kPrompts[i], "when did nokia 3310 come out?") == 0) assert(strstr(snip, "2000") != NULL);
+        if (strcasecmp(kPrompts[i], "iphone 18 pro release date") == 0) assert(strstr(snip, "2026") != NULL);
         if (strcasecmp(kPrompts[i], "When is New Year's Eve?") == 0) assert(strstr(snip, "December 31") != NULL);
         if (strcasecmp(kPrompts[i], "Who is the current US President?") == 0) {
             assert(strcmp(src, "wikidata") == 0 && strstr(snip, "Donald Trump") != NULL);
@@ -1043,6 +1060,161 @@ static void test_flash_index_core(void) {
     printf("PASS: test_flash_index_core\n");
 }
 
+static void test_flash_fast_path(void) {
+    static const struct {
+        const char *key;
+        const char *title;
+        const char *snip;
+    } kEntries[] = {
+        { "tungsten", "Tungsten", "Tungsten (symbol W) is a transition metal with atomic number 74 and standard atomic mass 183.84 u." },
+        { "sodium", "Sodium", "Sodium (symbol Na) is an alkali metal with atomic number 11 and standard atomic mass 22.990 u." },
+        { "water", "Water", "Pure water freezes at 0 C (32 F) and boils at 100 C (212 F) at 1 atm." },
+        { "speed of light", "Speed of light", "The exact speed of light in a vacuum (c) is 299,792,458 meters per second." },
+        { "planck constant", "Planck constant", "The exact Planck constant (h) is 6.62607015 x 10^-34 J*s." },
+        { "telephone", "Telephone", "Alexander Graham Bell invented the practical telephone in 1876." },
+        { "mount everest", "Mount Everest", "Mount Everest is Earth's highest mountain above sea level at 8,848.86 meters (29,031.7 ft)." },
+        { "dns", "DNS", "DNS translates human-readable domain names into IP addresses." },
+    };
+    const int nent = (int)(sizeof(kEntries) / sizeof(kEntries[0]));
+    const char *tmp_path = "/tmp/test_biscuit_flash_fp.bfix";
+
+    uint8_t blk[4096];
+    size_t bsz = 0;
+    typedef struct { uint64_t h; uint32_t blk; uint16_t off; uint16_t len; } fp_irec_t;
+    fp_irec_t irecs[16];
+    for (int i = 0; i < nent; i++) {
+        size_t off = bsz;
+        size_t ln = append_bfix_entry(blk + off, kEntries[i].key, kEntries[i].title, kEntries[i].snip);
+        bsz += ln;
+        irecs[i].h = flash_index_fnv1a64(kEntries[i].key, strlen(kEntries[i].key));
+        irecs[i].blk = 0;
+        irecs[i].off = (uint16_t)off;
+        irecs[i].len = (uint16_t)ln;
+    }
+    for (int i = 0; i < nent; i++) {
+        for (int j = i + 1; j < nent; j++) {
+            if (irecs[j].h < irecs[i].h) {
+                fp_irec_t t = irecs[i]; irecs[i] = irecs[j]; irecs[j] = t;
+            }
+        }
+    }
+
+    uint64_t idx_off = 64;
+    uint64_t btbl_off = idx_off + (uint64_t)nent * 16;
+    uint64_t data_off = btbl_off + 16;
+    uint8_t hdr[64];
+    memset(hdr, 0, sizeof(hdr));
+    memcpy(hdr, "BFIX", 4);
+    write_u32le(hdr + 4, 1);
+    write_u32le(hdr + 12, (uint32_t)nent);
+    write_u32le(hdr + 16, 1);
+    write_u64le(hdr + 20, idx_off);
+    write_u64le(hdr + 28, btbl_off);
+    write_u64le(hdr + 36, data_off);
+    write_u32le(hdr + 44, 16384);
+    write_u32le(hdr + 48, flash_index_crc32(hdr, 48));
+
+    FILE *f = fopen(tmp_path, "wb");
+    assert(f != NULL);
+    assert(fwrite(hdr, 1, 64, f) == 64);
+    for (int i = 0; i < nent; i++) {
+        uint8_t rec[16];
+        write_u64le(rec, irecs[i].h);
+        write_u32le(rec + 8, irecs[i].blk);
+        write_u16le(rec + 12, irecs[i].off);
+        write_u16le(rec + 14, irecs[i].len);
+        assert(fwrite(rec, 1, 16, f) == 16);
+    }
+    uint8_t brec[16];
+    write_u64le(brec, data_off);
+    write_u32le(brec + 8, (uint32_t)bsz);
+    write_u32le(brec + 12, (uint32_t)bsz);
+    assert(fwrite(brec, 1, 16, f) == 16);
+    assert(fwrite(blk, 1, bsz, f) == bsz);
+    fclose(f);
+
+    assert(tool_set_flash_index(tmp_path) == 0);
+
+    char tool_n[32], q[160], src[32], title[160], snip[512];
+    assert(tool_try_fast_path("What is the atomic number of tungsten?",
+                              tool_n, sizeof(tool_n), q, sizeof(q), src, sizeof(src),
+                              title, sizeof(title), snip, sizeof(snip)) == 1);
+    assert(strcmp(tool_n, "web_search") == 0 && strcmp(src, "flash_emmc") == 0 &&
+           strcmp(title, "Tungsten") == 0 && strstr(snip, "74") != NULL);
+
+    assert(tool_try_fast_path("What is the chemical symbol for sodium?",
+                              tool_n, sizeof(tool_n), q, sizeof(q), src, sizeof(src),
+                              title, sizeof(title), snip, sizeof(snip)) == 1);
+    assert(strcmp(tool_n, "web_search") == 0 && strcmp(src, "flash_emmc") == 0 &&
+           strcmp(title, "Sodium") == 0 && strstr(snip, "Na") != NULL);
+
+    assert(tool_try_fast_path("What is the element symbol for sodium?",
+                              tool_n, sizeof(tool_n), q, sizeof(q), src, sizeof(src),
+                              title, sizeof(title), snip, sizeof(snip)) == 1);
+    assert(strcmp(src, "flash_emmc") == 0 && strstr(snip, "Na") != NULL);
+
+    assert(tool_try_fast_path("What is the speed of light?",
+                              tool_n, sizeof(tool_n), q, sizeof(q), src, sizeof(src),
+                              title, sizeof(title), snip, sizeof(snip)) == 1);
+    assert(strcmp(tool_n, "web_search") == 0 && strcmp(src, "flash_emmc") == 0 &&
+           strstr(snip, "299,792,458") != NULL);
+
+    assert(tool_try_fast_path("What is the boiling point of water?",
+                              tool_n, sizeof(tool_n), q, sizeof(q), src, sizeof(src),
+                              title, sizeof(title), snip, sizeof(snip)) == 1);
+    assert(strcmp(src, "flash_emmc") == 0 && strstr(snip, "100") != NULL);
+
+    assert(tool_try_fast_path("What is Planck's constant?",
+                              tool_n, sizeof(tool_n), q, sizeof(q), src, sizeof(src),
+                              title, sizeof(title), snip, sizeof(snip)) == 1);
+    assert(strcmp(src, "flash_emmc") == 0 && strstr(snip, "6.626") != NULL);
+
+    assert(tool_try_fast_path("Who invented the telephone?",
+                              tool_n, sizeof(tool_n), q, sizeof(q), src, sizeof(src),
+                              title, sizeof(title), snip, sizeof(snip)) == 1);
+    assert(strcmp(src, "flash_emmc") == 0 && strstr(snip, "Bell") != NULL);
+
+    assert(tool_try_fast_path("What is the height of Mount Everest?",
+                              tool_n, sizeof(tool_n), q, sizeof(q), src, sizeof(src),
+                              title, sizeof(title), snip, sizeof(snip)) == 1);
+    assert(strcmp(src, "flash_emmc") == 0 && strstr(snip, "8,848.86") != NULL);
+
+    /* Non-matching / live / open-ended / hardware-intent prompts must NOT hit flash_emmc. */
+    assert(flash_index_query_is_static("Who is the current US President?") == 0);
+    {
+        char oh_ctry[96], oh_qid[24];
+        const char *oh_prop = NULL, *oh_role = NULL;
+        assert(tool_match_officeholder_query("Who is the current US President?",
+                                             oh_ctry, sizeof(oh_ctry), oh_qid, sizeof(oh_qid),
+                                             &oh_prop, &oh_role) == 1);
+    }
+    assert(tool_try_fast_path("Write a Python function",
+                              tool_n, sizeof(tool_n), q, sizeof(q), src, sizeof(src),
+                              title, sizeof(title), snip, sizeof(snip)) == 0);
+    assert(tool_try_fast_path("Write a Python function for the boiling point of water",
+                              tool_n, sizeof(tool_n), q, sizeof(q), src, sizeof(src),
+                              title, sizeof(title), snip, sizeof(snip)) == 0);
+    assert(tool_try_fast_path("Explain how DNS works",
+                              tool_n, sizeof(tool_n), q, sizeof(q), src, sizeof(src),
+                              title, sizeof(title), snip, sizeof(snip)) == 0);
+    assert(tool_try_fast_path("Explain how DNS works on the internet in 3 sentences.",
+                              tool_n, sizeof(tool_n), q, sizeof(q), src, sizeof(src),
+                              title, sizeof(title), snip, sizeof(snip)) == 0);
+    assert(tool_try_fast_path("What is DNS?",
+                              tool_n, sizeof(tool_n), q, sizeof(q), src, sizeof(src),
+                              title, sizeof(title), snip, sizeof(snip)) == 0);
+    assert(tool_try_fast_path("Set the ring blue for the speed of light",
+                              tool_n, sizeof(tool_n), q, sizeof(q), src, sizeof(src),
+                              title, sizeof(title), snip, sizeof(snip)) == 0);
+
+    tool_close_flash_index();
+    assert(tool_try_fast_path("What is the atomic number of tungsten?",
+                              tool_n, sizeof(tool_n), q, sizeof(q), src, sizeof(src),
+                              title, sizeof(title), snip, sizeof(snip)) == 0);
+    unlink(tmp_path);
+    printf("PASS: test_flash_fast_path\n");
+}
+
 int main(int argc, char **argv) {
     test_hardware_ring_guard();
     test_stocks_and_yahoo_parser();
@@ -1053,6 +1225,7 @@ int main(int argc, char **argv) {
     test_bill_split_and_dev_utils();
     test_audit_regressions_p0_p1();
     test_flash_index_core();
+    test_flash_fast_path();
     if (argc > 1 && strcmp(argv[1], "--live") == 0) {
         test_live_endpoints();
     }

@@ -160,7 +160,7 @@ static int run_bench(biscuit_engine_t *e, int n_tokens) {
     double sum_ms = 0.0;
     uint64_t sum_cyc = 0, sum_ins = 0;
     uint32_t cur = e->model.header.bos_id;
-    uint32_t max_p = e->model.header.max_seq_len;
+    uint32_t max_p = e->kv_cap ? e->kv_cap : e->model.header.max_seq_len;
     for (int i = 0; i < n_tokens; i++) {
         double ms = 0.0;
         uint64_t cyc = 0, ins = 0;
@@ -188,7 +188,8 @@ static int run_bench(biscuit_engine_t *e, int n_tokens) {
            "\"act_mode\":\"%s\",\"threads\":%d,\"tokens\":%d,"
            "\"avg_ms\":%.3f,\"tok_s\":%.2f,\"eff_gbps\":%.2f,"
            "\"avg_cycles\":%llu,\"avg_instrs\":%llu,\"pmu_available\":%s,"
-           "\"arena_mib\":%.2f,\"soc_c_start\":%.1f,\"soc_c_end\":%.1f}\n",
+           "\"arena_mib\":%.2f,\"kv_cap\":%u,\"mtp_draft\":%d,\"prefix_snap\":\"%s\","
+           "\"soc_c_start\":%.1f,\"soc_c_end\":%.1f}\n",
            e->model.header.model_name,
            bsct_quant_name(e->model.header.body_quant),
            bsct_quant_name(e->model.header.lm_head_quant),
@@ -199,6 +200,8 @@ static int run_bench(biscuit_engine_t *e, int n_tokens) {
            (unsigned long long)(sum_ins / (uint64_t)n_tokens),
            pmu_ok ? "true" : "false",
            (double)e->arena_bytes / (1024.0 * 1024.0),
+           e->kv_cap, e->mtp_draft_k,
+           e->prefix_snap_on_disk ? "disk" : "ram",
            soc0, soc1);
     (void)cpu0; (void)cpu1;
     return 0;
@@ -412,6 +415,8 @@ static void print_usage(const char *argv0) {
         "  --rep-penalty <float>      Repetition penalty (default 1.0)\n"
         "  --pin-prefix-file <path>   Tokenize and KV-pin file contents at startup\n"
         "  --prefix-cap <n>           Max pinned KV snapshot tokens (0 = auto: 512 Gemma3, 384 Qwen3/3.5)\n"
+        "  --prefix-snap-file <path>  Spill pinned prefix snapshot to disk file to save RAM\n"
+        "  --max-seq <n>              Clamp runtime KV context length (0 = model max_seq_len)\n"
         "  --system-prefix            KV-pin built-in compact Biscuit system prefix (arch-aware)\n"
         "  --bench [n]                Run decode benchmark (default 32 tokens)\n"
         "  --bench-kernels            Run standalone kernel microbenchmark (no model needed)\n"
@@ -428,6 +433,7 @@ int main(int argc, char **argv) {
     const char *model_path = NULL;
     const char *prompt = NULL;
     const char *pin_file = NULL;
+    const char *prefix_snap_file = NULL;
     const char *parity_spec = NULL;
     const char *serve_unix = NULL;
     const char *serve_tcp = NULL;
@@ -448,6 +454,7 @@ int main(int argc, char **argv) {
     int use_sys_prefix = 0;
     int daemon_limits = 0;
     uint32_t prefix_cap = 0;
+    uint32_t max_seq_cap = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) model_path = argv[++i];
@@ -467,6 +474,8 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--rep-penalty") == 0 && i + 1 < argc) rep_penalty = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--pin-prefix-file") == 0 && i + 1 < argc) pin_file = argv[++i];
         else if (strcmp(argv[i], "--prefix-cap") == 0 && i + 1 < argc) prefix_cap = (uint32_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--prefix-snap-file") == 0 && i + 1 < argc) prefix_snap_file = argv[++i];
+        else if (strcmp(argv[i], "--max-seq") == 0 && i + 1 < argc) max_seq_cap = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--system-prefix") == 0) use_sys_prefix = 1;
         else if (strcmp(argv[i], "--bench") == 0) {
             do_bench = 1;
@@ -509,18 +518,24 @@ int main(int argc, char **argv) {
     }
 
     biscuit_engine_t engine;
+    biscuit_engine_opts_t eopts = {
+        .num_threads = num_threads,
+        .prefix_cap = prefix_cap,
+        .max_seq_cap = max_seq_cap,
+        .mtp_draft = mtp_draft_override,
+        .prefix_snap_path = prefix_snap_file
+    };
     char err[256];
-    if (engine_init(&engine, model_path, num_threads, prefix_cap, err, sizeof(err)) != 0) {
+    if (engine_init_ex(&engine, model_path, &eopts, err, sizeof(err)) != 0) {
         fprintf(stderr, "engine_init failed: %s\n", err);
         return 1;
     }
     if (act_override >= 0) engine.act_mode = act_override;
-    if (mtp_draft_override >= 0) {
-        int mk = mtp_draft_override;
-        if (mk > BISCUIT_SPEC_MAX_B - 1) mk = BISCUIT_SPEC_MAX_B - 1;
-        engine.mtp_draft_k = engine.model.has_mtp1 ? mk : 0;
-        engine.mtp_sync_enabled = (engine.model.has_mtp1 && mk > 0) ? 1 : 0;
-    }
+    fprintf(stderr,
+            "biscuit-llm: arena=%.2f MiB kv_cap=%u prefix_cap=%u mtp_draft=%d prefix_snap=%s\n",
+            (double)engine.arena_bytes / (1024.0 * 1024.0),
+            engine.kv_cap, engine.prefix_cap, engine.mtp_draft_k,
+            engine.prefix_snap_on_disk ? engine.prefix_snap_path : "ram");
 
     if (pin_file) {
         size_t flen = 0;
@@ -663,7 +678,7 @@ int main(int argc, char **argv) {
                                        nid == h->im_end_id || nid == h->tc_end_id ||
                                        (fsm_enabled && fsm_should_stop(&engine.fsm)));
                         if (is_stop) {
-                            if (engine.cur_pos < h->max_seq_len) {
+                            if (engine.cur_pos < engine.kv_cap) {
                                 if (engine_forward_token(&engine, nid, engine.cur_pos, 0, NULL, NULL, NULL) == 0) {
                                     engine.cur_pos++;
                                 }
@@ -671,7 +686,7 @@ int main(int argc, char **argv) {
                             stop_id = nid;
                             break;
                         }
-                        if (emitted >= max_tokens || engine.cur_pos + 1 >= h->max_seq_len) break;
+                        if (emitted >= max_tokens || engine.cur_pos + 1 >= engine.kv_cap) break;
                         uint32_t fid = 0;
                         if (engine.model.has_mtp1 && gcfg.mtp_draft > 0 &&
                             engine.mtp_has_h_prev && engine.cur_pos >= 1u &&
@@ -697,7 +712,7 @@ int main(int argc, char **argv) {
                                               last_tok == h->im_end_id || last_tok == h->tc_end_id ||
                                               (fsm_enabled && fsm_should_stop(&engine.fsm)));
                                 if (s_stop) {
-                                    if (!last_fed && engine.cur_pos < h->max_seq_len) {
+                                    if (!last_fed && engine.cur_pos < engine.kv_cap) {
                                         if (engine_forward_token(&engine, last_tok, engine.cur_pos, 0, NULL, NULL, NULL) == 0) {
                                             engine.cur_pos++;
                                         }
@@ -705,7 +720,7 @@ int main(int argc, char **argv) {
                                     stop_id = last_tok;
                                     break;
                                 }
-                                if (emitted >= max_tokens || last_fed || engine.cur_pos + 1 >= h->max_seq_len) break;
+                                if (emitted >= max_tokens || last_fed || engine.cur_pos + 1 >= engine.kv_cap) break;
                                 pending_tok = last_tok;
                                 have_pending = 1;
                                 continue;
@@ -726,19 +741,19 @@ int main(int argc, char **argv) {
                                                     json_resp, sizeof(json_resp));
                     pool_begin_burst(&engine.pool);
                     fprintf(stderr, "\n[tool:%s ok=%d] %s\n", call.name, trc == 0 ? 1 : 0, json_resp);
-                    if (stop_id != h->im_end_id && engine.cur_pos < h->max_seq_len) {
+                    if (stop_id != h->im_end_id && engine.cur_pos < engine.kv_cap) {
                         if (engine_forward_token(&engine, h->im_end_id, engine.cur_pos, 0, NULL, NULL, NULL) == 0) {
                             engine.cur_pos++;
                         }
                     }
                     uint32_t nl_id[8];
                     int nln = tok_encode(&engine.tok, "\n", 1, nl_id, 8);
-                    if (nln > 0 && engine.cur_pos + (uint32_t)nln < h->max_seq_len) {
+                    if (nln > 0 && engine.cur_pos + (uint32_t)nln < engine.kv_cap) {
                         for (int i = 0; i < nln; i++) itok[i] = (int)nl_id[i];
                         engine_forward_tokens(&engine, itok, nln, 0);
                     }
                     int rnt = tok_encode(&engine.tok, tool_resp, strlen(tool_resp), ids, 1024);
-                    if (rnt <= 0 || engine.cur_pos + (uint32_t)rnt + 8u >= h->max_seq_len) break;
+                    if (rnt <= 0 || engine.cur_pos + (uint32_t)rnt + 8u >= engine.kv_cap) break;
                     for (int i = 0; i < rnt; i++) itok[i] = (int)ids[i];
                     if (engine_forward_tokens(&engine, itok, rnt, 1) != 0) break;
                 }
@@ -763,7 +778,7 @@ int main(int argc, char **argv) {
                         (fsm_enabled && fsm_should_stop(&engine.fsm))) {
                         break;
                     }
-                    if (emitted >= max_tokens || engine.cur_pos + 1 >= h->max_seq_len) break;
+                    if (emitted >= max_tokens || engine.cur_pos + 1 >= engine.kv_cap) break;
                     uint32_t fid = 0;
                     if (engine.model.has_mtp1 && gcfg.mtp_draft > 0 &&
                         engine.mtp_has_h_prev && engine.cur_pos >= 1u &&
@@ -784,7 +799,7 @@ int main(int argc, char **argv) {
                                 (fsm_enabled && fsm_should_stop(&engine.fsm))) {
                                 break;
                             }
-                            if (emitted >= max_tokens || last_fed || engine.cur_pos + 1 >= h->max_seq_len) break;
+                            if (emitted >= max_tokens || last_fed || engine.cur_pos + 1 >= engine.kv_cap) break;
                             pending_tok = last_tok;
                             have_pending = 1;
                             continue;

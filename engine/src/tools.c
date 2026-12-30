@@ -8388,6 +8388,107 @@ static int match_superlative_location_query(const char *query) {
     return 0;
 }
 
+int tool_is_release_date_fast_path(const char *query, int today_y) {
+    if (!query || !query[0]) return 0;
+    if (tool_has_hardware_ring_intent(query)) return 0;
+    if (today_y > 0 && tool_detect_future_year_query(query, today_y)) return 0;
+    if (!is_release_date_query(query)) return 0;
+
+    /* Require explicit release/launch/come-out phrasing so bare "when" never hijacks
+     * unrelated personal/historical/subjective prompts. */
+    int explicit_rel = (ci_strstr(query, "release date") != NULL ||
+                        ci_strstr(query, "launch date") != NULL ||
+                        ci_strstr(query, "announcement date") != NULL ||
+                        ci_strstr(query, "come out") != NULL ||
+                        ci_strstr(query, "came out") != NULL ||
+                        ci_strstr(query, "release of") != NULL ||
+                        ci_strstr(query, "launch of") != NULL ||
+                        ci_find_word(query, "released", 0) != NULL ||
+                        ci_find_word(query, "launched", 0) != NULL);
+    if (!explicit_rel) return 0;
+
+    /* Reject definitional, meta, and personal phrasing. */
+    static const char *kReject[] = {
+        "press release", "release notes", "tax release", "press launch",
+        "should i", "should we", "what is a ", "what are ", "define ",
+        "meaning of ", " my ", " your ", " i ", " you ", "we ",
+        "stress", "anger", "tension", NULL
+    };
+    if (strncasecmp(query, "my ", 3) == 0 || strncasecmp(query, "when should i", 13) == 0 ||
+        strncasecmp(query, "when did i", 10) == 0 || strncasecmp(query, "when do i", 9) == 0 ||
+        strncasecmp(query, "when can i", 10) == 0) {
+        return 0;
+    }
+    for (int i = 0; kReject[i]; i++) {
+        if (ci_strstr(query, kReject[i]) != NULL) return 0;
+    }
+
+    char ent[160];
+    if (tool_extract_entity_candidate(query, ent, sizeof(ent)) != 0 || strlen(ent) < 2) {
+        return 0;
+    }
+    return 1;
+}
+
+static int try_flash_index_lookup(
+    const char *qclean,
+    char *out_source,
+    size_t src_cap,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap
+);
+
+static int tool_is_static_flash_fast_path(const char *qclean) {
+    if (!qclean || !qclean[0]) return 0;
+    if (!flash_index_query_is_static(qclean)) return 0;
+
+    /* Exclude creative, coding, and open explanatory prompts where direct generation is preferred. */
+    if (strncasecmp(qclean, "write ", 6) == 0 ||
+        strncasecmp(qclean, "explain ", 8) == 0 ||
+        strncasecmp(qclean, "describe ", 9) == 0 ||
+        strncasecmp(qclean, "tell me a ", 10) == 0 ||
+        ci_find_word(qclean, "essay", 0) != NULL ||
+        ci_find_word(qclean, "poem", 0) != NULL ||
+        ci_find_word(qclean, "story", 0) != NULL ||
+        ci_find_word(qclean, "python", 0) != NULL ||
+        ci_find_word(qclean, "javascript", 0) != NULL ||
+        ci_find_word(qclean, "function", 0) != NULL) {
+        return 0;
+    }
+
+    static const char *kExactPhrases[] = {
+        "atomic number of ",
+        "atomic mass of ",
+        "atomic weight of ",
+        "chemical symbol for ",
+        "chemical symbol of ",
+        "element symbol for ",
+        "symbol for ",
+        "boiling point of ",
+        "melting point of ",
+        "speed of light",
+        "speed of sound",
+        "gravitational constant",
+        "avogadro",
+        "planck's constant",
+        "absolute zero",
+        "who invented ",
+        "who discovered ",
+        "height of mount ",
+        "how tall is mount ",
+        NULL
+    };
+    for (int i = 0; kExactPhrases[i]; i++) {
+        const char *hit = ci_strstr(qclean, kExactPhrases[i]);
+        if (hit && (hit == qclean || !isalnum((unsigned char)hit[-1]))) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int tool_try_fast_path(
     const char *prompt,
     char *out_tool_name,
@@ -8520,10 +8621,21 @@ int tool_try_fast_path(
     }
     int is_sup_loc = (!is_crypto && !is_fx && !is_stock && !is_wext && !is_hol && !is_oh && !is_wd &&
                       match_superlative_location_query(qclean));
+    int is_rel = (!is_crypto && !is_fx && !is_stock && !is_wext && !is_hol && !is_oh && !is_wd && !is_sup_loc &&
+                  tool_is_release_date_fast_path(qclean, ty));
 
-    if (!is_crypto && !is_fx && !is_stock && !is_wext && !is_hol && !is_oh && !is_wd && !is_sup_loc) return 0;
+    if (!is_crypto && !is_fx && !is_stock && !is_wext && !is_hol && !is_oh && !is_wd && !is_sup_loc && !is_rel) {
+        /* 5. High-precision static reference facts -> zero-RAM BFIX v1 eMMC Flash Encyclopedia (<3 ms). */
+        if (tool_has_flash_index() && tool_is_static_flash_fast_path(qclean) &&
+            try_flash_index_lookup(qclean, out_source, src_cap, out_title, title_cap, out_snippet, snip_cap)) {
+            if (out_tool_name && name_cap > 0) snprintf(out_tool_name, name_cap, "web_search");
+            if (out_query && q_cap > 0) snprintf(out_query, q_cap, "%s", qclean);
+            return 1;
+        }
+        return 0;
+    }
 
-    if (is_sup_loc) {
+    if (is_sup_loc || is_rel) {
         char sup_err[128];
         sup_err[0] = '\0';
         if (tool_web_search(qclean, 3400, out_source, src_cap, out_title, title_cap,
@@ -8757,6 +8869,8 @@ static int flash_extract_key_candidate(const char *qclean, char *out, size_t out
     static const char *kPrefixes[] = {
         "what is the chemical symbol for ", "what's the chemical symbol for ",
         "what is the chemical symbol of ", "chemical symbol for ", "chemical symbol of ",
+        "what is the element symbol for ", "what's the element symbol for ",
+        "what is the element symbol of ", "element symbol for ", "element symbol of ",
         "what is the symbol for ", "symbol for ", "symbol of ",
         "what is the atomic number of ", "what's the atomic number of ", "atomic number of ",
         "what is the atomic mass of ", "what's the atomic mass of ", "atomic mass of ",
@@ -8834,7 +8948,7 @@ static int try_flash_index_lookup(
         return 0;
     }
 
-    char cands[3][160];
+    char cands[4][160];
     int nc = 0;
 
     /* 1. Cleaned full query (catches exact multi-word entries like "speed of light", "boiling point of water"). */
@@ -8842,7 +8956,13 @@ static int try_flash_index_lookup(
     /* 2. Specialized static-fact stripped key (e.g. "chemical symbol for sodium" -> "sodium"). */
     if (flash_extract_key_candidate(qclean, cands[nc], sizeof(cands[0])) == 0) nc++;
     /* 3. Standard entity candidate (e.g. "What is photosynthesis?" -> "Photosynthesis"). */
-    if (nc < 3 && tool_extract_entity_candidate(qclean, cands[nc], sizeof(cands[0])) == 0) nc++;
+    if (nc < 4 && tool_extract_entity_candidate(qclean, cands[nc], sizeof(cands[0])) == 0) nc++;
+    /* 4. Possessive-less canonical forms for scientific constants stored without "'s" in BFIX. */
+    if (nc < 4 && ci_strstr(qclean, "planck's constant") != NULL) {
+        snprintf(cands[nc++], sizeof(cands[0]), "planck constant");
+    } else if (nc < 4 && ci_strstr(qclean, "avogadro's constant") != NULL) {
+        snprintf(cands[nc++], sizeof(cands[0]), "avogadro constant");
+    }
 
     char ftitle[160], fsnip[512];
     int hit = 0;

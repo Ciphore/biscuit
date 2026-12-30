@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#09090b">
-<meta name="description" content="Live 2016 Amazon Echo Dot (MT8163, 4× Cortex-A53, 512 MiB RAM) on Linux 7.0-rc6 arm64 running clean-room Blood/Rust/Go Cloudflare Tunnel, Qwen3.5-532M hybrid AI (2,048 ctx), and live LED ring.">
+<meta name="description" content="Live 2016 Amazon Echo Dot (MT8163, 4× Cortex-A53, 512 MiB RAM) on Linux 7.0-rc6 arm64 running clean-room Blood/Rust/Go Cloudflare Tunnel, Biscuit AI v5 Gigabrain (Qwen3.5-532M W4A5 + MTP-1 + 124k eMMC Flash), and live LED ring.">
 <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1">
 <meta name="author" content="Ciphore">
 <link rel="canonical" href="https://biscuit.ciphore.com/">
@@ -12,14 +12,14 @@
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://biscuit.ciphore.com/">
 <meta property="og:title" content="Project Biscuit — Live 2016 Echo Dot Server &amp; AI">
-<meta property="og:description" content="5,842 req/s, 3.4 MiB RSS, 0 LSE, Linux 7.0-rc6 arm64, and Qwen3.5-532M hybrid local AI (2,048 ctx, 7 XML tools) on a 2016 Amazon Echo Dot.">
+<meta property="og:description" content="5,842 req/s, 3.4 MiB RSS, 0 LSE, Linux 7.0-rc6 arm64, and Biscuit AI v5 Gigabrain (Qwen3.5-532M W4A5 + MTP-1, 10.03 tok/s, 124k eMMC Flash) on a 2016 Echo Dot.">
 <meta property="og:image" content="https://biscuit.ciphore.com/og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="Project Biscuit: live 2016 Amazon Echo Dot running Linux 7.0-rc6 arm64, clean-room Blood Cloudflare Tunnel, and Qwen3.5-532M hybrid AI">
+<meta property="og:image:alt" content="Project Biscuit: live 2016 Amazon Echo Dot running Linux 7.0-rc6 arm64, clean-room Blood Cloudflare Tunnel, and Qwen3.5-532M v5 Gigabrain AI">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="Project Biscuit — Live 2016 Echo Dot Server &amp; AI">
-<meta name="twitter:description" content="5,842 req/s, 3.4 MiB RSS, 0 LSE, Linux 7.0-rc6 arm64, and Qwen3.5-532M hybrid local AI (2,048 ctx, 7 XML tools) on a 2016 Amazon Echo Dot.">
+<meta name="twitter:description" content="5,842 req/s, 3.4 MiB RSS, 0 LSE, Linux 7.0-rc6 arm64, and Biscuit AI v5 Gigabrain (Qwen3.5-532M W4A5 + MTP-1, 10.03 tok/s, 124k eMMC Flash) on a 2016 Echo Dot.">
 <meta name="twitter:image" content="https://biscuit.ciphore.com/og.png">
 <title>Project Biscuit — Live 2016 Echo Dot Server &amp; AI</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
@@ -53,12 +53,12 @@
     {
       "@type": "WebApplication",
       "@id": "https://biscuit.ciphore.com/ai#app",
-      "name": "Biscuit AI v3 (Qwen3.5-532M)",
+      "name": "Biscuit AI v5 Gigabrain (Qwen3.5-532M)",
       "url": "https://biscuit.ciphore.com/ai",
       "sameAs": "https://huggingface.co/Ciphore/biscuit-qwen35-532m",
       "applicationCategory": "DeveloperApplication",
       "operatingSystem": "Linux 7.0-rc6 aarch64",
-      "description": "Custom C11 ARMv8.0 NEON inference engine running hybrid Qwen3.5-532M (18 Gated DeltaNet + 6 GQA, 288.3 MiB Q4_0_TILE, 2,048 ctx, 7 XML tools) on a 512 MiB Echo Dot.",
+      "description": "Custom C11 ARMv8.0 NEON inference engine running Qwen3.5-532M v5 Gigabrain (W4A5 + Native MTP-1, 10.03 tok/s, 299.3 MiB, 124k BFIX v1 eMMC Flash) on a 512 MiB Echo Dot.",
       "author": { "@type": "Person", "name": "Ciphore" },
       "isPartOf": { "@id": "https://biscuit.ciphore.com/#website" }
     }
@@ -689,7 +689,7 @@ details.rejected-drawer[data-expanded="true"] > .details-collapse .details-body{
       <span class="metric-chip">3.4 MiB RSS</span>
       <span class="metric-chip">0 LSE</span>
       <span class="metric-chip">64-bit mainline</span>
-      <span class="metric-chip cyan">Qwen3.5-532M · 2,048 ctx</span>
+      <span class="metric-chip cyan">v5 Gigabrain · MTP-1 · 124k Flash</span>
     </div>
     <div class="hero-actions">
       <a class="button ai-cta has-icon-start has-icon-end" href="/ai">
@@ -897,9 +897,9 @@ details.rejected-drawer[data-expanded="true"] > .details-collapse .details-body{
 <section class="card section bento-block bento-ai ai-banner" id="ai-showcase">
   <div class="ai-banner-head">
     <div class="ai-banner-title">
-      <h2>Biscuit AI v3 · Qwen3.5-532M</h2>
+      <h2>Biscuit AI v5 Gigabrain · Qwen3.5-532M</h2>
       <span class="badge live-cyan">live on /ai</span>
-      <span class="mono-tag">18 DeltaNet + 6 GQA · 0 LSE</span>
+      <span class="mono-tag">W4A5 + MTP-1 · 124k eMMC Flash · 0 LSE</span>
     </div>
     <div class="ai-banner-actions">
       <a class="button small has-icon-end" href="https://huggingface.co/Ciphore/biscuit-qwen35-532m" target="_blank" rel="noopener noreferrer">
@@ -913,11 +913,11 @@ details.rejected-drawer[data-expanded="true"] > .details-collapse .details-body{
     </div>
   </div>
   <div class="ai-metrics">
-    <div class="ai-cell"><div class="ai-cell-k">Model</div><div class="ai-cell-v">288.3 MiB</div><div class="ai-cell-s">532M · Q4_0 · FP16 DN</div></div>
-    <div class="ai-cell"><div class="ai-cell-k">Context</div><div class="ai-cell-v hi">2,048 tok</div><div class="ai-cell-s">2.67× v2.1 · 9.3× KV</div></div>
-    <div class="ai-cell"><div class="ai-cell-k">Eval100</div><div class="ai-cell-v">77 / 100</div><div class="ai-cell-s">Live 93% · Tx 100%</div></div>
-    <div class="ai-cell"><div class="ai-cell-k">RAM / Drop</div><div class="ai-cell-v">315 MiB</div><div class="ai-cell-s">free · −3.1% ctx drop</div></div>
-    <div class="ai-cell"><div class="ai-cell-k">Tools</div><div class="ai-cell-v">7 XML</div><div class="ai-cell-s">zero-key live stack</div></div>
+    <div class="ai-cell"><div class="ai-cell-k">Model</div><div class="ai-cell-v">299.3 MiB</div><div class="ai-cell-s">532M · W4A5 · MTP-1</div></div>
+    <div class="ai-cell"><div class="ai-cell-k">Speed</div><div class="ai-cell-v hi">10.03 tok/s</div><div class="ai-cell-s">MTP-1 · 2.00× live</div></div>
+    <div class="ai-cell"><div class="ai-cell-k">Eval100</div><div class="ai-cell-v">85% / 87%</div><div class="ai-cell-s">v5/v4 · NoHall 15/15</div></div>
+    <div class="ai-cell"><div class="ai-cell-k">RAM / Faults</div><div class="ai-cell-v">321 MiB</div><div class="ai-cell-s">free · 0 maj faults</div></div>
+    <div class="ai-cell"><div class="ai-cell-k">eMMC Flash</div><div class="ai-cell-v">124k keys</div><div class="ai-cell-s">14.3 MiB · 1.1–2.9 ms</div></div>
   </div>
 </section>
 
@@ -1133,10 +1133,10 @@ details.rejected-drawer[data-expanded="true"] > .details-collapse .details-body{
     <div class="summary-row">
       <div class="summary-title-group">
         <h2 class="card-title"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><line x1="3" y1="12" x2="9" y2="12"/><line x1="15" y1="12" x2="21" y2="12"/></svg><span>Optimization timeline</span></h2>
-        <span class="summary-teaser">Fire OS → Linux 7.0 arm64 → Blood v4.3 → Qwen3.5-532M</span>
+        <span class="summary-teaser">Fire OS → Linux 7.0 arm64 → Blood v4.3 → v5 Gigabrain</span>
       </div>
       <span class="summary-side">
-        <span class="badge">43 milestones</span>
+        <span class="badge">44 milestones</span>
         <svg class="chevron-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
       </span>
     </div>
@@ -1185,7 +1185,8 @@ details.rejected-drawer[data-expanded="true"] > .details-collapse .details-body{
       <div class="event done"><time>v4.3+pgo</time><div><strong>Blood v4.3 Full-LTO + PGO</strong> — <span>0.0391 ms (8.2× Go) · 27.9k cyc · 3.58 MiB · 7,176 peak</span></div></div>
       <div class="event done"><time>soak+neon</time><div><strong>Soak fix + NEON kernels</strong> — <span>25h eq. +12.0→−4.4 MiB flat · 8.92× GELU · 44.45 GOPS I2</span></div></div>
       <div class="event done"><time>ai-v2</time><div><strong>Biscuit AI v2 · Qwen3-474M</strong> — <span>255 MiB Q4_0 · Q8 KV · 13.59 tok/s · W100 82% · E400 0.953 · 0 LSE C11</span></div></div>
-      <div class="event current"><time>ai-v3</time><div><strong>Biscuit AI v3 · Qwen3.5-532M</strong> — <span>18 DeltaNet + 6 GQA · 288.3 MiB · 2,048 ctx · 315 MiB free · 77/100 · 7 XML tools</span></div></div>
+      <div class="event done"><time>ai-v3</time><div><strong>Biscuit AI v3 · Qwen3.5-532M</strong> — <span>18 DeltaNet + 6 GQA · 288.3 MiB · 2,048 ctx · 315 MiB free · 77/100 · 7 XML tools</span></div></div>
+      <div class="event current"><time>ai-v4/v5</time><div><strong>v5 Gigabrain + Native MTP-1 + BFIX v1</strong> — <span><code>Qwen3.5-9B</code> exact-vocab (32,768, 197 geo) W4A5 distill + 3k R-Tuning: 87% v4 / 85% v5 FSM, 15/15 (100%) NoHall, 2.83 tok/verify 9B MTP-1 · −21.65 MiB diet (BSPS + 1024 ctx) + <code>VMLAL</code> B=2 (−13.2%) cut warm maj faults 544,501→0 for live MTP-1 (10.03 tok/s, 2.00 tok/verify, 321 MiB free) · 0-RAM (64 B) LZ4 eMMC Flash (124,428 keys / 14.3 MiB, 1.1–2.9 ms) + overlapped zero-key tools</span></div></div>
     </div>
   </div></div></div>
 </details>
@@ -1487,7 +1488,7 @@ async function copyText(text){
   document.body.appendChild(area);area.select();const ok=document.execCommand("copy");area.remove();return ok;
 }
 async function shareSite(){
-  const text="Live web server + local Qwen3.5-532M hybrid AI running on a 2016 Echo Dot:";
+  const text="Live web server + local Qwen3.5-532M v5 Gigabrain AI running on a 2016 Echo Dot:";
   if(navigator.share){
     try{await navigator.share({title:"Project Biscuit — Echo Dot Server",text,url:shareUrl});toast("Share sheet opened");return}
     catch(error){if(error?.name==="AbortError")return}

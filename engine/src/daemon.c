@@ -1108,7 +1108,7 @@ static int run_turn_gen_timed(
             }
             if (rag_hold_n > 0) flush_rag_hold(d, rag_hold, &rag_hold_n);
             /* ALWAYS store the stop token in KV cache so turn boundaries stay aligned! */
-            if (e->cur_pos < h->max_seq_len) {
+            if (e->cur_pos < e->kv_cap) {
                 if (engine_forward_token(e, next_id, e->cur_pos, 0, NULL, NULL, NULL) == 0) {
                     e->cur_pos++;
                 }
@@ -1116,7 +1116,7 @@ static int run_turn_gen_timed(
             if (out_stop_id) *out_stop_id = next_id;
             break;
         }
-        if (e->cur_pos + 1 >= h->max_seq_len) break;
+        if (e->cur_pos + 1 >= e->kv_cap) break;
 
         /* Micro-<think> lifecycle: forbid reopening after </think>, force-close after 36 tokens. */
         if (was_in_think) {
@@ -1133,7 +1133,7 @@ static int run_turn_gen_timed(
                     uint32_t close_u32[32];
                     int close_ids[32];
                     int cn = tok_encode(&e->tok, kCloseThink, sizeof(kCloseThink) - 1, close_u32, 32);
-                    if (cn > 0 && e->cur_pos + (uint32_t)cn <= h->max_seq_len) {
+                    if (cn > 0 && e->cur_pos + (uint32_t)cn <= e->kv_cap) {
                         for (int ci = 0; ci < cn; ci++) close_ids[ci] = (int)close_u32[ci];
                         double cp0 = now_mono_ms_d();
                         if (engine_forward_tokens(e, close_ids, cn, want_logits) != 0) break;
@@ -1190,7 +1190,7 @@ static int run_turn_gen_timed(
                 while (!hit_stop &&
                        fn < BISCUIT_PREFILL_BATCH &&
                        step + 1 < gcfg->max_tokens &&
-                       e->cur_pos + (uint32_t)fn < h->max_seq_len &&
+                       e->cur_pos + (uint32_t)fn < e->kv_cap &&
                        fsm_peek_forced_token(&e->fsm, &fid)) {
                     biscuit_token_event_t fte;
                     if (engine_sample_forced_token(e, fid, gcfg, 0.0, 0, 0, &fte) != 0) break;
@@ -1222,7 +1222,7 @@ static int run_turn_gen_timed(
                 }
                 int more_forced = (!hit_stop &&
                                    step + 1 < gcfg->max_tokens &&
-                                   e->cur_pos + (uint32_t)fn < h->max_seq_len &&
+                                   e->cur_pos + (uint32_t)fn < e->kv_cap &&
                                    fsm_peek_forced_token(&e->fsm, &fid));
                 int want_logits = (!hit_stop && !more_forced && step + 1 < gcfg->max_tokens) ? 1 : 0;
                 double fp0 = now_mono_ms_d();
@@ -1259,7 +1259,7 @@ static int run_turn_gen_timed(
             e->mtp_synced_pos == e->cur_pos - 1u &&
             !was_in_think && !rag_still_armed && !in_tc_now &&
             step + 1 < gcfg->max_tokens &&
-            e->cur_pos + 1u < h->max_seq_len) {
+            e->cur_pos + 1u < e->kv_cap) {
             if (rag_hold_n > 0) flush_rag_hold(d, rag_hold, &rag_hold_n);
             biscuit_token_event_t sevs[BISCUIT_SPEC_MAX_B];
             int n_new = 0;
@@ -1284,7 +1284,7 @@ static int run_turn_gen_timed(
                               (is_qwen_family && (last_tok == h->im_end_id || last_tok == h->tc_end_id)) ||
                               (gcfg->fsm_enabled && fsm_should_stop(&e->fsm)));
                 if (s_stop) {
-                    if (!last_fed && e->cur_pos < h->max_seq_len) {
+                    if (!last_fed && e->cur_pos < e->kv_cap) {
                         if (engine_forward_token(e, last_tok, e->cur_pos, 0, NULL, NULL, NULL) == 0) {
                             e->cur_pos++;
                         }
@@ -1292,7 +1292,7 @@ static int run_turn_gen_timed(
                     if (out_stop_id) *out_stop_id = last_tok;
                     break;
                 }
-                if (emitted >= gcfg->max_tokens || last_fed || e->cur_pos + 1u >= h->max_seq_len) {
+                if (emitted >= gcfg->max_tokens || last_fed || e->cur_pos + 1u >= e->kv_cap) {
                     break;
                 }
                 pending_tok_id = last_tok;
@@ -1406,7 +1406,7 @@ static void *gen_thread_entry(void *arg) {
 
         /* Ensure room for prompt + assistant header + reply without prematurely wiping multi-turn KV cache. */
         uint32_t reserve = (uint32_t)d->cfg.max_tokens + 96u;
-        if (e->cur_pos + (uint32_t)user_ntok + reserve >= e->model.header.max_seq_len) {
+        if (e->cur_pos + (uint32_t)user_ntok + reserve >= e->kv_cap) {
             engine_reset_to_prefix(e);
             maybe_repin_qwen35_date(d, e);
         }
@@ -1520,15 +1520,15 @@ static void *gen_thread_entry(void *arg) {
                     int dnt = tok_encode(&e->tok, direct_suffix, strlen(direct_suffix), aux_buf, 1024);
                     if (dnt > 0) {
                         e->gen_hist_len = 0;
-                        if (post_user_pos + (uint32_t)dnt + 16u >= e->model.header.max_seq_len &&
-                            e->prefix_len + (uint32_t)user_ntok + (uint32_t)dnt < e->model.header.max_seq_len) {
+                        if (post_user_pos + (uint32_t)dnt + 16u >= e->kv_cap &&
+                            e->prefix_len + (uint32_t)user_ntok + (uint32_t)dnt < e->kv_cap) {
                             engine_reset_to_prefix(e);
                             if (user_ntok > 0) {
                                 for (int i = 0; i < user_ntok; i++) itok_buf[i] = (int)tok_buf[i];
                                 engine_forward_tokens(e, itok_buf, user_ntok, 0);
                             }
                         }
-                        int max_fit = (int)(e->model.header.max_seq_len - e->cur_pos);
+                        int max_fit = (int)(e->kv_cap - e->cur_pos);
                         if (dnt <= max_fit) {
                             for (int i = 0; i < dnt; i++) itok_buf[i] = (int)aux_buf[i];
                             engine_forward_tokens(e, itok_buf, dnt, 0);
@@ -1552,15 +1552,15 @@ static void *gen_thread_entry(void *arg) {
                     if (unt > 0) {
                         e->gen_hist_len = 0;
                         int fed_cnt = user_ntok;
-                        if (post_user_pos + (uint32_t)unt + (uint32_t)d->cfg.max_tokens >= e->model.header.max_seq_len &&
-                            e->prefix_len + (uint32_t)user_ntok + (uint32_t)unt < e->model.header.max_seq_len) {
+                        if (post_user_pos + (uint32_t)unt + (uint32_t)d->cfg.max_tokens >= e->kv_cap &&
+                            e->prefix_len + (uint32_t)user_ntok + (uint32_t)unt < e->kv_cap) {
                             engine_reset_to_prefix(e);
                             if (user_ntok > 0) {
                                 for (int i = 0; i < user_ntok; i++) itok_buf[i] = (int)tok_buf[i];
                                 engine_forward_tokens(e, itok_buf, user_ntok, 0);
                             }
                         }
-                        int max_fit = (int)(e->model.header.max_seq_len - e->cur_pos);
+                        int max_fit = (int)(e->kv_cap - e->cur_pos);
                         if (unt <= max_fit) {
                             for (int i = 0; i < unt; i++) itok_buf[i] = (int)aux_buf[i];
                             engine_forward_tokens(e, itok_buf, unt, 1);
@@ -1672,7 +1672,7 @@ static void *gen_thread_entry(void *arg) {
                         /* DeltaNet holds recurrent state that cannot rewind to post_user_pos;
                          * reset to prefix and batch-prefill user + XML tool_call + tool_response in M=8. */
                         engine_reset_to_prefix(e);
-                        int max_fit = (int)(e->model.header.max_seq_len - e->cur_pos);
+                        int max_fit = (int)(e->kv_cap - e->cur_pos);
                         if (max_fit > 2048) max_fit = 2048;
                         int u_fit = (user_ntok < max_fit) ? user_ntok : max_fit;
                         for (int i = 0; i < u_fit; i++) itok_buf[i] = (int)tok_buf[i];
@@ -1710,9 +1710,9 @@ static void *gen_thread_entry(void *arg) {
                         e->gen_hist_len = 0;
                         pool_begin_burst(&e->pool);
                         int fed_cnt = 0;
-                        if (post_user_pos + (uint32_t)rnt + (uint32_t)d->cfg.max_tokens >= e->model.header.max_seq_len) {
+                        if (post_user_pos + (uint32_t)rnt + (uint32_t)d->cfg.max_tokens >= e->kv_cap) {
                             engine_reset_to_prefix(e);
-                            if (user_ntok > 0 && e->cur_pos + (uint32_t)user_ntok + (uint32_t)rnt < e->model.header.max_seq_len) {
+                            if (user_ntok > 0 && e->cur_pos + (uint32_t)user_ntok + (uint32_t)rnt < e->kv_cap) {
                                 for (int i = 0; i < user_ntok; i++) itok_buf[i] = (int)tok_buf[i];
                                 engine_forward_tokens(e, itok_buf, user_ntok, 0);
                                 fed_cnt += user_ntok;
@@ -1720,7 +1720,7 @@ static void *gen_thread_entry(void *arg) {
                         } else {
                             e->cur_pos = post_user_pos;
                         }
-                        int max_fit = (int)(e->model.header.max_seq_len - e->cur_pos);
+                        int max_fit = (int)(e->kv_cap - e->cur_pos);
                         if (rnt > max_fit) rnt = max_fit;
                         if (rnt > 0) {
                             for (int i = 0; i < rnt; i++) itok_buf[i] = (int)aux_buf[i];
@@ -1745,10 +1745,10 @@ static void *gen_thread_entry(void *arg) {
                         double rp0 = now_mono_ms_d();
                         e->cur_pos = pre_turn_pos;
                         e->gen_hist_len = 0;
-                        if (pre_turn_pos + (uint32_t)rnt + (uint32_t)d->cfg.max_tokens >= e->model.header.max_seq_len) {
+                        if (pre_turn_pos + (uint32_t)rnt + (uint32_t)d->cfg.max_tokens >= e->kv_cap) {
                             engine_reset_to_prefix(e);
                         }
-                        int max_fit = (int)(e->model.header.max_seq_len - e->cur_pos);
+                        int max_fit = (int)(e->kv_cap - e->cur_pos);
                         if (rnt > max_fit) rnt = max_fit;
                         if (rnt > 0) {
                             for (int i = 0; i < rnt; i++) itok_buf[i] = (int)aux_buf[i];
@@ -1833,7 +1833,7 @@ static void *gen_thread_entry(void *arg) {
             /* For Qwen3/Qwen3.5 tool calls, feed <|im_end|>\n after </tool_call> before tool_response turn. */
             if (is_qwen_family) {
                 pool_begin_burst(&e->pool);
-                if (stop_id != h->im_end_id && e->cur_pos < h->max_seq_len) {
+                if (stop_id != h->im_end_id && e->cur_pos < e->kv_cap) {
                     if (engine_forward_token(e, h->im_end_id, e->cur_pos, 0, NULL, NULL, NULL) == 0) {
                         e->cur_pos++;
                     }
@@ -1844,7 +1844,7 @@ static void *gen_thread_entry(void *arg) {
 
             /* Prefill tool response */
             int rnt = tok_encode(&e->tok, tool_resp, strlen(tool_resp), tok_buf, 1024);
-            if (rnt <= 0 || e->cur_pos + (uint32_t)rnt + 8u >= e->model.header.max_seq_len) break;
+            if (rnt <= 0 || e->cur_pos + (uint32_t)rnt + 8u >= e->kv_cap) break;
             double rp0 = now_mono_ms_d();
             for (int i = 0; i < rnt; i++) itok_buf[i] = (int)tok_buf[i];
             if (engine_forward_tokens(e, itok_buf, rnt, 1) != 0) break;
@@ -1975,7 +1975,7 @@ static int format_status_json_locked(
         d->active_hash[0] ? "true" : "false",
         h->model_name, bsct_arch_name(h->arch_type), bsct_kv_quant_name(h->kv_quant), h->vocab_size, h->num_layers,
         bsct_quant_name(h->body_quant), bsct_quant_name(h->lm_head_quant),
-        d->engine->prefix_len, h->max_seq_len,
+        d->engine->prefix_len, d->engine->kv_cap ? d->engine->kv_cap : h->max_seq_len,
         d->cpu_c, d->soc_c, d->ram_free_mib, d->ram_total_mib
     );
     if (n < 0 || (size_t)n >= cap) return -1;
@@ -2290,7 +2290,7 @@ static int handle_http_request(daemon_state_t *d, int fd, const char *raw, sse_c
             count_spectators_locked(d, now_ms),
             h->model_name, bsct_arch_name(h->arch_type), bsct_kv_quant_name(h->kv_quant), h->vocab_size, h->num_layers,
             bsct_quant_name(h->body_quant), bsct_quant_name(h->lm_head_quant),
-            d->engine->prefix_len, h->max_seq_len,
+            d->engine->prefix_len, d->engine->kv_cap ? d->engine->kv_cap : h->max_seq_len,
             d->cpu_c, d->soc_c, d->ram_free_mib, d->ram_total_mib,
             is_active ? "true" : "false",
             qpos > 0 ? "true" : "false",

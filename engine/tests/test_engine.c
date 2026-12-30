@@ -3879,6 +3879,76 @@ static void test_fsm_peek_forced_and_sample(const char *tmp_gemma, const char *t
     printf("PASS: test_fsm_peek_forced_and_sample (XML, JSON, Gemma, cap, engine_sample_forced_token)\n");
 }
 
+static void test_arena_diet_max_seq_and_disk_snap(const char *tmp_q35) {
+    const char *snap_path = "/tmp/biscuit-unit-snap.bin";
+    unlink(snap_path);
+
+    biscuit_engine_t er, ed;
+    char err[256];
+    biscuit_engine_opts_t opts_ram = {
+        .num_threads = 2,
+        .prefix_cap = 64,
+        .max_seq_cap = 0,
+        .mtp_draft = -1,
+        .prefix_snap_path = NULL
+    };
+    biscuit_engine_opts_t opts_disk = {
+        .num_threads = 2,
+        .prefix_cap = 64,
+        .max_seq_cap = 1024,
+        .mtp_draft = 0,
+        .prefix_snap_path = snap_path
+    };
+    assert(engine_init_ex(&er, tmp_q35, &opts_ram, err, sizeof(err)) == 0);
+    assert(engine_init_ex(&ed, tmp_q35, &opts_disk, err, sizeof(err)) == 0);
+    assert(er.kv_cap == er.model.header.max_seq_len);
+    assert(ed.kv_cap == 1024u);
+    assert(ed.prefix_snap_on_disk == 1);
+    assert(ed.arena_bytes < er.arena_bytes);
+
+    /* Reject forward past clamped kv_cap */
+    assert(engine_forward_token(&ed, 1u, 1024u, 0, NULL, NULL, NULL) == -1);
+    assert(engine_forward_token(&ed, 1u, 1023u, 0, NULL, NULL, NULL) == 0);
+
+    /* Pin prefix, pollute KV & DeltaNet state, reset via disk snap, assert bit-exact logits */
+    uint32_t pin[10] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
+    uint32_t junk[4] = { 11, 12, 13, 14 };
+    uint32_t tail[5] = { 15, 16, 17, 18, 19 };
+    assert(engine_pin_prefix(&er, pin, 10) == 0);
+    assert(engine_pin_prefix(&ed, pin, 10) == 0);
+    assert(access(snap_path, R_OK) == 0);
+
+    assert(engine_prefill(&er, junk, 4, 0) == 0);
+    assert(engine_prefill(&ed, junk, 4, 0) == 0);
+    engine_reset_to_prefix(&er);
+    engine_reset_to_prefix(&ed);
+    assert(er.cur_pos == 10u && ed.cur_pos == 10u);
+
+    assert(engine_prefill(&er, tail, 5, 1) == 0);
+    assert(engine_prefill(&ed, tail, 5, 1) == 0);
+    uint32_t V = er.model.header.vocab_size;
+    float max_diff = 0.0f;
+    for (uint32_t v = 0; v < V; v++) {
+        float d = fabsf(er.logits[v] - ed.logits[v]);
+        if (d > max_diff) max_diff = d;
+    }
+    assert(max_diff == 0.0f);
+
+    /* Second reset from disk snap must also be bit-exact */
+    assert(engine_prefill(&ed, junk, 4, 0) == 0);
+    engine_reset_to_prefix(&ed);
+    assert(engine_prefill(&ed, tail, 5, 1) == 0);
+    for (uint32_t v = 0; v < V; v++) {
+        assert(er.logits[v] == ed.logits[v]);
+    }
+
+    size_t saved = er.arena_bytes - ed.arena_bytes;
+    engine_free(&er);
+    engine_free(&ed);
+    unlink(snap_path);
+    printf("PASS: test_arena_diet_max_seq_and_disk_snap (saved=%zu bytes, max_diff=0.0)\n", saved);
+}
+
 int main(void) {
     const char *tmp = "/tmp/biscuit-unit-test.bsct";
     const char *tmp_q3 = "/tmp/biscuit-unit-test-qwen3.bsct";
@@ -3906,6 +3976,7 @@ int main(void) {
     test_phase2c_qwen35_prefix_and_micro_think();
     test_delta_chunk_and_colblock_parity();
     test_fsm_peek_forced_and_sample(tmp, tmp_q3, tmp_q35);
+    test_arena_diet_max_seq_and_disk_snap(tmp_q35);
     test_mixed_q8_and_kv2048(tmp_mix);
     test_batched_prefill_and_q8_kv_parity(tmp_q3, tmp_mix);
     test_daemon_turnstile(tmp);

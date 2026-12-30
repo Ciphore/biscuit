@@ -334,7 +334,9 @@ int tool_translate(
 
 /* Fast-path utility/API router for daemon.c (Stage 2C).
  * Handles unit conversions, live crypto spot prices, live FX conversions,
- * and explicit translation prompts. Returns 1 on match with outputs filled, 0 otherwise. */
+ * release-date queries, and explicit translation prompts.
+ * Returns 1 on match with outputs filled, 0 otherwise. */
+int tool_is_release_date_fast_path(const char *query, int today_y);
 int tool_try_fast_path(
     const char *prompt,
     char *out_tool_name,

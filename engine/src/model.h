@@ -43,6 +43,14 @@ typedef struct {
 } biscuit_gen_cfg_t;
 
 typedef struct {
+    int         num_threads;
+    uint32_t    prefix_cap;       /* 0 = auto (512 Gemma3, 384 Qwen3/3.5) */
+    uint32_t    max_seq_cap;      /* 0 = h->max_seq_len; else clamp runtime kv_cap */
+    int         mtp_draft;        /* -1 = model default (3 if v4 MTP-1), 0 = off, 1..3 */
+    const char *prefix_snap_path; /* NULL/empty = in-RAM snap; else spill prefix snap to disk */
+} biscuit_engine_opts_t;
+
+typedef struct {
     bsct_model_t  model;
     tokenizer_t   tok;
     biscuit_fsm_t fsm;
@@ -63,7 +71,11 @@ typedef struct {
     block_q8_0_t *v_snap_q8[BSCT_MAX_LAYERS];
     uint32_t      layer_cap[BSCT_MAX_LAYERS];
     uint32_t      snap_cap[BSCT_MAX_LAYERS];
+    uint32_t      kv_cap;
     uint32_t      prefix_cap;
+    int           prefix_snap_on_disk;
+    int           prefix_snap_fd;
+    char          prefix_snap_path[512];
 
     /* BSCT v3 Qwen3.5 Gated DeltaNet live state (FP32 or FP16) + FP16 prefix snapshot */
     void         *dn_state[BSCT_MAX_LAYERS];
@@ -162,6 +174,7 @@ typedef struct {
     size_t   bytes_per_token;
 
     /* Native MTP-1 speculative decoding state & telemetry */
+    int      mtp_alloc_k;
     int      mtp_draft_k;
     int      mtp_sync_enabled;
     int      mtp_has_h_prev;
@@ -175,6 +188,7 @@ typedef struct {
 } biscuit_engine_t;
 
 int  engine_init(biscuit_engine_t *e, const char *model_path, int num_threads, uint32_t prefix_cap, char *err_buf, size_t err_cap);
+int  engine_init_ex(biscuit_engine_t *e, const char *model_path, const biscuit_engine_opts_t *opts, char *err_buf, size_t err_cap);
 void engine_free(biscuit_engine_t *e);
 
 /* Open/close Linux PMUv3 hardware counters on the calling thread. */

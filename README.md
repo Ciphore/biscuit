@@ -7,17 +7,17 @@ Not a static demo proxied through a real server. The puck itself terminates the 
 | | Headline Result |
 |---|---|
 | **Live Site** | [https://biscuit.ciphore.com/](https://biscuit.ciphore.com/) · AI demo: [https://biscuit.ciphore.com/ai](https://biscuit.ciphore.com/ai) |
-| **Model Weights** | [huggingface.co/Ciphore/biscuit-qwen35-532m](https://huggingface.co/Ciphore/biscuit-qwen35-532m) (`v3` `288.3 MiB` `Q4_0_TILE` BSCT v3, Apache-2.0) · [v2.1 `Qwen3-474M`](https://huggingface.co/Ciphore/biscuit-qwen3-474m) |
+| **Model Weights** | [huggingface.co/Ciphore/biscuit-qwen35-532m](https://huggingface.co/Ciphore/biscuit-qwen35-532m) (`v5 Gigabrain` `299.31 MiB` `W4A5 + MTP-1`, Apache-2.0) · companion `biscuit-facts.bfix` (`14.29 MiB`) · [v2.1 `Qwen3-474M`](https://huggingface.co/Ciphore/biscuit-qwen3-474m) |
 | **Blood v4.1 (18-run shootout)** | **`5,842 req/s`** peak (`5,669 avg`), `0.042 ms` CPU/req, `3.3 MiB` RSS, `0` errors |
 | **Blood v4.3 (Full-LTO + PGO)** | **`39.1 µs`** CPU/req, **`27.9k`** cyc/req, `3.58 MiB` RSS, **`7,176 req/s`** `cubic` peak |
-| **Biscuit AI v3 (`Qwen3.5-532M` live)** | **18 DeltaNet + 6 GQA**, **`2,048` ctx** (`9.3×` smaller KV/tok), **`315/468 MiB` free**, **`77/100`** (`93.3%` Live, `100%` Tx/Util) |
+| **Biscuit AI v5 Gigabrain (live)** | **Qwen3.5-532M `W4A5` + Native `MTP-1`**, **`10.03 tok/s`** (`2.00` tok/verify live / `2.83` 9B-guided), **`15/15` (`100%`) NoHall**, **`321 MiB` free**, **`124,428`-key eMMC Flash** |
 
 ### 3-Command Local Quickstart (`biscuit-llm`)
 
 ```bash
 make -C engine native && make -C engine test
-hf download Ciphore/biscuit-qwen35-532m biscuit-qwen35-532m-v3-q4_0-fp16dn.bsct --local-dir .
-./engine/build/biscuit-llm --model biscuit-qwen35-532m-v3-q4_0-fp16dn.bsct --system-prefix --prompt "Make the ring cyan aurora"
+hf download Ciphore/biscuit-qwen35-532m biscuit-qwen35-532m-v5-gigabrain-q4_0-fp16dn-mtp1.bsct biscuit-facts.bfix --local-dir .
+./engine/build/biscuit-llm --model biscuit-qwen35-532m-v5-gigabrain-q4_0-fp16dn-mtp1.bsct --flash-index biscuit-facts.bfix --system-prefix --max-seq 1024 --mtp-draft 1 --prompt "Make the ring cyan aurora"
 ```
 
 ---
@@ -169,9 +169,36 @@ Follow-up engineering on top of the 18-run shootout and v4.2 SSE reactor pushed 
 
 ---
 
-## Biscuit AI v3 — Hybrid `Qwen3.5-532M` (Gated DeltaNet + GQA, `2,048` ctx) ([`/ai`](https://biscuit.ciphore.com/ai))
+## Biscuit AI v5 Gigabrain — `Qwen3.5-532M` (`W4A5` + Native `MTP-1` + `BFIX v1` eMMC Flash) ([`/ai`](https://biscuit.ciphore.com/ai))
 
-Live at **[https://biscuit.ciphore.com/ai](https://biscuit.ciphore.com/ai)**: **Biscuit v3** upgrades the puck from `Qwen3-474M` (`768` ctx) to a vocab-pruned **`Qwen/Qwen3.5-0.8B` text-only hybrid backbone** (`248,320 → 32,768` w/ `4,096` multilingual tokens, `531.67M` params, Apache-2.0) exported as **`biscuit-qwen35-532m-v3-q4_0-fp16dn.bsct`** (`288.3 MiB`, `Q4_0_TILE`, FP16 DeltaNet state, BSCT v3).
+Live at **[https://biscuit.ciphore.com/ai](https://biscuit.ciphore.com/ai)**: **Biscuit v5 Gigabrain** distills `Qwen/Qwen3.5-9B` into our exact-vocab pruned **`Qwen3.5-532M`** hybrid backbone (`32,768` vocab w/ `4,096` multilingual + **`197` rescued geo tokens**), exported as **`biscuit-qwen35-532m-v5-gigabrain-q4_0-fp16dn-mtp1.bsct`** (`299.31 MiB`, `Q4_0_TILE` + FP16 DeltaNet state + native `MTP-1` draft head, Apache-2.0) paired with the zero-RAM **`biscuit-facts.bfix`** eMMC Flash Encyclopedia (`14.29 MiB`).
+
+- **Breaking the `512 MiB` thrashing cliff:** A **`−21.65 MiB` zero-loss arena diet** (disk-spilled `BSPS` prefix snapshot + `--max-seq 1024`) plus register-resident **`VMLAL` `B=2` kernel (`−13.2%`)** dropped warm major page faults **`544,501 → 0`**, unlocking lossless native **`MTP-1`** live (**`10.03 tok/s`**, **`2.00` tok/verify**, **`321 MiB` free RAM**).
+- **`BFIX v1` eMMC Flash Encyclopedia + overlapped live tools:** Zero-RAM (`64 B` struct) C11 LZ4 index storing **`124,428` keys / `14.29 MiB`** directly off eMMC (**`1.1–2.9 ms`** offline lookups, `flash_emmc` citation badge), alongside zero-key overlapped live tools (Wikidata, Wikipedia, Yahoo Finance, Open-Meteo/AQI, NPR/BBC/Ars RSS, Nager.Date).
+- **Training & Metacognitive R-Tuning:** `v4` `W4A5` QAT climbed `22% → 85% → 87%` (`S3` GRPO rejected at `86%`). Stage `5.0` R-Tuning probed **`3,000`** prompts (`658` known / `21.9%`, `1,200` relabeled to `web_search`). `S5_1a_9B_LogitDistill_W4A5` won selection at **`85.0%`** with **`15/15` (`100%`) `NoHall15`** and **`2.83` tok/verify** `9B`-guided `MTP-1` acceptance @ `T=0.25` (`2.75` @ `T=0.00`).
+
+| Model / Stage | Overall | Live15 | Gen13 | Code12 | Math15 | NoHall15 | CS10 | Tx10 | Util10 | MTP-1 (3-step) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `v4 S0_Pruned_Base` | 22.0% | 33.3% | 23.1% | 25.0% | 6.7% | 33.3% | 10.0% | 40.0% | 0.0% | — |
+| `v4 S1_SFT_BF16_KL` | 85.0% | 100.0% | 53.8% | 75.0% | 86.7% | 93.3% | 70.0% | 100.0% | 100.0% | — |
+| `v4 S2_QAT_W4A5` (v4 peak) | **87.0%** | **100.0%** | 53.8% | **83.3%** | **86.7%** | 93.3% | **80.0%** | **100.0%** | **100.0%** | `2.71×` (`T=0.25`) |
+| `v4 S3_GRPO_Anchored` (rej) | 86.0% | 100.0% | 53.8% | 75.0% | 86.7% | 100.0% | 70.0% | 100.0% | 100.0% | — |
+| **`v5 S5_1a_9B_LogitDistill_W4A5`** (live) | **85.0%** | 93.3% | **61.5%** | 58.3% | **86.7%** | **100.0% (15/15)** | **80.0%** | **100.0%** | **100.0%** | **`2.83×` (`T=0.25`)** |
+| `v5 S5_1b_9B_OnPolicyGKD` (rej) | 71.0% | 93.3% | 38.5% | 41.7% | 73.3% | 93.3% | 30.0% | 100.0% | 90.0% | — |
+| `v5 S5_2_GRPO_W4A5` (rej) | 81.0% | 93.3% | 46.2% | 50.0% | 86.7% | 100.0% | 70.0% | 100.0% | 100.0% | — |
+| `v5 S5_4_Final_W4A5 / W4A8_FSM` | 83.0% | 93.3% | 53.8% | 58.3% | 86.7% | 100.0% | 70.0% | 100.0% | 100.0% | — |
+
+| Echo Dot Live Comparison | Artifact | Ctx | Warm Maj Faults | Free RAM | Throughput / Note |
+|---|---|---:|---:|---:|---|
+| **`v5 Gigabrain` (`W4A5 + MTP-1`, live)** | **`299.31 MiB`** | `1,024` | **`0`** (from `544,501`) | **`321 MiB`** | **`10.03 tok/s` · `2.00` tok/verify · `BFIX v1` `1.1–2.9 ms`** |
+| `v3 Qwen3.5-532M` (prior) | `288.3 MiB` | `2,048` | `0` | `315 MiB` | `77/100` · `−3.1%` ctx drop · `9.3×` KV win |
+| `v2.1 Qwen3-474M headq8` (prior) | `271.17 MiB` | `768` | `0` | `284–296 MiB` | `8.59 tok/s` avg · `28L` GQA |
+
+---
+
+## Biscuit AI v3 (Prior) — Hybrid `Qwen3.5-532M` (Gated DeltaNet + GQA, `2,048` ctx)
+
+Prior live milestone: vocab-pruned **`Qwen/Qwen3.5-0.8B` text-only hybrid backbone** (`248,320 → 32,768` w/ `4,096` multilingual tokens, `531.67M` params, Apache-2.0) exported as **`biscuit-qwen35-532m-v3-q4_0-fp16dn.bsct`** (`288.3 MiB`, `Q4_0_TILE`, FP16 DeltaNet state, BSCT v3).
 
 - **Architecture & memory win:** **18 Gated DeltaNet** (O(1) FP16 recurrent state) + **6 Gated GQA** layers (`nkv=2, hd=256`, **`9.3×` smaller KV/tok**) → **`2,048`-token context** (`2.67×` over `v2.1`'s `768`) while *increasing* free RAM (**`315 / 468 MiB` `MemAvailable`**, `329 MiB` `VmRSS`, `0` eMMC thrash) and flattening high-context decode drop from **`−24.6%` to `−3.1%`**.
 - **Runtime:** Pure C11 ARMv8.0-A NEON (`0` LSE / `0` DOT / `0` FP16-ALU) with **`M=8` batched prefill**, **`int8×int8` Q8 attention**, `305`-tok midnight auto-pinned UTC date prefix, and **7 native XML tools** (`web_search`, `translate`, `calculate`, `set_ring_light`, `get_device_telemetry`, `get_weather`, `get_time`) backed by a zero-key live stack: Wikidata (CEO/founder/capital/pop), Grokipedia + Wikipedia + DuckDuckGo, Coinbase spot crypto, Open ER-API FX, ESPN live scoreboards, Hacker News front page, Open-Meteo weather + Haversine distances, Free Dictionary + Urban Dictionary slang, MyMemory 23-language translation, and 0 ms C unit conversion.
@@ -426,7 +453,7 @@ research/shootout-20261229/    Earlier 15-run v1 shootout baseline archive
 make -C engine native && make -C engine test   # native build + C/parity tests
 make -C engine aarch64                        # static Cortex-A53 musl build + 0 LSE/DOT/FP16-ALU check
 ```
-*(Weights: [Ciphore/biscuit-qwen35-532m](https://huggingface.co/Ciphore/biscuit-qwen35-532m) — live `v3` `biscuit-qwen35-532m-v3-q4_0-fp16dn.bsct`; prior [Ciphore/biscuit-qwen3-474m](https://huggingface.co/Ciphore/biscuit-qwen3-474m) — `v2_1-headq8`, `v2_1-q4_0`, plus v2 & v1 116M archives.)*
+*(Weights: [Ciphore/biscuit-qwen35-532m](https://huggingface.co/Ciphore/biscuit-qwen35-532m) — live `v5 Gigabrain` `biscuit-qwen35-532m-v5-gigabrain-q4_0-fp16dn-mtp1.bsct` + `biscuit-facts.bfix`, prior `v3`; archived [Ciphore/biscuit-qwen3-474m](https://huggingface.co/Ciphore/biscuit-qwen3-474m) — `v2_1-headq8`, `v2_1-q4_0`, plus v2 & v1 116M.)*
 
 **Clean-room Blood v4.3 (`blood-biscuit/`):**
 ```bash

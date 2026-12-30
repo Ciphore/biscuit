@@ -493,7 +493,7 @@ int main(int argc, char **argv) {
 """
     src_path = out_bin.with_suffix(".c")
     src_path.write_text(c_src, encoding="utf-8")
-    srcs = ["bsct.c", "tokenizer.c", "kernels.c", "fsm.c", "model.c", "tools.c", "daemon.c"]
+    srcs = ["bsct.c", "tokenizer.c", "kernels.c", "fsm.c", "model.c", "flash_index.c", "tools.c", "daemon.c"]
     cmd = [
         os.environ.get("CC", "cc"),
         "-O3", "-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread",
