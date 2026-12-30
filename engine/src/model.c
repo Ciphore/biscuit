@@ -183,12 +183,72 @@ static size_t layout_arena(biscuit_engine_t *e, uint8_t *base) {
     e->l8       = (lut8_t *)arena_bump(base, &off, (size_t)(max_k / 4u) * sizeof(lut8_t));
     e->bsum     = (int32_t *)arena_bump(base, &off, (size_t)(max_k / 32u) * sizeof(int32_t));
 
+    e->xq_b     = (act_q8_0_t *)arena_bump(base, &off, (size_t)BISCUIT_TMAC_B * (size_t)(max_k / 32u) * sizeof(act_q8_0_t));
+    e->l8_b     = (lut8_t *)arena_bump(base, &off, (size_t)BISCUIT_TMAC_B * (size_t)(max_k / 4u) * sizeof(lut8_t));
+    e->bsum_b   = (int32_t *)arena_bump(base, &off, (size_t)BISCUIT_TMAC_B * (size_t)(max_k / 32u) * sizeof(int32_t));
+
     e->xb         = (float *)arena_bump(base, &off, (size_t)BISCUIT_PREFILL_BATCH * (size_t)H * sizeof(float));
     e->hb         = (float *)arena_bump(base, &off, (size_t)BISCUIT_PREFILL_BATCH * (size_t)H * sizeof(float));
     e->qkv_gu_b   = (float *)arena_bump(base, &off, (size_t)BISCUIT_PREFILL_BATCH * (size_t)qkv_gu_dim * sizeof(float));
     e->attn_out_b = (float *)arena_bump(base, &off, (size_t)BISCUIT_PREFILL_BATCH * (size_t)q_dim * sizeof(float));
     e->xt_buf     = (int8_t *)arena_bump(base, &off, (size_t)BISCUIT_PREFILL_BATCH * (size_t)max_k);
     e->xd_buf     = (float *)arena_bump(base, &off, (size_t)BISCUIT_PREFILL_BATCH * (size_t)(max_k / 32u) * sizeof(float));
+
+    e->mtp_k_cache = NULL; e->mtp_v_cache = NULL; e->mtp_k_snap = NULL; e->mtp_v_snap = NULL;
+    e->mtp_k_cache_q8 = NULL; e->mtp_v_cache_q8 = NULL; e->mtp_k_snap_q8 = NULL; e->mtp_v_snap_q8 = NULL;
+    e->mtp_cat = NULL; e->mtp_h_prev = NULL; e->mtp_h_snap = NULL; e->mtp_h_chunk = NULL; e->mtp_h_draft = NULL;
+    e->verify_logits = NULL; e->draft_probs = NULL; e->target_probs = NULL; e->spec_hist = NULL;
+    for (uint32_t l = 0; l < L; l++) {
+        e->dn_spec_snap[l] = NULL;
+        e->dn_conv_spec_snap[l] = NULL;
+        e->dn_replay_conv_in[l] = NULL;
+        e->dn_replay_decay[l] = NULL;
+        e->dn_replay_beta[l] = NULL;
+    }
+    if (e->model.has_mtp1) {
+        uint32_t mcap = h->max_seq_len;
+        uint32_t mscap = (e->prefix_cap < mcap) ? e->prefix_cap : mcap;
+        if (h->kv_quant == BSCT_KV_Q8_0) {
+            size_t kv_blocks = (size_t)(kv_dim / 32u);
+            e->mtp_k_cache_q8 = (block_q8_0_t *)arena_bump(base, &off, (size_t)mcap * kv_blocks * sizeof(block_q8_0_t));
+            e->mtp_v_cache_q8 = (block_q8_0_t *)arena_bump(base, &off, (size_t)mcap * kv_blocks * sizeof(block_q8_0_t));
+            if (mscap > 0) {
+                e->mtp_k_snap_q8 = (block_q8_0_t *)arena_bump(base, &off, (size_t)mscap * kv_blocks * sizeof(block_q8_0_t));
+                e->mtp_v_snap_q8 = (block_q8_0_t *)arena_bump(base, &off, (size_t)mscap * kv_blocks * sizeof(block_q8_0_t));
+            }
+        } else {
+            e->mtp_k_cache = (uint16_t *)arena_bump(base, &off, (size_t)mcap * kv_dim * sizeof(uint16_t));
+            e->mtp_v_cache = (uint16_t *)arena_bump(base, &off, (size_t)mcap * kv_dim * sizeof(uint16_t));
+            if (mscap > 0) {
+                e->mtp_k_snap = (uint16_t *)arena_bump(base, &off, (size_t)mscap * kv_dim * sizeof(uint16_t));
+                e->mtp_v_snap = (uint16_t *)arena_bump(base, &off, (size_t)mscap * kv_dim * sizeof(uint16_t));
+            }
+        }
+        e->mtp_cat       = (float *)arena_bump(base, &off, (size_t)2u * H * sizeof(float));
+        e->mtp_h_prev    = (float *)arena_bump(base, &off, (size_t)H * sizeof(float));
+        e->mtp_h_snap    = (float *)arena_bump(base, &off, (size_t)H * sizeof(float));
+        e->mtp_h_chunk   = (float *)arena_bump(base, &off, (size_t)BISCUIT_PREFILL_BATCH * (size_t)H * sizeof(float));
+        e->mtp_h_draft   = (float *)arena_bump(base, &off, (size_t)H * sizeof(float));
+        e->verify_logits = (float *)arena_bump(base, &off, (size_t)BISCUIT_SPEC_MAX_B * (size_t)V * sizeof(float));
+        e->draft_probs   = (float *)arena_bump(base, &off, (size_t)(BISCUIT_SPEC_MAX_B - 1) * (size_t)V * sizeof(float));
+        e->target_probs  = (float *)arena_bump(base, &off, (size_t)V * sizeof(float));
+        e->spec_hist     = (uint32_t *)arena_bump(base, &off, (size_t)mcap * sizeof(uint32_t));
+
+        for (uint32_t l = 0; l < L; l++) {
+            if (is_qwen3_5 && !e->model.layers[l].is_full_attn) {
+                size_t dn_elems = (size_t)lin_nvh * (size_t)lin_kd * (size_t)lin_vd;
+                size_t dn_live_b = dn_elems * (dn_fp16 ? sizeof(uint16_t) : sizeof(float));
+                e->dn_spec_snap[l] = arena_bump(base, &off, dn_live_b);
+                if (conv_st_len > 0) {
+                    size_t conv_elems = (size_t)conv_dim * (size_t)conv_st_len;
+                    e->dn_conv_spec_snap[l] = (float *)arena_bump(base, &off, conv_elems * sizeof(float));
+                }
+                e->dn_replay_conv_in[l] = (float *)arena_bump(base, &off, (size_t)BISCUIT_SPEC_MAX_B * (size_t)conv_dim * sizeof(float));
+                e->dn_replay_decay[l]   = (float *)arena_bump(base, &off, (size_t)BISCUIT_SPEC_MAX_B * (size_t)lin_nvh * sizeof(float));
+                e->dn_replay_beta[l]    = (float *)arena_bump(base, &off, (size_t)BISCUIT_SPEC_MAX_B * (size_t)lin_nvh * sizeof(float));
+            }
+        }
+    }
 
     if (is_qwen3_5) {
         e->q_tmp       = (float *)arena_bump(base, &off, (size_t)q_dim * sizeof(float));
@@ -306,6 +366,8 @@ int engine_init(biscuit_engine_t *e, const char *model_path, int num_threads, ui
     e->prefix_cap = prefix_cap;
     e->act_mode = (int)h->act_quant_default;
     e->bytes_per_token = e->model.body_bytes + e->model.lm_head_bytes;
+    e->mtp_draft_k = e->model.has_mtp1 ? (BISCUIT_SPEC_MAX_B - 1) : 0;
+    e->mtp_sync_enabled = e->model.has_mtp1 ? 1 : 0;
 
     size_t needed = layout_arena(e, NULL);
     void *ptr = NULL;
@@ -355,6 +417,10 @@ void engine_free(biscuit_engine_t *e) {
 void engine_reset(biscuit_engine_t *e) {
     e->cur_pos = 0;
     e->gen_hist_len = 0;
+    e->mtp_has_h_prev = 0;
+    e->mtp_synced_pos = 0;
+    e->mtp_turn_verify_steps = 0;
+    e->mtp_turn_accepted_tokens = 0;
     if (e->model.header.arch_type == BSCT_ARCH_QWEN3_5) {
         const bsct_header_t *h = &e->model.header;
         int dn_fp16 = (h->q35_flags & BSCT_Q35_FLAG_DN_STATE_FP16) != 0u;
@@ -429,6 +495,117 @@ static inline void prepare_act(biscuit_engine_t *e, const float *src, int K, int
     } else {
         quant_act_q8(src, e->xq, K);
     }
+}
+
+int engine_mtp_draft_step(
+    biscuit_engine_t *e,
+    const float *h_in,
+    uint32_t tok_in,
+    uint32_t pos,
+    int compute_logits,
+    float *out_h_next
+) {
+    if (!e || !h_in || !e->model.has_mtp1) return -1;
+    const bsct_header_t *h = &e->model.header;
+    if (pos == 0 || pos > h->max_seq_len) return -1;
+
+    uint32_t H = h->hidden_size;
+    uint32_t FF = h->intermediate_size;
+    uint32_t q_dim = h->num_heads * h->head_dim;
+    uint32_t kv_dim = h->num_kv_heads * h->head_dim;
+    uint32_t qkv_out_dim = 2u * q_dim + 2u * kv_dim;
+    uint32_t rot_dim = (h->rotary_dim > 0) ? h->rotary_dim : h->head_dim;
+    uint32_t half_rot = rot_dim / 2u;
+    float eps = h->rms_norm_eps;
+    float attn_scale = 1.0f / sqrtf(h->query_pre_attn_scalar);
+
+    const bsct_layer_t *ml = &e->model.mtp_layer;
+    int fc_k  = pick_body_kernel(h->body_quant, e->act_mode);
+    int qkv_k = pick_body_kernel(ml->qkv_quant ? ml->qkv_quant : h->body_quant, e->act_mode);
+    int o_k   = pick_body_kernel(ml->o_quant ? ml->o_quant : h->body_quant, e->act_mode);
+    int gu_k  = pick_body_kernel(ml->gate_up_quant ? ml->gate_up_quant : h->body_quant, e->act_mode);
+    int dn_k  = pick_body_kernel(ml->down_quant ? ml->down_quant : h->body_quant, e->act_mode);
+    int hk    = pick_head_kernel(h->lm_head_quant, e->act_mode);
+
+    /* 1. Norm shifted token embedding + backbone hidden state, concat [e_n, h_n], project fc */
+    bsct_dequant_embed_row(&e->model, tok_in, e->x);
+    vec_rms_norm(e->mtp_cat, e->x, e->model.mtp_pre_fc_norm_emb, (int)H, eps);
+    vec_rms_norm(e->mtp_cat + H, h_in, e->model.mtp_pre_fc_norm_hid, (int)H, eps);
+    prepare_act(e, e->mtp_cat, (int)(2u * H), fc_k);
+    pool_dispatch(&e->pool, fc_k, e->model.mtp_fc, e->xq, e->l16, e->l8, e->bsum, e->x, (int)H, (int)(2u * H));
+
+    /* 2. Single Qwen3.5 Gated GQA full-attention decoder layer */
+    vec_rms_norm(e->h, e->x, ml->input_layernorm, (int)H, eps);
+    prepare_act(e, e->h, (int)H, qkv_k);
+    pool_dispatch(&e->pool, qkv_k, ml->qkv_proj, e->xq, e->l16, e->l8, e->bsum, e->qkv, (int)qkv_out_dim, (int)H);
+
+    deinterleave_q_gate(e->q_tmp, e->attn_gate_b, e->qkv, h->num_heads, h->head_dim);
+    float *q = e->q_tmp;
+    float *k = e->qkv + 2u * q_dim;
+    float *v = k + kv_dim;
+
+    for (uint32_t qh = 0; qh < h->num_heads; qh++) {
+        float *qptr = q + (size_t)qh * h->head_dim;
+        vec_rms_norm(qptr, qptr, ml->q_norm, (int)h->head_dim, eps);
+    }
+    for (uint32_t kh = 0; kh < h->num_kv_heads; kh++) {
+        float *kptr = k + (size_t)kh * h->head_dim;
+        vec_rms_norm(kptr, kptr, ml->k_norm, (int)h->head_dim, eps);
+    }
+
+    vec_rope_precompute(e->rope_inv_global, (int)half_rot, (int)pos, e->rope_cos_global, e->rope_sin_global);
+    vec_rope_apply_partial(q, (int)h->num_heads,    (int)h->head_dim, (int)rot_dim, e->rope_cos_global, e->rope_sin_global);
+    vec_rope_apply_partial(k, (int)h->num_kv_heads, (int)h->head_dim, (int)rot_dim, e->rope_cos_global, e->rope_sin_global);
+
+    /* Cache slot 0 stores (h_0, tok_1) at rope_pos=1 so attn_pos=pos-1 spans [0..pos-1] cleanly. */
+    uint32_t cap = h->max_seq_len;
+    uint32_t attn_pos = pos - 1u;
+    uint32_t slot = attn_pos % cap;
+    if (h->kv_quant == BSCT_KV_Q8_0) {
+        size_t kv_blocks = (size_t)(kv_dim / 32u);
+        kv_quantize_q8_0(e->mtp_k_cache_q8 + (size_t)slot * kv_blocks, k, (int)kv_dim);
+        kv_quantize_q8_0(e->mtp_v_cache_q8 + (size_t)slot * kv_blocks, v, (int)kv_dim);
+        pool_dispatch_attn_q8(
+            &e->pool, e->attn_out, q, e->mtp_k_cache_q8, e->mtp_v_cache_q8,
+            (int)h->num_heads, (int)h->num_kv_heads, (int)h->head_dim,
+            (int)attn_pos, (int)cap, (int)cap, attn_scale
+        );
+    } else {
+        vec_store_kv_f16(e->mtp_k_cache + (size_t)slot * kv_dim, k, (int)kv_dim);
+        vec_store_kv_f16(e->mtp_v_cache + (size_t)slot * kv_dim, v, (int)kv_dim);
+        pool_dispatch_attn_f16(
+            &e->pool, e->attn_out, q, e->mtp_k_cache, e->mtp_v_cache,
+            (int)h->num_heads, (int)h->num_kv_heads, (int)h->head_dim,
+            (int)attn_pos, (int)cap, (int)cap, attn_scale
+        );
+    }
+
+    vec_sigmoid_mul(e->attn_out, e->attn_out, e->attn_gate_b, (int)q_dim);
+    prepare_act(e, e->attn_out, (int)q_dim, o_k);
+    pool_dispatch(&e->pool, o_k, ml->o_proj, e->xq, e->l16, e->l8, e->bsum, e->o, (int)H, (int)q_dim);
+    vec_add(e->x, e->o, (int)H);
+
+    /* SwiGLU MLP */
+    vec_rms_norm(e->h, e->x, ml->post_attention_layernorm, (int)H, eps);
+    prepare_act(e, e->h, (int)H, gu_k);
+    pool_dispatch(&e->pool, gu_k, ml->gate_up_proj, e->xq, e->l16, e->l8, e->bsum, e->gate_up, (int)(2u * FF), (int)H);
+    vec_silu_mul(e->ff, e->gate_up, e->gate_up + FF, (int)FF);
+    prepare_act(e, e->ff, (int)FF, dn_k);
+    pool_dispatch(&e->pool, dn_k, ml->down_proj, e->xq, e->l16, e->l8, e->bsum, e->d, (int)H, (int)FF);
+    vec_add(e->x, e->d, (int)H);
+
+    /* 3. Optional mtp.norm + tied lm_head (raw_h stays in e->x for pre-norm chaining) */
+    if (compute_logits || (out_h_next && !e->model.mtp1_pre_norm)) {
+        vec_rms_norm(e->h, e->x, e->model.mtp_norm, (int)H, eps);
+    }
+    if (out_h_next) {
+        memcpy(out_h_next, e->model.mtp1_pre_norm ? e->x : e->h, (size_t)H * sizeof(float));
+    }
+    if (compute_logits) {
+        prepare_act(e, e->h, (int)H, hk);
+        pool_dispatch(&e->pool, hk, e->model.embed_tokens, e->xq, e->l16, e->l8, e->bsum, e->logits, (int)h->vocab_size, (int)H);
+    }
+    return 0;
 }
 
 /* ZERO heap allocations allowed anywhere in this function! */
@@ -615,6 +792,25 @@ int engine_forward_token(
         pool_dispatch(&e->pool, hk, e->model.embed_tokens, e->xq, e->l16, e->l8, e->bsum, e->logits, (int)h->vocab_size, (int)H);
     }
 
+    /* 4. Optional BSCT v4 MTP-1 KV cache sync (skipped when --mtp-draft 0!) */
+    if (e->model.has_mtp1 && e->mtp_sync_enabled) {
+        if (e->model.mtp1_pre_norm) {
+            memcpy(e->mtp_h_draft, e->x, (size_t)H * sizeof(float));
+        } else if (compute_logits) {
+            memcpy(e->mtp_h_draft, e->h, (size_t)H * sizeof(float));
+        } else {
+            vec_rms_norm(e->mtp_h_draft, e->x, e->model.final_norm, (int)H, eps);
+        }
+        if (pos >= 1u && e->mtp_has_h_prev && e->mtp_synced_pos == pos - 1u) {
+            (void)engine_mtp_draft_step(e, e->mtp_h_prev, token_id, pos, 0, NULL);
+            e->mtp_synced_pos = pos;
+        } else if (pos == 0u) {
+            e->mtp_synced_pos = 0u;
+        }
+        memcpy(e->mtp_h_prev, e->mtp_h_draft, (size_t)H * sizeof(float));
+        e->mtp_has_h_prev = 1;
+    }
+
     double dt = mono_ms() - t0;
     uint64_t c1 = read_pmu(e->pmu_cycles_fd);
     uint64_t i1 = read_pmu(e->pmu_instrs_fd);
@@ -637,6 +833,30 @@ static void batch_linear_proj(
     int B
 ) {
     if (quant == BSCT_QUANT_Q4_0_TILE && out_stride == N) {
+        if (e->act_mode == BSCT_ACT_Q5 && B >= 2) {
+            int nb = K / 32;
+            int off = 0;
+            while (off < B) {
+                int chunk = B - off;
+                if (chunk > BISCUIT_TMAC_B) chunk = BISCUIT_TMAC_B;
+                for (int t = 0; t < chunk; t++) {
+                    act_q8_0_t *xt = e->xq_b + (size_t)t * (size_t)nb;
+                    lut8_t *lt = e->l8_b + (size_t)t * (size_t)(nb * 8);
+                    int32_t *bst = e->bsum_b + (size_t)t * (size_t)nb;
+                    quant_act_q5(x_in + (size_t)(off + t) * (size_t)in_stride, xt, K);
+                    build_lut8(xt, lt, bst, nb);
+                }
+                if (chunk == 1) {
+                    pool_dispatch(&e->pool, KERNEL_Q4_TBL_S8, w, e->xq_b, NULL, e->l8_b, e->bsum_b,
+                                  y_out + (size_t)off * (size_t)N, N, K);
+                } else {
+                    pool_dispatch_gemm_q4_tbl_s8(&e->pool, w, e->xq_b, e->l8_b, e->bsum_b,
+                                                 y_out + (size_t)off * (size_t)N, N, K, chunk);
+                }
+                off += chunk;
+            }
+            return;
+        }
         quant_act_batch_transpose(x_in, B, K, in_stride, e->act_mode, e->xt_buf, e->xd_buf);
         pool_dispatch_gemm_q4(&e->pool, w, e->xt_buf, e->xd_buf, y_out, N, K, B);
         return;
@@ -648,12 +868,13 @@ static void batch_linear_proj(
     }
 }
 
-static int engine_forward_chunk(
+static int engine_forward_chunk_internal(
     biscuit_engine_t *e,
     const uint32_t *tokens,
     int B,
     uint32_t base_pos,
-    int compute_last_logits
+    int compute_last_logits,
+    int is_verify
 ) {
     const bsct_header_t *h = &e->model.header;
     uint32_t L = h->num_layers;
@@ -673,6 +894,24 @@ static int engine_forward_chunk(
     uint32_t half_rot = rot_dim / 2u;
     int hk = pick_head_kernel(h->lm_head_quant, e->act_mode);
     float embed_scale = sqrtf((float)H);
+
+    /* Snapshot DeltaNet + conv states before a SpecDec verify chunk for zero-GEMM rollback. */
+    if (is_verify && is_qwen3_5 && e->model.has_mtp1) {
+        size_t dn_elems = (size_t)h->linear_num_v_heads * (size_t)h->linear_key_head_dim * (size_t)h->linear_val_head_dim;
+        size_t dn_live_b = dn_elems * (dn_fp16 ? sizeof(uint16_t) : sizeof(float));
+        uint32_t conv_dim = 2u * h->linear_num_k_heads * h->linear_key_head_dim +
+                            h->linear_num_v_heads * h->linear_val_head_dim;
+        uint32_t conv_st_len = (h->linear_conv_kernel > 1u) ? (h->linear_conv_kernel - 1u) : 0u;
+        size_t conv_bytes = (size_t)conv_dim * (size_t)conv_st_len * sizeof(float);
+        for (uint32_t l = 0; l < L; l++) {
+            if (!e->model.layers[l].is_full_attn) {
+                memcpy(e->dn_spec_snap[l], e->dn_state[l], dn_live_b);
+                if (conv_bytes > 0 && e->dn_conv_state[l] && e->dn_conv_spec_snap[l]) {
+                    memcpy(e->dn_conv_spec_snap[l], e->dn_conv_state[l], conv_bytes);
+                }
+            }
+        }
+    }
 
     /* 1. Embedding lookup + RoPE precompute for all B tokens in chunk */
     for (int t = 0; t < B; t++) {
@@ -722,6 +961,9 @@ static int engine_forward_chunk(
             gemm_f16_matvec(ly->in_proj_a, e->hb, (int)H, e->dn_a_b, (int)nvh, (int)nvh, (int)H, B);
             gemm_f16_matvec(ly->in_proj_b, e->hb, (int)H, e->dn_b_b, (int)nvh, (int)nvh, (int)H, B);
 
+            if (is_verify && e->model.has_mtp1) {
+                memcpy(e->dn_replay_conv_in[l], e->qkv_gu_b, (size_t)B * (size_t)conv_dim * sizeof(float));
+            }
             for (int t = 0; t < B; t++) {
                 vec_causal_conv1d_step(
                     e->dn_conv_out_b + (size_t)t * conv_dim,
@@ -739,6 +981,10 @@ static int engine_forward_chunk(
                     e->dn_beta_b + (size_t)t * nvh,
                     nvh
                 );
+            }
+            if (is_verify && e->model.has_mtp1) {
+                memcpy(e->dn_replay_decay[l], e->dn_decay_b, (size_t)B * (size_t)nvh * sizeof(float));
+                memcpy(e->dn_replay_beta[l],  e->dn_beta_b,  (size_t)B * (size_t)nvh * sizeof(float));
             }
             pool_dispatch_delta_chunk(
                 &e->pool,
@@ -855,7 +1101,28 @@ static int engine_forward_chunk(
         }
     }
 
-    /* 3. Final norm + tied LM head ONLY for the last token when requested */
+    /* 3. Verify logits (all B tokens in one batched lm_head call) OR last-token logits */
+    if (is_verify && e->model.has_mtp1) {
+        if (e->model.mtp1_pre_norm) {
+            memcpy(e->mtp_h_chunk, e->xb, (size_t)B * (size_t)H * sizeof(float));
+            for (int t = 0; t < B; t++) {
+                vec_rms_norm(e->hb + (size_t)t * H, e->xb + (size_t)t * H, e->model.final_norm, (int)H, eps);
+            }
+        } else {
+            for (int t = 0; t < B; t++) {
+                float *dst = e->mtp_h_chunk + (size_t)t * H;
+                vec_rms_norm(dst, e->xb + (size_t)t * H, e->model.final_norm, (int)H, eps);
+            }
+            memcpy(e->hb, e->mtp_h_chunk, (size_t)B * (size_t)H * sizeof(float));
+        }
+        batch_linear_proj(
+            e, h->lm_head_quant, e->model.embed_tokens,
+            e->hb, (int)H, e->verify_logits, (int)h->vocab_size,
+            (int)h->vocab_size, (int)H, B
+        );
+        return 0;
+    }
+
     if (compute_last_logits) {
         const float *xl = e->xb + (size_t)(B - 1) * H;
         memcpy(e->x, xl, (size_t)H * sizeof(float));
@@ -863,7 +1130,108 @@ static int engine_forward_chunk(
         prepare_act(e, e->h, (int)H, hk);
         pool_dispatch(&e->pool, hk, e->model.embed_tokens, e->xq, e->l16, e->l8, e->bsum, e->logits, (int)h->vocab_size, (int)H);
     }
+
+    /* 4. Optional BSCT v4 MTP-1 KV cache sync across prefilled chunk */
+    if (e->model.has_mtp1 && e->mtp_sync_enabled) {
+        if (e->model.mtp1_pre_norm) {
+            memcpy(e->mtp_h_chunk, e->xb, (size_t)B * (size_t)H * sizeof(float));
+        } else {
+            for (int t = 0; t < B; t++) {
+                vec_rms_norm(e->mtp_h_chunk + (size_t)t * H, e->xb + (size_t)t * H, e->model.final_norm, (int)H, eps);
+            }
+        }
+        for (int t = 0; t < B; t++) {
+            uint32_t p = base_pos + (uint32_t)t;
+            if (p >= 1u) {
+                const float *prev_h = (t == 0) ? e->mtp_h_prev : (e->mtp_h_chunk + (size_t)(t - 1) * H);
+                if (t > 0 || (e->mtp_has_h_prev && e->mtp_synced_pos == p - 1u)) {
+                    (void)engine_mtp_draft_step(e, prev_h, tokens[t], p, 0, NULL);
+                    e->mtp_synced_pos = p;
+                }
+            } else {
+                e->mtp_synced_pos = 0u;
+            }
+        }
+        memcpy(e->mtp_h_prev, e->mtp_h_chunk + (size_t)(B - 1) * H, (size_t)H * sizeof(float));
+        e->mtp_has_h_prev = 1;
+    }
     return 0;
+}
+
+static int engine_forward_chunk(
+    biscuit_engine_t *e,
+    const uint32_t *tokens,
+    int B,
+    uint32_t base_pos,
+    int compute_last_logits
+) {
+    return engine_forward_chunk_internal(e, tokens, B, base_pos, compute_last_logits, 0);
+}
+
+int engine_forward_chunk_verify(
+    biscuit_engine_t *e,
+    const uint32_t *tokens,
+    int B,
+    uint32_t base_pos
+) {
+    if (!e || !tokens || !e->model.has_mtp1) return -1;
+    if (B < 2 || B > BISCUIT_SPEC_MAX_B) return -1;
+    if (base_pos + (uint32_t)B > e->model.header.max_seq_len) return -1;
+    return engine_forward_chunk_internal(e, tokens, B, base_pos, 0, 1);
+}
+
+void engine_spec_rollback_dn(biscuit_engine_t *e, int k, int B) {
+    if (!e || !e->model.has_mtp1 || k >= B || k < 0) return;
+    const bsct_header_t *h = &e->model.header;
+    if (h->arch_type != BSCT_ARCH_QWEN3_5) return;
+
+    int dn_fp16 = (h->q35_flags & BSCT_Q35_FLAG_DN_STATE_FP16) != 0u;
+    uint32_t nkh = h->linear_num_k_heads;
+    uint32_t nvh = h->linear_num_v_heads;
+    uint32_t kd = h->linear_key_head_dim;
+    uint32_t vd = h->linear_val_head_dim;
+    uint32_t lin_k_dim = nkh * kd;
+    uint32_t lin_v_dim = nvh * vd;
+    uint32_t conv_dim = 2u * lin_k_dim + lin_v_dim;
+    uint32_t conv_st_len = (h->linear_conv_kernel > 1u) ? (h->linear_conv_kernel - 1u) : 0u;
+    size_t dn_elems = (size_t)nvh * (size_t)kd * (size_t)vd;
+    size_t dn_live_b = dn_elems * (dn_fp16 ? sizeof(uint16_t) : sizeof(float));
+    size_t conv_bytes = (size_t)conv_dim * (size_t)conv_st_len * sizeof(float);
+
+    for (uint32_t l = 0; l < h->num_layers; l++) {
+        const bsct_layer_t *ly = &e->model.layers[l];
+        if (ly->is_full_attn) continue;
+        memcpy(e->dn_state[l], e->dn_spec_snap[l], dn_live_b);
+        if (conv_bytes > 0 && e->dn_conv_state[l] && e->dn_conv_spec_snap[l]) {
+            memcpy(e->dn_conv_state[l], e->dn_conv_spec_snap[l], conv_bytes);
+        }
+        if (k == 0) continue;
+        for (int t = 0; t < k; t++) {
+            vec_causal_conv1d_step(
+                e->dn_conv_out_b + (size_t)t * conv_dim,
+                e->dn_replay_conv_in[l] + (size_t)t * conv_dim,
+                e->dn_conv_state[l],
+                ly->conv1d,
+                (int)conv_dim,
+                (int)h->linear_conv_kernel
+            );
+        }
+        pool_dispatch_delta_chunk(
+            &e->pool,
+            e->dn_y_b,
+            e->dn_state[l],
+            dn_fp16,
+            e->dn_conv_out_b,
+            e->dn_conv_out_b + lin_k_dim,
+            e->dn_conv_out_b + 2u * lin_k_dim,
+            (int)conv_dim,
+            (int)conv_dim,
+            (int)conv_dim,
+            e->dn_replay_decay[l],
+            e->dn_replay_beta[l],
+            (int)nkh, (int)nvh, (int)kd, (int)vd, k
+        );
+    }
 }
 
 static int engine_forward_tokens_u32(biscuit_engine_t *e, const uint32_t *tokens, int n_tokens, int compute_last_logits) {
@@ -977,6 +1345,23 @@ int engine_pin_prefix(biscuit_engine_t *e, const uint32_t *tokens, int n) {
             memcpy(e->v_snap[l], e->v_cache[l], bytes);
         }
     }
+    if (e->model.has_mtp1) {
+        uint32_t m_slots = ((uint32_t)n < e->prefix_cap) ? (uint32_t)n : e->prefix_cap;
+        if (m_slots > 0) {
+            if (h->kv_quant == BSCT_KV_Q8_0) {
+                size_t bytes = (size_t)m_slots * (kv_dim / 32u) * sizeof(block_q8_0_t);
+                memcpy(e->mtp_k_snap_q8, e->mtp_k_cache_q8, bytes);
+                memcpy(e->mtp_v_snap_q8, e->mtp_v_cache_q8, bytes);
+            } else {
+                size_t bytes = (size_t)m_slots * kv_dim * sizeof(uint16_t);
+                memcpy(e->mtp_k_snap, e->mtp_k_cache, bytes);
+                memcpy(e->mtp_v_snap, e->mtp_v_cache, bytes);
+            }
+        }
+        memcpy(e->mtp_h_snap, e->mtp_h_prev, (size_t)h->hidden_size * sizeof(float));
+        e->mtp_prefix_has_h_prev = e->mtp_has_h_prev;
+        e->mtp_prefix_synced_pos = e->mtp_synced_pos;
+    }
     e->prefix_len = (uint32_t)n;
     e->cur_pos = (uint32_t)n;
     return 0;
@@ -1021,6 +1406,25 @@ void engine_reset_to_prefix(biscuit_engine_t *e) {
             memcpy(e->v_cache[l], e->v_snap[l], bytes);
         }
     }
+    if (e->model.has_mtp1) {
+        uint32_t m_slots = (e->prefix_len < e->prefix_cap) ? e->prefix_len : e->prefix_cap;
+        if (m_slots > 0) {
+            if (h->kv_quant == BSCT_KV_Q8_0) {
+                size_t bytes = (size_t)m_slots * (kv_dim / 32u) * sizeof(block_q8_0_t);
+                memcpy(e->mtp_k_cache_q8, e->mtp_k_snap_q8, bytes);
+                memcpy(e->mtp_v_cache_q8, e->mtp_v_snap_q8, bytes);
+            } else {
+                size_t bytes = (size_t)m_slots * kv_dim * sizeof(uint16_t);
+                memcpy(e->mtp_k_cache, e->mtp_k_snap, bytes);
+                memcpy(e->mtp_v_cache, e->mtp_v_snap, bytes);
+            }
+        }
+        memcpy(e->mtp_h_prev, e->mtp_h_snap, (size_t)h->hidden_size * sizeof(float));
+        e->mtp_has_h_prev = e->mtp_prefix_has_h_prev;
+        e->mtp_synced_pos = e->mtp_prefix_synced_pos;
+        e->mtp_turn_verify_steps = 0;
+        e->mtp_turn_accepted_tokens = 0;
+    }
     e->cur_pos = e->prefix_len;
     e->gen_hist_len = 0;
     fsm_reset(&e->fsm);
@@ -1049,28 +1453,37 @@ static void insert_topk(uint32_t *ids, float *vals, int *len, int k, uint32_t id
     }
 }
 
-uint32_t engine_sample_next(
+static uint32_t sample_from_logits(
     biscuit_engine_t *e,
+    float *logits,
+    const biscuit_fsm_t *fsm,
+    const uint32_t *hist,
+    int hist_len,
     const biscuit_gen_cfg_t *cfg,
+    float *out_probs_full,
+    int forced_tok_override,
     double decode_ms,
     uint64_t pmu_cycles,
     uint64_t pmu_instrs,
-    biscuit_token_event_t *ev_out
+    biscuit_token_event_t *ev_out,
+    tok_utf8_state_t *utf8_st_opt
 ) {
     uint32_t V = e->model.header.vocab_size;
-    float *logits = e->logits;
+
+    if (out_probs_full) {
+        memset(out_probs_full, 0, (size_t)V * sizeof(float));
+    }
 
     /* 1. Optional repetition penalty on recent generated non-special tokens. */
-    if (cfg->repetition_penalty > 1.0001f && e->gen_hist_len > 0) {
+    if (cfg->repetition_penalty > 1.0001f && hist && hist_len > 0) {
         float rp = cfg->repetition_penalty;
-        int start = e->gen_hist_len > 64 ? e->gen_hist_len - 64 : 0;
-        for (int i = start; i < e->gen_hist_len; i++) {
-            uint32_t tid = e->gen_history[i];
+        int start = hist_len > 64 ? hist_len - 64 : 0;
+        for (int i = start; i < hist_len; i++) {
+            uint32_t tid = hist[i];
             if (tid >= V || (e->tok.pieces[tid].flags & 1u)) continue;
-            /* Deduplicate inside window so penalty applies once per unique token */
             int dup = 0;
             for (int j = start; j < i; j++) {
-                if (e->gen_history[j] == tid) { dup = 1; break; }
+                if (hist[j] == tid) { dup = 1; break; }
             }
             if (dup) continue;
             if (logits[tid] > 0.0f) logits[tid] /= rp;
@@ -1079,10 +1492,10 @@ uint32_t engine_sample_next(
     }
 
     /* 2. Record FSM state before masking/advancing & apply deterministic FSM mask. */
-    const char *fsm_st = cfg->fsm_enabled ? fsm_state_name(&e->fsm) : "OFF";
+    const char *fsm_st = (cfg->fsm_enabled && fsm) ? fsm_state_name(fsm) : "OFF";
     int fsm_allowed = (int)V;
-    if (cfg->fsm_enabled) {
-        fsm_allowed = fsm_apply_mask(&e->fsm, logits);
+    if (cfg->fsm_enabled && fsm) {
+        fsm_allowed = fsm_apply_mask(fsm, logits);
     }
 
     /* 3. Single pass for max logit + top-64 candidates (zero alloc!). */
@@ -1116,7 +1529,7 @@ uint32_t engine_sample_next(
     if (entropy_bits < 0.0f) entropy_bits = 0.0f;
 
     /* 5. Sample next token (FORCE greedy argmax inside active tool calls!). */
-    float eff_temp = (cfg->fsm_enabled && fsm_in_tool_call(&e->fsm)) ? 0.0f : cfg->temperature;
+    float eff_temp = (cfg->fsm_enabled && fsm && fsm_in_tool_call(fsm)) ? 0.0f : cfg->temperature;
     uint32_t chosen = e->cand_ids[0];
     if (eff_temp > 0.0f && top_len > 1) {
         float inv_t = 1.0f / eff_temp;
@@ -1137,23 +1550,38 @@ uint32_t engine_sample_next(
                 break;
             }
         }
-        float r = rand_u01(&e->rng_state) * (float)cum;
-        float acc = 0.0f;
-        chosen = e->cand_ids[cut - 1];
-        for (int i = 0; i < cut; i++) {
-            acc += e->cand_probs[i];
-            if (r <= acc) {
-                chosen = e->cand_ids[i];
-                break;
+        if (out_probs_full && cum > 0.0) {
+            double inv_cum = 1.0 / cum;
+            for (int i = 0; i < cut; i++) {
+                out_probs_full[e->cand_ids[i]] = (float)((double)e->cand_probs[i] * inv_cum);
             }
         }
+        if (forced_tok_override >= 0) {
+            chosen = (uint32_t)forced_tok_override;
+        } else {
+            float r = rand_u01(&e->rng_state) * (float)cum;
+            float acc = 0.0f;
+            chosen = e->cand_ids[cut - 1];
+            for (int i = 0; i < cut; i++) {
+                acc += e->cand_probs[i];
+                if (r <= acc) {
+                    chosen = e->cand_ids[i];
+                    break;
+                }
+            }
+        }
+    } else {
+        if (out_probs_full) out_probs_full[chosen] = 1.0f;
+        if (forced_tok_override >= 0) chosen = (uint32_t)forced_tok_override;
     }
 
     /* 6. Fill glass-box telemetry event */
     if (ev_out) {
         memset(ev_out, 0, sizeof(*ev_out));
         ev_out->token_id = chosen;
-        tok_decode_token(&e->tok, chosen, 0, &e->utf8_st, ev_out->text, sizeof(ev_out->text));
+        if (utf8_st_opt) {
+            tok_decode_token(&e->tok, chosen, 0, utf8_st_opt, ev_out->text, sizeof(ev_out->text));
+        }
         int n5 = top_len < BISCUIT_TOP_N ? top_len : BISCUIT_TOP_N;
         for (int i = 0; i < n5; i++) {
             double lp = ((double)e->cand_logits[i] - (double)max_l) - log_z;
@@ -1172,8 +1600,22 @@ uint32_t engine_sample_next(
         ev_out->pmu_instrs = pmu_instrs;
         ev_out->eff_gbps = (decode_ms > 0.0) ? ((double)e->bytes_per_token / (decode_ms * 1e-3) / 1e9) : 0.0;
     }
+    return chosen;
+}
 
-    /* 7. Update generation history & FSM state. */
+uint32_t engine_sample_next(
+    biscuit_engine_t *e,
+    const biscuit_gen_cfg_t *cfg,
+    double decode_ms,
+    uint64_t pmu_cycles,
+    uint64_t pmu_instrs,
+    biscuit_token_event_t *ev_out
+) {
+    uint32_t chosen = sample_from_logits(
+        e, e->logits, &e->fsm, e->gen_history, e->gen_hist_len,
+        cfg, NULL, -1, decode_ms, pmu_cycles, pmu_instrs, ev_out,
+        ev_out ? &e->utf8_st : NULL
+    );
     if (e->gen_hist_len < (int)e->model.header.max_seq_len) {
         e->gen_history[e->gen_hist_len++] = chosen;
     }
@@ -1181,6 +1623,258 @@ uint32_t engine_sample_next(
         fsm_advance(&e->fsm, chosen);
     }
     return chosen;
+}
+
+static inline int spec_is_stop_token(const bsct_header_t *h, const biscuit_fsm_t *fsm, int fsm_enabled, uint32_t tok) {
+    int is_qwen_family = (h->arch_type == BSCT_ARCH_QWEN3 || h->arch_type == BSCT_ARCH_QWEN3_5);
+    return (tok == h->eos_id || tok == h->eot_id || tok == h->efc_id ||
+            (is_qwen_family && (tok == h->im_end_id || tok == h->tc_end_id)) ||
+            (fsm_enabled && fsm && fsm_should_stop(fsm)));
+}
+
+int engine_spec_step(
+    biscuit_engine_t *e,
+    uint32_t t0,
+    const biscuit_gen_cfg_t *cfg,
+    int max_new_emit,
+    biscuit_token_event_t *out_evs,
+    int *out_emitted,
+    uint32_t *out_last_tok,
+    int *out_last_fed
+) {
+    if (out_emitted) *out_emitted = 0;
+    if (out_last_tok) *out_last_tok = t0;
+    if (out_last_fed) *out_last_fed = 0;
+    if (!e || !cfg || !e->model.has_mtp1 || max_new_emit <= 0) return -1;
+
+    const bsct_header_t *h = &e->model.header;
+    uint32_t H = h->hidden_size;
+    uint32_t V = h->vocab_size;
+    uint32_t base_pos = e->cur_pos;
+    if (base_pos == 0u || !e->mtp_has_h_prev || e->mtp_synced_pos != base_pos - 1u) return -1;
+
+    int max_draft = cfg->mtp_draft;
+    if (max_draft > BISCUIT_SPEC_MAX_B - 1) max_draft = BISCUIT_SPEC_MAX_B - 1;
+    if (max_draft > max_new_emit) max_draft = max_new_emit;
+    int max_room = (int)(h->max_seq_len - base_pos) - 1;
+    if (max_draft > max_room) max_draft = max_room;
+    if (max_draft < 1) return -1;
+
+    double step_t0 = mono_ms();
+    int use_stoch = (cfg->temperature > 0.0f);
+
+    /* 1. Autoregressively draft up to max_draft tokens using native MTP-1 head.
+     *    Draft d=0 uses exact backbone mtp_h_prev -> writes KV slot base_pos-1 (EXACT!). */
+    uint32_t verify_toks[BISCUIT_SPEC_MAX_B];
+    verify_toks[0] = t0;
+    biscuit_fsm_t fsm_draft = e->fsm;
+    int s_hist_len = e->gen_hist_len;
+    if (cfg->repetition_penalty > 1.0001f && s_hist_len > 0) {
+        memcpy(e->spec_hist, e->gen_history, (size_t)s_hist_len * sizeof(uint32_t));
+    }
+
+    int m = 0;
+    const float *h_cur = e->mtp_h_prev;
+    uint32_t tok_cur = t0;
+    for (int d = 0; d < max_draft; d++) {
+        uint32_t d_pos = base_pos + (uint32_t)d;
+        if (engine_mtp_draft_step(e, h_cur, tok_cur, d_pos, 1, e->mtp_h_draft) != 0) {
+            return -1;
+        }
+        float *p_d = use_stoch ? (e->draft_probs + (size_t)d * (size_t)V) : NULL;
+        uint32_t d_tok = sample_from_logits(
+            e, e->logits, &fsm_draft, e->spec_hist, s_hist_len,
+            cfg, p_d, -1, 0.0, 0, 0, NULL, NULL
+        );
+        verify_toks[1 + d] = d_tok;
+        m++;
+        if (s_hist_len < (int)h->max_seq_len) e->spec_hist[s_hist_len++] = d_tok;
+        if (cfg->fsm_enabled) fsm_advance(&fsm_draft, d_tok);
+
+        /* Stop drafting on stop tokens or once FSM locks into a tool call / forced token. */
+        uint32_t fid = 0;
+        if (spec_is_stop_token(h, &fsm_draft, cfg->fsm_enabled, d_tok) ||
+            (cfg->fsm_enabled && (fsm_in_tool_call(&fsm_draft) || fsm_peek_forced_token(&fsm_draft, &fid)))) {
+            break;
+        }
+        h_cur = e->mtp_h_draft;
+        tok_cur = d_tok;
+    }
+
+    /* 2. Verify [t0, d1, ..., dm] in ONE batched backbone pass + ONE batched lm_head call! */
+    int B = 1 + m;
+    if (engine_forward_chunk_verify(e, verify_toks, B, base_pos) != 0) {
+        return -1;
+    }
+
+    /* 3. Lossless sequential acceptance check (exact greedy OR Leviathan/Chen rejection sampling). */
+    int k = 1;
+    int n_new = 0;
+    int all_accepted = 1;
+    uint32_t last_tok = t0;
+    int last_fed = 0;
+    biscuit_token_event_t ev_tmp;
+
+    for (int j = 0; j < m; j++) {
+        float *vlogits = e->verify_logits + (size_t)j * (size_t)V;
+        int eff_stoch = use_stoch && !(cfg->fsm_enabled && fsm_in_tool_call(&e->fsm));
+        uint32_t d_tok = verify_toks[1 + j];
+        uint32_t emit_tok = d_tok;
+        int accepted = 0;
+
+        if (!eff_stoch) {
+            uint32_t tgt_tok = sample_from_logits(
+                e, vlogits, &e->fsm, e->gen_history, e->gen_hist_len,
+                cfg, NULL, -1, 0.0, 0, 0,
+                out_evs ? &ev_tmp : NULL,
+                out_evs ? &e->utf8_st : NULL
+            );
+            if (d_tok == tgt_tok) {
+                accepted = 1;
+                emit_tok = d_tok;
+            } else {
+                accepted = 0;
+                emit_tok = tgt_tok;
+            }
+        } else {
+            const float *p_d = e->draft_probs + (size_t)j * (size_t)V;
+            float *p_t = e->target_probs;
+            (void)sample_from_logits(
+                e, vlogits, &e->fsm, e->gen_history, e->gen_hist_len,
+                cfg, p_t, (int)d_tok, 0.0, 0, 0,
+                out_evs ? &ev_tmp : NULL,
+                NULL
+            );
+            float pd = p_d[d_tok];
+            float pt = p_t[d_tok];
+            float ratio = (pd > 0.0f) ? (pt / pd) : (pt > 0.0f ? 1.0f : 0.0f);
+            if (ratio > 1.0f) ratio = 1.0f;
+            float u = rand_u01(&e->rng_state);
+            if (u <= ratio) {
+                accepted = 1;
+                emit_tok = d_tok;
+            } else {
+                accepted = 0;
+                double rsum = 0.0;
+                for (uint32_t v = 0; v < V; v++) {
+                    float diff = p_t[v] - p_d[v];
+                    if (diff > 0.0f) rsum += (double)diff;
+                }
+                if (rsum > 0.0) {
+                    float r = rand_u01(&e->rng_state) * (float)rsum;
+                    float acc = 0.0f;
+                    uint32_t pick = 0;
+                    for (uint32_t v = 0; v < V; v++) {
+                        float diff = p_t[v] - p_d[v];
+                        if (diff > 0.0f) {
+                            acc += diff;
+                            pick = v;
+                            if (r <= acc) break;
+                        }
+                    }
+                    emit_tok = pick;
+                } else {
+                    float r = rand_u01(&e->rng_state);
+                    float acc = 0.0f;
+                    uint32_t pick = 0;
+                    for (uint32_t v = 0; v < V; v++) {
+                        if (p_t[v] > 0.0f) {
+                            acc += p_t[v];
+                            pick = v;
+                            if (r <= acc) break;
+                        }
+                    }
+                    emit_tok = pick;
+                }
+                if (out_evs) {
+                    ev_tmp.token_id = emit_tok;
+                }
+            }
+            if (out_evs) {
+                tok_decode_token(&e->tok, emit_tok, 0, &e->utf8_st, ev_tmp.text, sizeof(ev_tmp.text));
+            }
+        }
+
+        if (out_evs) out_evs[n_new] = ev_tmp;
+        n_new++;
+        if (e->gen_hist_len < (int)h->max_seq_len) e->gen_history[e->gen_hist_len++] = emit_tok;
+        if (cfg->fsm_enabled) fsm_advance(&e->fsm, emit_tok);
+        last_tok = emit_tok;
+
+        if (accepted) {
+            k = j + 2;
+            if (spec_is_stop_token(h, &e->fsm, cfg->fsm_enabled, emit_tok)) {
+                last_fed = 1;
+                all_accepted = 0;
+                break;
+            }
+        } else {
+            k = j + 1;
+            last_fed = 0;
+            all_accepted = 0;
+            break;
+        }
+    }
+
+    if (all_accepted) {
+        k = B;
+        float *blogits = e->verify_logits + (size_t)(B - 1) * (size_t)V;
+        if (n_new < max_new_emit && base_pos + (uint32_t)B < h->max_seq_len) {
+            uint32_t bonus = sample_from_logits(
+                e, blogits, &e->fsm, e->gen_history, e->gen_hist_len,
+                cfg, NULL, -1, 0.0, 0, 0,
+                out_evs ? &ev_tmp : NULL,
+                out_evs ? &e->utf8_st : NULL
+            );
+            if (out_evs) out_evs[n_new] = ev_tmp;
+            n_new++;
+            if (e->gen_hist_len < (int)h->max_seq_len) e->gen_history[e->gen_hist_len++] = bonus;
+            if (cfg->fsm_enabled) fsm_advance(&e->fsm, bonus);
+            last_tok = bonus;
+            last_fed = 0;
+        } else {
+            memcpy(e->logits, blogits, (size_t)V * sizeof(float));
+            last_fed = 1;
+        }
+    }
+
+    /* 4. Roll back DeltaNet/conv state to exact k accepted tokens (0 GEMMs/GEMVs!) */
+    if (k < B) {
+        engine_spec_rollback_dn(e, k, B);
+    }
+    e->cur_pos = base_pos + (uint32_t)k;
+
+    /* 5. Overwrite tentative draft MTP KV slots [base_pos .. base_pos + k - 2] with exact
+     *    backbone hidden states (slot base_pos - 1 was already exact from draft d=0!). */
+    for (int j = 1; j < k; j++) {
+        (void)engine_mtp_draft_step(
+            e, e->mtp_h_chunk + (size_t)(j - 1) * H,
+            verify_toks[j], base_pos + (uint32_t)j, 0, NULL
+        );
+    }
+    memcpy(e->mtp_h_prev, e->mtp_h_chunk + (size_t)(k - 1) * H, (size_t)H * sizeof(float));
+    e->mtp_synced_pos = base_pos + (uint32_t)k - 1u;
+    e->mtp_has_h_prev = 1;
+
+    double step_ms = mono_ms() - step_t0;
+    double per_tok_ms = (n_new > 0) ? (step_ms / (double)n_new) : step_ms;
+    double per_tok_gbps = (per_tok_ms > 0.0) ? ((double)e->bytes_per_token / (per_tok_ms * 1e-3) / 1e9) : 0.0;
+    if (out_evs) {
+        for (int i = 0; i < n_new; i++) {
+            out_evs[i].decode_ms = per_tok_ms;
+            out_evs[i].eff_gbps = per_tok_gbps;
+        }
+    }
+
+    e->mtp_verify_steps++;
+    e->mtp_accepted_tokens += (uint64_t)k;
+    e->mtp_turn_verify_steps++;
+    e->mtp_turn_accepted_tokens += (uint64_t)k;
+
+    if (out_emitted) *out_emitted = n_new;
+    if (out_last_tok) *out_last_tok = last_tok;
+    if (out_last_fed) *out_last_fed = last_fed;
+    return 0;
 }
 
 int engine_sample_forced_token(

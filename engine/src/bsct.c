@@ -197,7 +197,8 @@ int bsct_load(bsct_model_t *m, const char *path, char *err_buf, size_t err_cap) 
         set_err(err_buf, err_cap, "bad BSCT magic");
         return -1;
     }
-    if (h->version != BSCT_VERSION && h->version != BSCT_VERSION_V2 && h->version != BSCT_VERSION_V3) {
+    if (h->version != BSCT_VERSION && h->version != BSCT_VERSION_V2 &&
+        h->version != BSCT_VERSION_V3 && h->version != BSCT_VERSION_V4) {
         bsct_close(m);
         set_err(err_buf, err_cap, "unsupported BSCT version");
         return -1;
@@ -220,7 +221,7 @@ int bsct_load(bsct_model_t *m, const char *path, char *err_buf, size_t err_cap) 
         h->q8_gate_up_mask = 0;
         h->q8_down_mask = 0;
     }
-    if (h->version != BSCT_VERSION_V3) {
+    if (h->version != BSCT_VERSION_V3 && h->version != BSCT_VERSION_V4) {
         h->q35_flags = 0;
         h->full_attn_interval = 0;
         h->full_attn_mask = 0;
@@ -241,9 +242,21 @@ int bsct_load(bsct_model_t *m, const char *path, char *err_buf, size_t err_cap) 
         set_err(err_buf, err_cap, "unsupported BSCT arch_type");
         return -1;
     }
-    if (h->arch_type == BSCT_ARCH_QWEN3_5 && (h->q35_flags & ~BSCT_Q35_FLAG_DN_STATE_FP16) != 0u) {
+    if (h->arch_type == BSCT_ARCH_QWEN3_5) {
+        uint32_t valid_q35 = BSCT_Q35_FLAG_DN_STATE_FP16 | BSCT_Q35_FLAG_HAS_MTP1 | BSCT_Q35_FLAG_MTP1_PRE_NORM;
+        if ((h->q35_flags & ~valid_q35) != 0u) {
+            bsct_close(m);
+            set_err(err_buf, err_cap, "unsupported BSCT q35_flags");
+            return -1;
+        }
+        if ((h->q35_flags & BSCT_Q35_FLAG_HAS_MTP1) != 0u && h->version != BSCT_VERSION_V4) {
+            bsct_close(m);
+            set_err(err_buf, err_cap, "BSCT_Q35_FLAG_HAS_MTP1 requires version 4");
+            return -1;
+        }
+    } else if ((h->q35_flags & (BSCT_Q35_FLAG_HAS_MTP1 | BSCT_Q35_FLAG_MTP1_PRE_NORM)) != 0u) {
         bsct_close(m);
-        set_err(err_buf, err_cap, "unsupported BSCT q35_flags");
+        set_err(err_buf, err_cap, "MTP-1 flags require BSCT_ARCH_QWEN3_5");
         return -1;
     }
     if (h->kv_quant != BSCT_KV_FP16 && h->kv_quant != BSCT_KV_Q8_0) {
@@ -369,9 +382,12 @@ int bsct_load(bsct_model_t *m, const char *path, char *err_buf, size_t err_cap) 
             lin_v_dim = h->linear_num_v_heads * h->linear_val_head_dim;
             conv_dim = 2u * lin_k_dim + lin_v_dim;
         }
+        int need_full_dims = (has_full != 0u) || ((h->q35_flags & BSCT_Q35_FLAG_HAS_MTP1) != 0u);
+        int need_mtp_fc_dims = ((h->q35_flags & BSCT_Q35_FLAG_HAS_MTP1) != 0u);
         if (!valid_matrix_dims(h->lm_head_quant, h->vocab_size, h->hidden_size) ||
-            (has_full && (!valid_matrix_dims(h->body_quant, qkv_dim, h->hidden_size) ||
-                          !valid_matrix_dims(h->body_quant, h->hidden_size, q_dim))) ||
+            (need_full_dims && (!valid_matrix_dims(h->body_quant, qkv_dim, h->hidden_size) ||
+                                !valid_matrix_dims(h->body_quant, h->hidden_size, q_dim))) ||
+            (need_mtp_fc_dims && !valid_matrix_dims(h->body_quant, h->hidden_size, 2u * h->hidden_size)) ||
             (has_lin && (!valid_matrix_dims(h->body_quant, conv_dim, h->hidden_size) ||
                          !valid_matrix_dims(h->body_quant, lin_v_dim, h->hidden_size) ||
                          !valid_matrix_dims(h->body_quant, h->hidden_size, lin_v_dim))) ||
@@ -537,6 +553,47 @@ int bsct_load(bsct_model_t *m, const char *path, char *err_buf, size_t err_cap) 
         if (!m->final_norm) {
             bsct_close(m);
             set_err(err_buf, err_cap, "truncated Qwen3.5 final_norm");
+            return -1;
+        }
+        if ((h->q35_flags & BSCT_Q35_FLAG_HAS_MTP1) != 0u) {
+            uint64_t mtp_start = cursor;
+            size_t fc_b = bsct_matrix_bytes(h->body_quant, h->hidden_size, 2u * h->hidden_size);
+            m->mtp_pre_fc_norm_emb = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->hidden_size * 4ULL);
+            m->mtp_pre_fc_norm_hid = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->hidden_size * 4ULL);
+            m->mtp_fc              = take_tensor(m->map_base, h->total_bytes, &cursor, fc_b);
+
+            bsct_layer_t *ml = &m->mtp_layer;
+            memset(ml, 0, sizeof(*ml));
+            ml->is_full_attn  = 1;
+            ml->qkv_quant     = (uint8_t)h->body_quant;
+            ml->o_quant       = (uint8_t)h->body_quant;
+            ml->gate_up_quant = (uint8_t)h->body_quant;
+            ml->down_quant    = (uint8_t)h->body_quant;
+            ml->input_layernorm          = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->hidden_size * 4ULL);
+            ml->q_norm                   = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->head_dim * 4ULL);
+            ml->k_norm                   = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->head_dim * 4ULL);
+            ml->qkv_proj                 = take_tensor(m->map_base, h->total_bytes, &cursor, qkv_b);
+            ml->o_proj                   = take_tensor(m->map_base, h->total_bytes, &cursor, o_b);
+            ml->post_attention_layernorm = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->hidden_size * 4ULL);
+            ml->gate_up_proj             = take_tensor(m->map_base, h->total_bytes, &cursor, gu_b);
+            ml->down_proj                = take_tensor(m->map_base, h->total_bytes, &cursor, down_b);
+            m->mtp_norm                  = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->hidden_size * 4ULL);
+
+            if (!m->mtp_pre_fc_norm_emb || !m->mtp_pre_fc_norm_hid || !m->mtp_fc ||
+                !ml->input_layernorm || !ml->q_norm || !ml->k_norm ||
+                !ml->qkv_proj || !ml->o_proj || !ml->post_attention_layernorm ||
+                !ml->gate_up_proj || !ml->down_proj || !m->mtp_norm) {
+                bsct_close(m);
+                set_err(err_buf, err_cap, "truncated BSCT v4 MTP-1 tensors");
+                return -1;
+            }
+            m->has_mtp1 = 1u;
+            m->mtp1_pre_norm = ((h->q35_flags & BSCT_Q35_FLAG_MTP1_PRE_NORM) != 0u) ? 1u : 0u;
+            m->mtp_bytes = (size_t)(cursor - mtp_start);
+        }
+        if (h->version == BSCT_VERSION_V4 && cursor != h->total_bytes) {
+            bsct_close(m);
+            set_err(err_buf, err_cap, "BSCT v4 unconsumed trailing bytes");
             return -1;
         }
     } else if (h->arch_type == BSCT_ARCH_QWEN3) {

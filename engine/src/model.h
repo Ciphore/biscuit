@@ -39,6 +39,7 @@ typedef struct {
     float top_p;              /* 0..1 */
     float repetition_penalty; /* 1.0 = off */
     int   max_tokens;
+    int   mtp_draft;          /* 0 = off, 1..3 = native MTP-1 draft tokens per verify */
 } biscuit_gen_cfg_t;
 
 typedef struct {
@@ -98,6 +99,35 @@ typedef struct {
     lut8_t     *l8;
     int32_t    *bsum;
 
+    /* T-MAC Q5 B=4 batch LUT scratch (~74 KiB, enables T-MAC prefill on v3 & v4!) */
+    act_q8_0_t *xq_b;
+    lut8_t     *l8_b;
+    int32_t    *bsum_b;
+
+    /* BSCT v4 Native MTP-1 KV cache, hidden states & exact DeltaNet SpecDec rollback */
+    uint16_t     *mtp_k_cache;
+    uint16_t     *mtp_v_cache;
+    uint16_t     *mtp_k_snap;
+    uint16_t     *mtp_v_snap;
+    block_q8_0_t *mtp_k_cache_q8;
+    block_q8_0_t *mtp_v_cache_q8;
+    block_q8_0_t *mtp_k_snap_q8;
+    block_q8_0_t *mtp_v_snap_q8;
+    float        *mtp_cat;
+    float        *mtp_h_prev;
+    float        *mtp_h_snap;
+    float        *mtp_h_chunk;
+    float        *mtp_h_draft;
+    float        *verify_logits;
+    float        *draft_probs;
+    float        *target_probs;
+    uint32_t     *spec_hist;
+    void         *dn_spec_snap[BSCT_MAX_LAYERS];
+    float        *dn_conv_spec_snap[BSCT_MAX_LAYERS];
+    float        *dn_replay_conv_in[BSCT_MAX_LAYERS];
+    float        *dn_replay_decay[BSCT_MAX_LAYERS];
+    float        *dn_replay_beta[BSCT_MAX_LAYERS];
+
     /* Batched prefill scratch (B up to BISCUIT_PREFILL_BATCH=8, ~0.36 MiB total) */
     float  *xb;
     float  *hb;
@@ -130,6 +160,18 @@ typedef struct {
     uint64_t rng_state;
     tok_utf8_state_t utf8_st;
     size_t   bytes_per_token;
+
+    /* Native MTP-1 speculative decoding state & telemetry */
+    int      mtp_draft_k;
+    int      mtp_sync_enabled;
+    int      mtp_has_h_prev;
+    uint32_t mtp_synced_pos;
+    int      mtp_prefix_has_h_prev;
+    uint32_t mtp_prefix_synced_pos;
+    uint64_t mtp_verify_steps;
+    uint64_t mtp_accepted_tokens;
+    uint64_t mtp_turn_verify_steps;
+    uint64_t mtp_turn_accepted_tokens;
 } biscuit_engine_t;
 
 int  engine_init(biscuit_engine_t *e, const char *model_path, int num_threads, uint32_t prefix_cap, char *err_buf, size_t err_cap);
@@ -188,6 +230,54 @@ int engine_sample_forced_token(
     uint64_t ins,
     biscuit_token_event_t *out_ev
 );
+
+/* Run one native MTP-1 step on transition (h_in, tok_in) at sequence position `pos` (>= 1).
+ * Cache slot is (pos - 1) % max_seq_len so slot 0 holds (h_0, tok_1).
+ * When compute_logits != 0, writes tied lm_head logits into e->logits. */
+int engine_mtp_draft_step(
+    biscuit_engine_t *e,
+    const float *h_in,
+    uint32_t tok_in,
+    uint32_t pos,
+    int compute_logits,
+    float *out_h_next
+);
+
+/* Batched B-token verify forward pass (2 <= B <= BISCUIT_SPEC_MAX_B): snapshots DeltaNet/conv
+ * state for zero-GEMM rollback, stores B MTP hidden states in e->mtp_h_chunk, and computes
+ * all B lm_head logits in e->verify_logits via one batched projection. */
+int engine_forward_chunk_verify(
+    biscuit_engine_t *e,
+    const uint32_t *tokens,
+    int B,
+    uint32_t base_pos
+);
+
+/* Roll back DeltaNet/conv state after a B-token verify pass to k accepted tokens (1 <= k <= B). */
+void engine_spec_rollback_dn(biscuit_engine_t *e, int k, int B);
+
+/* Execute one full lossless MTP-1 speculative step starting from an already-emitted,
+ * unfed token t0 at e->cur_pos. Emits 0..max_new_emit new token events into out_evs. */
+int engine_spec_step(
+    biscuit_engine_t *e,
+    uint32_t t0,
+    const biscuit_gen_cfg_t *cfg,
+    int max_new_emit,
+    biscuit_token_event_t *out_evs,
+    int *out_emitted,
+    uint32_t *out_last_tok,
+    int *out_last_fed
+);
+
+static inline double engine_mtp_accept_mean(const biscuit_engine_t *e) {
+    if (!e || e->mtp_verify_steps == 0) return 0.0;
+    return (double)e->mtp_accepted_tokens / (double)e->mtp_verify_steps;
+}
+
+static inline double engine_mtp_turn_accept_mean(const biscuit_engine_t *e) {
+    if (!e || e->mtp_turn_verify_steps == 0) return 0.0;
+    return (double)e->mtp_turn_accepted_tokens / (double)e->mtp_turn_verify_steps;
+}
 
 #define AUTO_RAG_ENTROPY_THRESHOLD 2.2f
 #define AUTO_RAG_MIN_TOKENS 6

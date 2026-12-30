@@ -16,6 +16,7 @@ typedef struct {
     float       repetition_penalty;
     int         fsm_enabled;
     int         act_mode;
+    int         mtp_draft;       /* -1 = model default (3 if v4 MTP-1), 0 = off, 1..3 */
 } biscuit_daemon_cfg_t;
 
 /* Run the production single-seat Turnstile daemon until SIGINT/SIGTERM. */

@@ -404,6 +404,7 @@ static void print_usage(const char *argv0) {
         "  --threads <n>              Worker threads (default 3)\n"
         "  --act-mode q8|q5           Activation quantization override\n"
         "  --fsm 0|1                  Enable FunctionGemma FSM mask (default 1)\n"
+        "  --mtp-draft <n>            Native MTP-1 draft tokens 0..3 (default 3 if BSCT v4 MTP-1)\n"
         "  --max-tokens <n>           Max generated tokens (default 128)\n"
         "  --temp <float>             Sampling temperature (0 = greedy, default 0)\n"
         "  --top-p <float>            Nucleus sampling cutoff (default 0.95)\n"
@@ -433,6 +434,7 @@ int main(int argc, char **argv) {
     int num_threads = 3;
     int act_override = -1;
     int fsm_enabled = 1;
+    int mtp_draft_override = -1;
     int max_tokens = 128;
     float temp = 0.0f;
     float top_p = 0.95f;
@@ -455,6 +457,7 @@ int main(int argc, char **argv) {
             else { fprintf(stderr, "invalid --act-mode: %s\n", m); return 1; }
         }
         else if (strcmp(argv[i], "--fsm") == 0 && i + 1 < argc) fsm_enabled = atoi(argv[++i]) != 0;
+        else if (strcmp(argv[i], "--mtp-draft") == 0 && i + 1 < argc) mtp_draft_override = atoi(argv[++i]);
         else if (strcmp(argv[i], "--max-tokens") == 0 && i + 1 < argc) max_tokens = atoi(argv[++i]);
         else if (strcmp(argv[i], "--temp") == 0 && i + 1 < argc) temp = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--top-p") == 0 && i + 1 < argc) top_p = (float)atof(argv[++i]);
@@ -492,6 +495,12 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (act_override >= 0) engine.act_mode = act_override;
+    if (mtp_draft_override >= 0) {
+        int mk = mtp_draft_override;
+        if (mk > BISCUIT_SPEC_MAX_B - 1) mk = BISCUIT_SPEC_MAX_B - 1;
+        engine.mtp_draft_k = engine.model.has_mtp1 ? mk : 0;
+        engine.mtp_sync_enabled = (engine.model.has_mtp1 && mk > 0) ? 1 : 0;
+    }
 
     if (pin_file) {
         size_t flen = 0;
@@ -556,6 +565,7 @@ int main(int argc, char **argv) {
         dcfg.repetition_penalty = rep_penalty;
         dcfg.fsm_enabled = fsm_enabled;
         dcfg.act_mode = engine.act_mode;
+        dcfg.mtp_draft = engine.mtp_draft_k;
         rc = biscuit_daemon_run(&engine, &dcfg);
     } else if (prompt) {
         const bsct_header_t *h = &engine.model.header;
@@ -596,7 +606,8 @@ int main(int argc, char **argv) {
                 .temperature = temp,
                 .top_p = top_p,
                 .repetition_penalty = rep_penalty,
-                .max_tokens = max_tokens
+                .max_tokens = max_tokens,
+                .mtp_draft = engine.mtp_draft_k
             };
             if (cli_qwen35_chat && rc == 0) {
                 char gen_text[2048];
@@ -606,16 +617,26 @@ int main(int argc, char **argv) {
                     gen_text[0] = '\0';
                     tok_utf8_reset(&engine.utf8_st);
                     fsm_reset(&engine.fsm);
+                    int emitted = 0;
+                    int have_pending = 0;
+                    uint32_t pending_tok = 0;
                     for (int s = 0; s < max_tokens; s++) {
-                        biscuit_token_event_t te;
-                        uint32_t nid = engine_sample_next(&engine, &gcfg, ms, cyc, ins, &te);
-                        fputs(te.text, stdout);
-                        fflush(stdout);
-                        size_t dl = strlen(te.text);
-                        if (tpos + dl + 1 < sizeof(gen_text)) {
-                            memcpy(gen_text + tpos, te.text, dl);
-                            tpos += dl;
-                            gen_text[tpos] = '\0';
+                        uint32_t nid;
+                        if (have_pending) {
+                            nid = pending_tok;
+                            have_pending = 0;
+                        } else {
+                            biscuit_token_event_t te;
+                            nid = engine_sample_next(&engine, &gcfg, ms, cyc, ins, &te);
+                            emitted++;
+                            fputs(te.text, stdout);
+                            fflush(stdout);
+                            size_t dl = strlen(te.text);
+                            if (tpos + dl + 1 < sizeof(gen_text)) {
+                                memcpy(gen_text + tpos, te.text, dl);
+                                tpos += dl;
+                                gen_text[tpos] = '\0';
+                            }
                         }
                         int is_stop = (nid == h->eos_id || nid == h->eot_id ||
                                        nid == h->im_end_id || nid == h->tc_end_id ||
@@ -629,7 +650,46 @@ int main(int argc, char **argv) {
                             stop_id = nid;
                             break;
                         }
-                        if (engine.cur_pos + 1 >= h->max_seq_len) break;
+                        if (emitted >= max_tokens || engine.cur_pos + 1 >= h->max_seq_len) break;
+                        uint32_t fid = 0;
+                        if (engine.model.has_mtp1 && gcfg.mtp_draft > 0 &&
+                            engine.mtp_has_h_prev && engine.cur_pos >= 1u &&
+                            engine.mtp_synced_pos == engine.cur_pos - 1u &&
+                            !(fsm_enabled && (fsm_in_tool_call(&engine.fsm) || fsm_peek_forced_token(&engine.fsm, &fid)))) {
+                            biscuit_token_event_t sevs[BISCUIT_SPEC_MAX_B];
+                            int n_new = 0, last_fed = 0;
+                            uint32_t last_tok = nid;
+                            if (engine_spec_step(&engine, nid, &gcfg, max_tokens - emitted, sevs, &n_new, &last_tok, &last_fed) == 0) {
+                                for (int si = 0; si < n_new; si++) {
+                                    emitted++;
+                                    fputs(sevs[si].text, stdout);
+                                    size_t sdl = strlen(sevs[si].text);
+                                    if (tpos + sdl + 1 < sizeof(gen_text)) {
+                                        memcpy(gen_text + tpos, sevs[si].text, sdl);
+                                        tpos += sdl;
+                                        gen_text[tpos] = '\0';
+                                    }
+                                }
+                                fflush(stdout);
+                                if (n_new > 0) s += n_new - 1;
+                                int s_stop = (last_tok == h->eos_id || last_tok == h->eot_id ||
+                                              last_tok == h->im_end_id || last_tok == h->tc_end_id ||
+                                              (fsm_enabled && fsm_should_stop(&engine.fsm)));
+                                if (s_stop) {
+                                    if (!last_fed && engine.cur_pos < h->max_seq_len) {
+                                        if (engine_forward_token(&engine, last_tok, engine.cur_pos, 0, NULL, NULL, NULL) == 0) {
+                                            engine.cur_pos++;
+                                        }
+                                    }
+                                    stop_id = last_tok;
+                                    break;
+                                }
+                                if (emitted >= max_tokens || last_fed || engine.cur_pos + 1 >= h->max_seq_len) break;
+                                pending_tok = last_tok;
+                                have_pending = 1;
+                                continue;
+                            }
+                        }
                         engine_forward_token(&engine, nid, engine.cur_pos++, 1, &ms, &cyc, &ins);
                     }
                     if (strstr(gen_text, "<tool_call>") == NULL) break;
@@ -662,17 +722,53 @@ int main(int argc, char **argv) {
                     if (engine_forward_tokens(&engine, itok, rnt, 1) != 0) break;
                 }
             } else {
+                int emitted = 0;
+                int have_pending = 0;
+                uint32_t pending_tok = 0;
                 for (int s = 0; s < max_tokens; s++) {
-                    biscuit_token_event_t te;
-                    uint32_t nid = engine_sample_next(&engine, &gcfg, ms, cyc, ins, &te);
-                    fputs(te.text, stdout);
-                    fflush(stdout);
+                    uint32_t nid;
+                    if (have_pending) {
+                        nid = pending_tok;
+                        have_pending = 0;
+                    } else {
+                        biscuit_token_event_t te;
+                        nid = engine_sample_next(&engine, &gcfg, ms, cyc, ins, &te);
+                        emitted++;
+                        fputs(te.text, stdout);
+                        fflush(stdout);
+                    }
                     if (nid == h->eos_id || nid == h->eot_id ||
                         (is_qwen3_5 && (nid == h->im_end_id || nid == h->tc_end_id)) ||
                         (fsm_enabled && fsm_should_stop(&engine.fsm))) {
                         break;
                     }
-                    if (engine.cur_pos + 1 >= h->max_seq_len) break;
+                    if (emitted >= max_tokens || engine.cur_pos + 1 >= h->max_seq_len) break;
+                    uint32_t fid = 0;
+                    if (engine.model.has_mtp1 && gcfg.mtp_draft > 0 &&
+                        engine.mtp_has_h_prev && engine.cur_pos >= 1u &&
+                        engine.mtp_synced_pos == engine.cur_pos - 1u &&
+                        !(fsm_enabled && (fsm_in_tool_call(&engine.fsm) || fsm_peek_forced_token(&engine.fsm, &fid)))) {
+                        biscuit_token_event_t sevs[BISCUIT_SPEC_MAX_B];
+                        int n_new = 0, last_fed = 0;
+                        uint32_t last_tok = nid;
+                        if (engine_spec_step(&engine, nid, &gcfg, max_tokens - emitted, sevs, &n_new, &last_tok, &last_fed) == 0) {
+                            for (int si = 0; si < n_new; si++) {
+                                emitted++;
+                                fputs(sevs[si].text, stdout);
+                            }
+                            fflush(stdout);
+                            if (n_new > 0) s += n_new - 1;
+                            if (last_tok == h->eos_id || last_tok == h->eot_id ||
+                                (is_qwen3_5 && (last_tok == h->im_end_id || last_tok == h->tc_end_id)) ||
+                                (fsm_enabled && fsm_should_stop(&engine.fsm))) {
+                                break;
+                            }
+                            if (emitted >= max_tokens || last_fed || engine.cur_pos + 1 >= h->max_seq_len) break;
+                            pending_tok = last_tok;
+                            have_pending = 1;
+                            continue;
+                        }
+                    }
                     engine_forward_token(&engine, nid, engine.cur_pos++, 1, &ms, &cyc, &ins);
                 }
             }

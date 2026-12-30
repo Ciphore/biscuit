@@ -8,6 +8,7 @@
 #define BSCT_VERSION 1u
 #define BSCT_VERSION_V2 2u
 #define BSCT_VERSION_V3 3u
+#define BSCT_VERSION_V4 4u
 #define BSCT_HEADER_SIZE 512u
 #define BSCT_ALIGN 64u
 
@@ -15,7 +16,9 @@
 #define BSCT_ARCH_QWEN3   1u
 #define BSCT_ARCH_QWEN3_5 2u
 
-#define BSCT_Q35_FLAG_DN_STATE_FP16 1u
+#define BSCT_Q35_FLAG_DN_STATE_FP16  1u
+#define BSCT_Q35_FLAG_HAS_MTP1       (1u << 2)
+#define BSCT_Q35_FLAG_MTP1_PRE_NORM  (1u << 3)
 
 #define BSCT_KV_FP16 0u
 #define BSCT_KV_Q8_0 1u
@@ -160,6 +163,16 @@ typedef struct {
 
     size_t body_bytes;
     size_t lm_head_bytes;
+
+    /* BSCT v4 Native MTP-1 speculative head (zeroed on v1/v2/v3) */
+    uint8_t        has_mtp1;
+    uint8_t        mtp1_pre_norm;
+    const float   *mtp_pre_fc_norm_emb;
+    const float   *mtp_pre_fc_norm_hid;
+    const uint8_t *mtp_fc;
+    bsct_layer_t   mtp_layer;
+    const float   *mtp_norm;
+    size_t         mtp_bytes;
 } bsct_model_t;
 
 static inline uint64_t bsct_align64(uint64_t x) {
@@ -174,7 +187,7 @@ const char *bsct_quant_name(uint32_t quant);
 const char *bsct_arch_name(uint32_t arch);
 const char *bsct_kv_quant_name(uint32_t kv_quant);
 
-/* Load and strictly validate a BSCT v1 or v2 file using read-only mmap. */
+/* Load and strictly validate a BSCT v1, v2, v3, or v4 file using read-only mmap. */
 int  bsct_load(bsct_model_t *m, const char *path, char *err_buf, size_t err_cap);
 void bsct_close(bsct_model_t *m);
 

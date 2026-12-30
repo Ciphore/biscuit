@@ -17,6 +17,8 @@
 #define Q4_TILE_B 288
 #define I2_TILE_B 544
 #define BISCUIT_PREFILL_BATCH 8
+#define BISCUIT_TMAC_B 4
+#define BISCUIT_SPEC_MAX_B 4
 
 typedef struct __attribute__((packed)) {
     uint16_t d;
@@ -47,6 +49,7 @@ void build_lut8(const act_q8_0_t *q5, lut8_t *l8, int32_t *bsum5, int nb);
 /* All 5 verified ARMv8.0 Cortex-A53 NEON T-MAC / SMULL kernels (with scalar fallback) */
 void gemv_q4_tbl_nvz(const uint8_t *w, const act_q8_0_t *x, const lut16_t *luts, const int32_t *bsum, float *y, int r0, int r1, int K);
 void gemv_q4_tbl_s8(const uint8_t *w, const act_q8_0_t *q5, const lut8_t *l8, const int32_t *bsum5, float *y, int r0, int r1, int K);
+void gemm_q4_tbl_s8_b4(const uint8_t *w, const act_q8_0_t *xq_b, const lut8_t *l8_b, const int32_t *bsum_b, float *y, int r0, int r1, int N, int K, int B);
 void gemm_q4_tile(const uint8_t *w, const int8_t *xt_buf, const float *xd_buf, float *y, int r0, int r1, int N, int K, int B);
 void gemv_i2_tbl_nvz(const uint8_t *w, const act_q8_0_t *x, const lut16_t *luts, float *y, int r0, int r1, int K);
 void gemv_i2_tbl_s8(const uint8_t *w, const act_q8_0_t *q5, const lut8_t *l8, float *y, int r0, int r1, int K);
@@ -153,8 +156,9 @@ int biscuit_pin_cpu(int cpu);
 #define POOL_JOB_ATTN_F16    1
 #define POOL_JOB_ATTN_Q8     2
 #define POOL_JOB_GEMM_Q4     3
-#define POOL_JOB_DELTA_STEP  4
-#define POOL_JOB_DELTA_CHUNK 5
+#define POOL_JOB_DELTA_STEP    4
+#define POOL_JOB_DELTA_CHUNK   5
+#define POOL_JOB_GEMM_Q4_TBL_S8 6
 
 struct biscuit_pool;
 typedef struct {
@@ -191,6 +195,9 @@ typedef struct biscuit_pool {
     const lut16_t     *l16;
     const lut8_t      *l8;
     const int32_t     *bsum;
+    const act_q8_0_t  *xq_b;
+    const lut8_t      *l8_b;
+    const int32_t     *bsum_b;
     const int8_t      *xt_buf;
     const float       *xd_buf;
     int                B;
@@ -249,6 +256,17 @@ void pool_dispatch_gemm_q4(
     const uint8_t *w,
     const int8_t *xt_buf,
     const float *xd_buf,
+    float *y,
+    int N,
+    int K,
+    int B
+);
+void pool_dispatch_gemm_q4_tbl_s8(
+    biscuit_pool_t *p,
+    const uint8_t *w,
+    const act_q8_0_t *xq_b,
+    const lut8_t *l8_b,
+    const int32_t *bsum_b,
     float *y,
     int N,
     int K,

@@ -847,9 +847,13 @@ static int run_turn_gen_timed(
     }
 
     pool_begin_burst(&e->pool);
+    e->mtp_turn_verify_steps = 0;
+    e->mtp_turn_accepted_tokens = 0;
     rag_held_ev_t rag_hold[RAG_HOLD_CAP];
     int rag_hold_n = 0;
     int led_step = 0;
+    int have_pending_tok = 0;
+    uint32_t pending_tok_id = 0;
     for (int step = 0; step < gcfg->max_tokens; step++) {
         if (g_stop) { cancelled = 1; break; }
         pthread_mutex_lock(&d->lock);
@@ -861,49 +865,55 @@ static int run_turn_gen_timed(
         int rag_observing = (rag_tr && rag_ctx && rag_tr->armed && !rag_tr->disarmed && !rag_tr->triggered);
         int hold_this = (rag_observing && !was_in_think && !(gcfg->fsm_enabled && fsm_in_tool_call(&e->fsm)));
 
-        biscuit_token_event_t te;
-        uint32_t next_id = engine_sample_next(e, gcfg, last_ms, last_cyc, last_ins, &te);
-        emitted++;
-
-        size_t dl = strlen(te.text);
-        if (tpos + dl + 1 < out_cap) {
-            memcpy(out_text + tpos, te.text, dl);
-            tpos += dl;
-            out_text[tpos] = '\0';
-        }
-        const char *ev_phase = was_in_think ? "think" : NULL;
-        if (hold_this) {
-            if (rag_hold_n >= RAG_HOLD_CAP) {
-                emit_token_event_phase(d, &rag_hold[0].ev, rag_hold[0].phase);
-                memmove(&rag_hold[0], &rag_hold[1], (size_t)(RAG_HOLD_CAP - 1) * sizeof(rag_hold[0]));
-                rag_hold_n = RAG_HOLD_CAP - 1;
-            }
-            rag_hold[rag_hold_n].ev = te;
-            rag_hold[rag_hold_n].phase = ev_phase;
-            rag_hold_n++;
+        uint32_t next_id;
+        if (have_pending_tok) {
+            next_id = pending_tok_id;
+            have_pending_tok = 0;
         } else {
-            if (rag_hold_n > 0) flush_rag_hold(d, rag_hold, &rag_hold_n);
-            emit_token_event_phase(d, &te, ev_phase);
-        }
+            biscuit_token_event_t te;
+            next_id = engine_sample_next(e, gcfg, last_ms, last_cyc, last_ins, &te);
+            emitted++;
 
-        /* Logit-Entropy Active RAG check during first 6..10 non-tool, non-think answer tokens. */
-        if (rag_observing && !was_in_think) {
-            int in_tc = (gcfg->fsm_enabled && fsm_in_tool_call(&e->fsm));
-            if (auto_rag_observe(rag_tr, &te, in_tc)) {
-                pool_end_burst(&e->pool);
-                int found = on_rag_trigger_cb(rag_ctx, rag_tr->last_mean, out_rag);
-                if (found) {
-                    /* Discard buffered draft tokens so SSE never flickers on Auto-RAG restart. */
-                    rag_hold_n = 0;
-                    if (out_rag_restarted) *out_rag_restarted = 1;
-                    if (out_tokens) *out_tokens = emitted;
-                    if (out_cancelled) *out_cancelled = 0;
-                    return (int)tpos;
+            size_t dl = strlen(te.text);
+            if (tpos + dl + 1 < out_cap) {
+                memcpy(out_text + tpos, te.text, dl);
+                tpos += dl;
+                out_text[tpos] = '\0';
+            }
+            const char *ev_phase = was_in_think ? "think" : NULL;
+            if (hold_this) {
+                if (rag_hold_n >= RAG_HOLD_CAP) {
+                    emit_token_event_phase(d, &rag_hold[0].ev, rag_hold[0].phase);
+                    memmove(&rag_hold[0], &rag_hold[1], (size_t)(RAG_HOLD_CAP - 1) * sizeof(rag_hold[0]));
+                    rag_hold_n = RAG_HOLD_CAP - 1;
                 }
-                flush_rag_hold(d, rag_hold, &rag_hold_n);
-                pool_begin_burst(&e->pool);
-            } else if (!rag_tr->armed || rag_tr->disarmed || in_tc) {
-                flush_rag_hold(d, rag_hold, &rag_hold_n);
+                rag_hold[rag_hold_n].ev = te;
+                rag_hold[rag_hold_n].phase = ev_phase;
+                rag_hold_n++;
+            } else {
+                if (rag_hold_n > 0) flush_rag_hold(d, rag_hold, &rag_hold_n);
+                emit_token_event_phase(d, &te, ev_phase);
+            }
+
+            /* Logit-Entropy Active RAG check during first 6..10 non-tool, non-think answer tokens. */
+            if (rag_observing && !was_in_think) {
+                int in_tc = (gcfg->fsm_enabled && fsm_in_tool_call(&e->fsm));
+                if (auto_rag_observe(rag_tr, &te, in_tc)) {
+                    pool_end_burst(&e->pool);
+                    int found = on_rag_trigger_cb(rag_ctx, rag_tr->last_mean, out_rag);
+                    if (found) {
+                        /* Discard buffered draft tokens so SSE never flickers on Auto-RAG restart. */
+                        rag_hold_n = 0;
+                        if (out_rag_restarted) *out_rag_restarted = 1;
+                        if (out_tokens) *out_tokens = emitted;
+                        if (out_cancelled) *out_cancelled = 0;
+                        return (int)tpos;
+                    }
+                    flush_rag_hold(d, rag_hold, &rag_hold_n);
+                    pool_begin_burst(&e->pool);
+                } else if (!rag_tr->armed || rag_tr->disarmed || in_tc) {
+                    flush_rag_hold(d, rag_hold, &rag_hold_n);
+                }
             }
         }
 
@@ -1056,6 +1066,56 @@ static int run_turn_gen_timed(
                 break;
             }
             continue;
+        }
+
+        /* Native MTP-1 Speculative Decoding (bypassed during think, armed Active RAG,
+         * active tool calls, or FSM forced-token fast-forward). */
+        int in_tc_now = (gcfg->fsm_enabled && fsm_in_tool_call(&e->fsm));
+        if (e->model.has_mtp1 && gcfg->mtp_draft > 0 &&
+            e->mtp_has_h_prev && e->cur_pos >= 1u &&
+            e->mtp_synced_pos == e->cur_pos - 1u &&
+            !was_in_think && !rag_still_armed && !in_tc_now &&
+            step + 1 < gcfg->max_tokens &&
+            e->cur_pos + 1u < h->max_seq_len) {
+            if (rag_hold_n > 0) flush_rag_hold(d, rag_hold, &rag_hold_n);
+            biscuit_token_event_t sevs[BISCUIT_SPEC_MAX_B];
+            int n_new = 0;
+            uint32_t last_tok = next_id;
+            int last_fed = 0;
+            if (engine_spec_step(e, next_id, gcfg, gcfg->max_tokens - emitted, sevs, &n_new, &last_tok, &last_fed) == 0) {
+                for (int si = 0; si < n_new; si++) {
+                    emitted++;
+                    size_t sdl = strlen(sevs[si].text);
+                    if (tpos + sdl + 1 < out_cap) {
+                        memcpy(out_text + tpos, sevs[si].text, sdl);
+                        tpos += sdl;
+                        out_text[tpos] = '\0';
+                    }
+                    emit_token_event_phase(d, &sevs[si], NULL);
+                    last_ms = sevs[si].decode_ms;
+                }
+                if (n_new > 0) {
+                    step += n_new - 1;
+                }
+                int s_stop = (last_tok == h->eos_id || last_tok == h->eot_id || last_tok == h->efc_id ||
+                              (is_qwen_family && (last_tok == h->im_end_id || last_tok == h->tc_end_id)) ||
+                              (gcfg->fsm_enabled && fsm_should_stop(&e->fsm)));
+                if (s_stop) {
+                    if (!last_fed && e->cur_pos < h->max_seq_len) {
+                        if (engine_forward_token(e, last_tok, e->cur_pos, 0, NULL, NULL, NULL) == 0) {
+                            e->cur_pos++;
+                        }
+                    }
+                    if (out_stop_id) *out_stop_id = last_tok;
+                    break;
+                }
+                if (emitted >= gcfg->max_tokens || last_fed || e->cur_pos + 1u >= h->max_seq_len) {
+                    break;
+                }
+                pending_tok_id = last_tok;
+                have_pending_tok = 1;
+                continue;
+            }
         }
 
         int want_logits = (step + 1 < gcfg->max_tokens) ? 1 : 0;
@@ -1299,6 +1359,7 @@ static void *gen_thread_entry(void *arg) {
         gcfg.top_p = d->cfg.top_p;
         gcfg.repetition_penalty = d->cfg.repetition_penalty;
         gcfg.max_tokens = d->cfg.max_tokens;
+        gcfg.mtp_draft = e->mtp_draft_k;
 
         auto_rag_tracker_t rag_tr;
         auto_rag_init(&rag_tr, arm_rag, rag_thresh);
@@ -1539,8 +1600,9 @@ static void *gen_thread_entry(void *arg) {
 
         int64_t elapsed = now_mono_ms() - t_start;
         char done_ev[256];
-        snprintf(done_ev, sizeof(done_ev), "\"type\":\"turn_done\",\"tokens\":%d,\"elapsed_ms\":%lld,\"pos\":%u",
-                 total_toks, (long long)elapsed, e->cur_pos);
+        snprintf(done_ev, sizeof(done_ev),
+                 "\"type\":\"turn_done\",\"tokens\":%d,\"elapsed_ms\":%lld,\"pos\":%u,\"mtp_accept\":%.2f",
+                 total_toks, (long long)elapsed, e->cur_pos, engine_mtp_turn_accept_mean(e));
         set_mute_led(0);
 
         pthread_mutex_lock(&d->lock);
@@ -1636,7 +1698,7 @@ static int format_status_json_locked(
     int n = snprintf(
         out, cap,
         "{\"seq\":%llu,\"generating\":%s,\"thermal_cooldown\":%s,"
-        "\"act_mode\":\"%s\",\"fsm_enabled\":%s,\"auto_rag\":%s,\"spectators\":%d,"
+        "\"act_mode\":\"%s\",\"fsm_enabled\":%s,\"auto_rag\":%s,\"mtp_accept\":%.2f,\"spectators\":%d,"
         "\"queue_len\":%d,\"has_active\":%s,"
         "\"model\":{\"name\":\"%s\",\"arch\":\"%s\",\"kv_quant\":\"%s\",\"vocab_size\":%u,\"layers\":%u,"
         "\"body_quant\":\"%s\",\"lm_head_quant\":\"%s\",\"prefix_len\":%u,\"max_seq_len\":%u},"
@@ -1647,6 +1709,7 @@ static int format_status_json_locked(
         d->act_mode == BSCT_ACT_Q5 ? "q5" : "q8",
         d->fsm_enabled ? "true" : "false",
         d->auto_rag_enabled ? "true" : "false",
+        engine_mtp_accept_mean(d->engine),
         count_spectators_locked(d, now_ms),
         d->queue_len,
         d->active_hash[0] ? "true" : "false",
