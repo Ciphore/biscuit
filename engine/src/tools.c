@@ -1534,6 +1534,12 @@ static int ci_word_match_at(const char *hay, size_t hlen, size_t pos, const char
                 return 1;
             }
         }
+        /* Allow "-d" for words ending in 'e' (e.g. "release" -> "released", "announce" -> "announced"). */
+        if (tolower((unsigned char)word[wlen - 1]) == 'e' &&
+            rem >= 1 && tolower((unsigned char)tail[0]) == 'd' &&
+            (end + 1 == hlen || !isalnum((unsigned char)tail[1]))) {
+            return 1;
+        }
     }
     return 0;
 }
@@ -1596,6 +1602,26 @@ static void normalize_entity_case(char *s) {
         memcpy(wbuf, ws, wl);
         wbuf[wl] = '\0';
 
+        /* Canonicalize mixed-case brand tokens (Wikipedia titles are case-sensitive after char 0). */
+        static const struct { const char *lo; const char *canon; } kMixedBrand[] = {
+            {"iphone", "iPhone"}, {"ipad", "iPad"}, {"ipod", "iPod"}, {"imac", "iMac"},
+            {"ios", "iOS"}, {"macos", "macOS"}, {"airpods", "AirPods"},
+            {"youtube", "YouTube"}, {"github", "GitHub"}, {"openai", "OpenAI"},
+            {"deepseek", "DeepSeek"}, {"playstation", "PlayStation"}, {"xbox", "Xbox"},
+            {"ebay", "eBay"}, {NULL, NULL}
+        };
+        int brand_hit = 0;
+        for (int bi = 0; kMixedBrand[bi].lo; bi++) {
+            if (strcasecmp(wbuf, kMixedBrand[bi].lo) == 0 && strlen(kMixedBrand[bi].canon) == wl) {
+                memcpy(ws, kMixedBrand[bi].canon, wl);
+                brand_hit = 1;
+                break;
+            }
+        }
+        if (brand_hit) {
+            wi++;
+            continue;
+        }
         int has_alpha = 0, has_upper = 0, has_lower = 0, has_digit = 0;
         for (size_t i = 0; i < wl; i++) {
             unsigned char c = (unsigned char)wbuf[i];
@@ -1786,8 +1812,12 @@ int tool_extract_entity_candidate(const char *query, char *out, size_t out_cap) 
 
     static const char *kTrail[] = {
         " right now", " currently", " now", " today",
-        " latest stable release version", " latest version", " release",
+        " latest stable release version", " latest version",
+        " announcement date", " release date", " launch date",
         " date of birth", " birth date", " birthdate", " birthday",
+        " come out", " came out",
+        " announced", " launched", " released", " release", " date",
+        " specs", " price",
         " net worth", " current ceo", " current president", " current founder",
         " chief executive officer", " chief executive",
         " population", " capital", " height", " biography", " wikipedia",
@@ -2399,6 +2429,133 @@ static int has_corporate_intent(const char *query) {
             ci_strstr(query, "owned by") != NULL);
 }
 
+/* Shared sovereign country/demonym table for both intent detection & Wikidata QID routing. */
+typedef struct {
+    const char *alias;
+    const char *name;
+    const char *qid;
+} polity_alias_t;
+
+static const polity_alias_t kPolityAliases[] = {
+    {"united states of america", "United States", "Q30"},
+    {"united states", "United States", "Q30"},
+    {"great britain", "United Kingdom", "Q145"},
+    {"united kingdom", "United Kingdom", "Q145"},
+    {"south korean", "South Korea", "Q884"},
+    {"south korea", "South Korea", "Q884"},
+    {"new zealand", "New Zealand", "Q664"},
+    {"australian", "Australia", "Q408"},
+    {"australia", "Australia", "Q408"},
+    {"brazilian", "Brazil", "Q155"},
+    {"ukrainian", "Ukraine", "Q212"},
+    {"canadian", "Canada", "Q16"},
+    {"japanese", "Japan", "Q17"},
+    {"american", "United States", "Q30"},
+    {"british", "United Kingdom", "Q145"},
+    {"britain", "United Kingdom", "Q145"},
+    {"england", "United Kingdom", "Q145"},
+    {"america", "United States", "Q30"},
+    {"chinese", "China", "Q148"},
+    {"russian", "Russia", "Q159"},
+    {"mexican", "Mexico", "Q96"},
+    {"italian", "Italy", "Q38"},
+    {"spanish", "Spain", "Q29"},
+    {"israeli", "Israel", "Q801"},
+    {"turkish", "Turkey", "Q43"},
+    {"iranian", "Iran", "Q794"},
+    {"netherlands", "Netherlands", "Q55"},
+    {"argentina", "Argentina", "Q414"},
+    {"ukraine", "Ukraine", "Q212"},
+    {"germany", "Germany", "Q183"},
+    {"german", "Germany", "Q183"},
+    {"french", "France", "Q142"},
+    {"france", "France", "Q142"},
+    {"canada", "Canada", "Q16"},
+    {"indian", "India", "Q668"},
+    {"india", "India", "Q668"},
+    {"japan", "Japan", "Q17"},
+    {"china", "China", "Q148"},
+    {"russia", "Russia", "Q159"},
+    {"mexico", "Mexico", "Q96"},
+    {"brazil", "Brazil", "Q155"},
+    {"italy", "Italy", "Q38"},
+    {"spain", "Spain", "Q29"},
+    {"israel", "Israel", "Q801"},
+    {"turkey", "Turkey", "Q43"},
+    {"iran", "Iran", "Q794"},
+    {"poland", "Poland", "Q36"},
+    {"sweden", "Sweden", "Q34"},
+    {"norway", "Norway", "Q20"},
+    {"ireland", "Ireland", "Q27"},
+    {"u.s.a.", "United States", "Q30"},
+    {"u.s.", "United States", "Q30"},
+    {"u.k.", "United Kingdom", "Q145"},
+    {"usa", "United States", "Q30"},
+    {"u.s", "United States", "Q30"},
+    {"us", "United States", "Q30"},
+    {"uk", "United Kingdom", "Q145"},
+    {NULL, NULL, NULL}
+};
+
+static const polity_alias_t *match_polity_before_pos(const char *query, const char *office_pos) {
+    if (!query || !office_pos || office_pos <= query) return NULL;
+    const char *end = office_pos;
+    while (end > query && (*end == ' ' || *end == '\t' || *(end - 1) == ' ' || *(end - 1) == '\t')) {
+        if (end > query && (*(end - 1) == ' ' || *(end - 1) == '\t')) end--;
+        else break;
+    }
+    if (end <= query) return NULL;
+    size_t avail = (size_t)(end - query);
+    for (int i = 0; kPolityAliases[i].alias; i++) {
+        size_t al = strlen(kPolityAliases[i].alias);
+        if (avail < al) continue;
+        const char *st = end - al;
+        if (st > query && isalnum((unsigned char)st[-1])) continue;
+        if (strncasecmp(st, kPolityAliases[i].alias, al) == 0) {
+            return &kPolityAliases[i];
+        }
+    }
+    return NULL;
+}
+
+static int find_office_phrase(
+    const char *query,
+    const char **out_pos,
+    size_t *out_len,
+    const char **out_prop,
+    const char **out_role
+) {
+    static const struct { const char *phrase; const char *prop; const char *role; } kOffices[] = {
+        {"prime minister", "P6", "Prime Minister"},
+        {"head of government", "P6", "Head of government"},
+        {"head of state", "P35", "Head of state"},
+        {"chancellor", "P6", "Chancellor"},
+        {"premier", "P6", "Premier"},
+        {"president", "P35", "President"},
+        {"monarch", "P35", "Monarch"},
+        {"king", "P35", "Monarch"},
+        {"queen", "P35", "Monarch"},
+        {NULL, NULL, NULL}
+    };
+    for (int i = 0; kOffices[i].phrase; i++) {
+        const char *p = ci_strstr(query, kOffices[i].phrase);
+        while (p) {
+            size_t len = strlen(kOffices[i].phrase);
+            int left_ok = (p == query || !isalnum((unsigned char)p[-1]));
+            int right_ok = (!isalnum((unsigned char)p[len]));
+            if (left_ok && right_ok) {
+                if (out_pos) *out_pos = p;
+                if (out_len) *out_len = len;
+                if (out_prop) *out_prop = kOffices[i].prop;
+                if (out_role) *out_role = kOffices[i].role;
+                return 1;
+            }
+            p = ci_strstr(p + 1, kOffices[i].phrase);
+        }
+    }
+    return 0;
+}
+
 static int has_polity_office_intent(const char *query, const char **out_prop, const char **out_role) {
     if (out_prop) *out_prop = "P35";
     if (out_role) *out_role = "President";
@@ -2409,7 +2566,8 @@ static int has_polity_office_intent(const char *query, const char **out_prop, co
         "club", "band", "chess", "lion",
         "pop", "rock", "rap", "jazz", "swing", "soul", "blues",
         "jungle", "beasts", "comedy", "hill", "castle", "rings", "thrones",
-        "hearts", "clubs", "spades", "diamonds", NULL
+        "hearts", "clubs", "spades", "diamonds",
+        "former", "previous", "past", "first", "was", NULL
     };
     for (int i = 0; kOfficeDeny[i]; i++) {
         if (ci_find_word(query, kOfficeDeny[i], 0) != NULL) return 0;
@@ -2428,40 +2586,34 @@ static int has_polity_office_intent(const char *query, const char **out_prop, co
             if (*e == '\0' || *e == '?' || *e == '!' || *e == '.') return 0;
         }
     }
-    if (ci_strstr(query, "prime minister") != NULL) {
-        if (out_prop) *out_prop = "P6";
-        if (out_role) *out_role = "Prime Minister";
-        return 1;
+    const char *opos = NULL;
+    size_t olen = 0;
+    const char *prop = "P35", *role = "President";
+    if (!find_office_phrase(query, &opos, &olen, &prop, &role)) return 0;
+
+    /* 1. "<office> of/for/in <country>" */
+    const char *after = opos + olen;
+    while (*after == ' ' || *after == '\t') after++;
+    if (strncasecmp(after, "of ", 3) == 0 ||
+        strncasecmp(after, "for ", 4) == 0 ||
+        strncasecmp(after, "in ", 3) == 0) {
+        const char *rest = strchr(after, ' ');
+        if (rest) {
+            while (*rest == ' ' || *rest == '\t') rest++;
+            if (strncasecmp(rest, "the ", 4) == 0) rest += 4;
+            while (*rest == ' ' || *rest == '\t') rest++;
+            /* Reject bare year after "in " (e.g. "president in 2020"). */
+            if (*rest && !isdigit((unsigned char)*rest)) {
+                if (out_prop) *out_prop = prop;
+                if (out_role) *out_role = role;
+                return 1;
+            }
+        }
     }
-    if (ci_strstr(query, "head of government") != NULL) {
-        if (out_prop) *out_prop = "P6";
-        if (out_role) *out_role = "Head of government";
-        return 1;
-    }
-    if (ci_strstr(query, "chancellor of") != NULL) {
-        if (out_prop) *out_prop = "P6";
-        if (out_role) *out_role = "Chancellor";
-        return 1;
-    }
-    if (ci_strstr(query, "premier of") != NULL) {
-        if (out_prop) *out_prop = "P6";
-        if (out_role) *out_role = "Premier";
-        return 1;
-    }
-    if (ci_strstr(query, "head of state") != NULL) {
-        if (out_prop) *out_prop = "P35";
-        if (out_role) *out_role = "Head of state";
-        return 1;
-    }
-    if (ci_strstr(query, "president of") != NULL) {
-        if (out_prop) *out_prop = "P35";
-        if (out_role) *out_role = "President";
-        return 1;
-    }
-    if (ci_strstr(query, "monarch of") != NULL || ci_strstr(query, "king of") != NULL ||
-        ci_strstr(query, "queen of") != NULL) {
-        if (out_prop) *out_prop = "P35";
-        if (out_role) *out_role = "Monarch";
+    /* 2. Adjectival/prefix "<country/demonym> <office>" (e.g. "US President", "French president"). */
+    if (match_polity_before_pos(query, opos) != NULL) {
+        if (out_prop) *out_prop = prop;
+        if (out_role) *out_role = role;
         return 1;
     }
     return 0;
@@ -3478,7 +3630,10 @@ static int extract_relevant_superlative_excerpt(
     static const char *kSupTerms[] = {
         "tallest", "highest", "largest", "biggest", "longest", "oldest",
         "deepest", "fastest", "richest", "smallest", "supertall", "feet",
-        "meter", "meters", "population", "circulation", "copies", NULL
+        "meter", "meters", "population", "circulation", "copies",
+        "height", "tall", "roof", "deep", "depth", "length", "width",
+        "weight", "released", "release", "launched", "announced",
+        "unveiled", "price", NULL
     };
     int best = -1, best_sc = 0;
     for (size_t i = 0; i < ns; i++) {
@@ -3516,16 +3671,68 @@ static int extract_relevant_superlative_excerpt(
     return (tool_clean_and_truncate_snippet(combined, out_buf, out_cap, WEB_SEARCH_SNIPPET_MAX) >= 24);
 }
 
+static int is_search_metadata_word(const char *tok) {
+    static const char *kMeta[] = {
+        "release", "released", "date", "launch", "launched", "announced",
+        "specs", "come", "came", "out", "height", "tall", NULL
+    };
+    for (int i = 0; kMeta[i]; i++) {
+        if (strcasecmp(tok, kMeta[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+static int wiki_stem_match(const char *text, const char *kw) {
+    if (!text || !kw || !kw[0]) return 0;
+    if (ci_find_word(text, kw, 1) != NULL) return 1;
+    size_t len = strlen(kw);
+    char stem[48];
+    if (len >= sizeof(stem)) return 0;
+
+    if (len >= 6 && strcasecmp(kw + len - 3, "ing") == 0) {
+        memcpy(stem, kw, len - 3);
+        stem[len - 3] = '\0';
+        if (ci_find_word(text, stem, 1) != NULL) return 1;
+        if (len - 3 + 1 < sizeof(stem)) {
+            stem[len - 3] = 'e';
+            stem[len - 2] = '\0';
+            if (ci_find_word(text, stem, 1) != NULL) return 1;
+        }
+    } else if (len >= 5 && strcasecmp(kw + len - 2, "ed") == 0) {
+        memcpy(stem, kw, len - 2);
+        stem[len - 2] = '\0';
+        if (ci_find_word(text, stem, 1) != NULL) return 1;
+        if (len - 2 + 1 < sizeof(stem)) {
+            stem[len - 2] = 'e';
+            stem[len - 1] = '\0';
+            if (ci_find_word(text, stem, 1) != NULL) return 1;
+        }
+    } else if (len >= 5 && tolower((unsigned char)kw[len - 1]) == 'd') {
+        memcpy(stem, kw, len - 1);
+        stem[len - 1] = '\0';
+        if (ci_find_word(text, stem, 1) != NULL) return 1;
+    } else if (len >= 5 && tolower((unsigned char)kw[len - 1]) == 'e') {
+        /* Allow "release" -> "releasing" */
+        if (len + 2 < sizeof(stem)) {
+            memcpy(stem, kw, len - 1);
+            memcpy(stem + len - 1, "ing", 4);
+            if (ci_find_word(text, stem, 0) != NULL) return 1;
+        }
+    }
+    return 0;
+}
+
 static int score_wiki_search_hit(const char *query, const char *title, const char *snippet) {
     if (!query || !query[0]) return -1;
     char qbuf[160];
     snprintf(qbuf, sizeof(qbuf), "%s", query);
 
-    /* Deduplicate up to 16 content keywords from query */
-    char kws[16][40];
-    int nkw = 0;
+    /* Deduplicate up to 16 content keywords, separating core entity tokens from optional metadata words. */
+    char core_kws[16][40];
+    char meta_kws[16][40];
+    int ncore = 0, nmeta = 0;
     char *p = qbuf;
-    while (*p && nkw < 16) {
+    while (*p && (ncore + nmeta) < 16) {
         while (*p && !isalnum((unsigned char)*p)) p++;
         if (!*p) break;
         char *start = p;
@@ -3533,29 +3740,50 @@ static int score_wiki_search_hit(const char *query, const char *title, const cha
         char saved = *p;
         *p = '\0';
         if (strlen(start) >= 2 && !is_search_stopword(start)) {
-            int dup = 0;
-            for (int j = 0; j < nkw; j++) {
-                if (strcasecmp(kws[j], start) == 0) { dup = 1; break; }
-            }
-            if (!dup) {
-                snprintf(kws[nkw], sizeof(kws[nkw]), "%s", start);
-                nkw++;
+            if (is_search_metadata_word(start)) {
+                int dup = 0;
+                for (int j = 0; j < nmeta; j++) {
+                    if (strcasecmp(meta_kws[j], start) == 0) { dup = 1; break; }
+                }
+                if (!dup && nmeta < 16) {
+                    snprintf(meta_kws[nmeta], sizeof(meta_kws[nmeta]), "%s", start);
+                    nmeta++;
+                }
+            } else {
+                int dup = 0;
+                for (int j = 0; j < ncore; j++) {
+                    if (strcasecmp(core_kws[j], start) == 0) { dup = 1; break; }
+                }
+                if (!dup && ncore < 16) {
+                    snprintf(core_kws[ncore], sizeof(core_kws[ncore]), "%s", start);
+                    ncore++;
+                }
             }
         }
         *p = saved;
     }
-    if (nkw == 0) return -1;
+    if (ncore == 0 && nmeta == 0) return -1;
+
+    char (*kws)[40] = (ncore > 0) ? core_kws : meta_kws;
+    int nkw = (ncore > 0) ? ncore : nmeta;
 
     int title_hits = 0, snip_hits = 0, any_hits = 0;
     for (int i = 0; i < nkw; i++) {
-        int in_t = (title && ci_find_word(title, kws[i], 1) != NULL);
-        int in_s = (snippet && ci_find_word(snippet, kws[i], 1) != NULL);
+        int in_t = (title && wiki_stem_match(title, kws[i]));
+        int in_s = (snippet && wiki_stem_match(snippet, kws[i]));
         if (in_t) title_hits++;
         if (in_s) snip_hits++;
         if (in_t || in_s) any_hits++;
     }
 
     int score = title_hits * 5 + snip_hits * 1;
+    if (ncore > 0) {
+        /* Metadata/temporal words act purely as bonus terms rather than inflating coverage denominator. */
+        for (int i = 0; i < nmeta; i++) {
+            if (title && wiki_stem_match(title, meta_kws[i])) score += 2;
+            if (snippet && wiki_stem_match(snippet, meta_kws[i])) score += 1;
+        }
+    }
     int exact_entity = 0;
     char entity[96];
     if (title && tool_extract_entity_candidate(query, entity, sizeof(entity)) == 0 &&
@@ -4756,6 +4984,109 @@ int tool_parse_hn_frontpage(
     return 0;
 }
 
+static int is_bleed_ignored_word(const char *tok) {
+    if (is_search_stopword(tok) || is_search_metadata_word(tok)) return 1;
+    static const char *kRel[] = {
+        "sure", "really", "true", "right", "verify", "check", "double", "source",
+        "mean", "meaning", "definition", "define", "explain", "slang", "urban",
+        "actually", "please", "again", "certain", "confirm", "stand",
+        "capital", "president", "prime", "minister", "chancellor", "premier",
+        "king", "queen", "monarch", "invent", "invented", "inventor",
+        "discover", "discovered", "author", "wrote", "director",
+        "tallest", "highest", "largest", "biggest", "longest", "oldest",
+        "deepest", "fastest", "richest", "smallest", "youngest", "widest",
+        "building", "mountain", "city", "river", "lake", "university",
+        "country", "world", "earth", "most", "popular", "famous", "common",
+        NULL
+    };
+    for (int i = 0; kRel[i]; i++) {
+        if (strcasecmp(tok, kRel[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+static int token_has_digit(const char *tok) {
+    for (const char *p = tok; p && *p; p++) {
+        if (isdigit((unsigned char)*p)) return 1;
+    }
+    return 0;
+}
+
+static int query_matches_entity_tok(const char *query, const char *tok) {
+    if (wiki_stem_match(query, tok)) return 1;
+    if (strcasecmp(tok, "los") == 0 || strcasecmp(tok, "angeles") == 0) {
+        if (ci_find_word(query, "la", 0) != NULL) return 1;
+    }
+    if (strcasecmp(tok, "la") == 0 && ci_strstr(query, "los angeles") != NULL) return 1;
+    if (strcasecmp(tok, "new") == 0 || strcasecmp(tok, "york") == 0) {
+        if (ci_find_word(query, "nyc", 0) != NULL || ci_find_word(query, "ny", 0) != NULL) return 1;
+    }
+    if ((strcasecmp(tok, "nyc") == 0 || strcasecmp(tok, "ny") == 0) &&
+        ci_strstr(query, "new york") != NULL) return 1;
+    if (strcasecmp(tok, "san") == 0 || strcasecmp(tok, "francisco") == 0) {
+        if (ci_find_word(query, "sf", 0) != NULL) return 1;
+    }
+    if (strcasecmp(tok, "sf") == 0 && ci_strstr(query, "san francisco") != NULL) return 1;
+    if ((strcasecmp(tok, "us") == 0 || strcasecmp(tok, "usa") == 0 || strcasecmp(tok, "american") == 0) &&
+        ci_strstr(query, "united states") != NULL) return 1;
+    if ((strcasecmp(tok, "united") == 0 || strcasecmp(tok, "states") == 0) &&
+        (ci_find_word(query, "us", 0) != NULL || ci_find_word(query, "usa", 0) != NULL)) return 1;
+    if ((strcasecmp(tok, "uk") == 0 || strcasecmp(tok, "british") == 0) &&
+        ci_strstr(query, "united kingdom") != NULL) return 1;
+    if ((strcasecmp(tok, "united") == 0 || strcasecmp(tok, "kingdom") == 0) &&
+        ci_find_word(query, "uk", 0) != NULL) return 1;
+    return 0;
+}
+
+static int guard_cross_turn_entity_bleed(const char *prompt, const char *query, char *out, size_t out_cap) {
+    char pbuf[192];
+    if (tool_sanitize_search_query(prompt, pbuf, sizeof(pbuf)) != 0) return 0;
+
+    char ptoks[12][40];
+    int ntok = 0, has_num = 0;
+    for (char *s = pbuf; *s && ntok < 12; ) {
+        while (*s && !isalnum((unsigned char)*s)) s++;
+        if (!*s) break;
+        char *ws = s;
+        while (*s && isalnum((unsigned char)*s)) s++;
+        char sv = *s;
+        *s = '\0';
+        size_t wl = strlen(ws);
+        int is_num = token_has_digit(ws);
+        if ((wl >= 2 || is_num) && !is_bleed_ignored_word(ws)) {
+            int dup = 0;
+            for (int j = 0; j < ntok; j++) {
+                if (strcasecmp(ptoks[j], ws) == 0) { dup = 1; break; }
+            }
+            if (!dup) {
+                snprintf(ptoks[ntok], sizeof(ptoks[ntok]), "%s", ws);
+                ntok++;
+                if (is_num) has_num = 1;
+            }
+        }
+        *s = sv;
+    }
+
+    /* Only enforce on standalone factual/entity queries (not tiny follow-ups like "are you sure?"). */
+    if (ntok < 2 && !(ntok == 1 && has_num)) return 0;
+
+    int dropped = 0;
+    for (int i = 0; i < ntok; i++) {
+        if (!query_matches_entity_tok(query, ptoks[i])) {
+            dropped = 1;
+            break;
+        }
+    }
+    if (!dropped) return 0;
+
+    char clean_q[160];
+    if (tool_extract_search_query(prompt, clean_q, sizeof(clean_q)) != 0 || !clean_q[0]) {
+        if (tool_sanitize_search_query(prompt, clean_q, sizeof(clean_q)) != 0) return 0;
+    }
+    int n = snprintf(out, out_cap, "%s", clean_q);
+    return (n > 0 && (size_t)n < out_cap) ? 1 : 0;
+}
+
 int tool_preserve_search_intent(const char *prompt, const char *query, char *out, size_t out_cap) {
     if (!prompt || !prompt[0] || !query || !query[0] || !out || out_cap < 2) return 0;
     const char *p = query;
@@ -4776,7 +5107,9 @@ int tool_preserve_search_intent(const char *prompt, const char *query, char *out
         ci_strstr(prompt, "meaning of ") != NULL ||
         (ci_find_word(prompt, "mean", 0) != NULL && ci_strstr(prompt, "mean of ") == NULL)
     );
-    if (!has_def_intent) return 0;
+    if (!has_def_intent) {
+        return guard_cross_turn_entity_bleed(prompt, p, out, out_cap);
+    }
 
     int is_slang = (
         ci_find_word(prompt, "slang", 0) != NULL ||
@@ -5059,6 +5392,136 @@ size_t tool_strip_markdown_links(const char *src, char *dst, size_t dst_cap) {
     return w;
 }
 
+static int is_generic_meta_title(const char *title) {
+    if (!title || !title[0]) return 0;
+    static const char *kMetaTitles[] = {
+        "release date", "launch date", "price", "height", "population",
+        "birth date", "birthdate", "date of birth", "specs", "specifications", NULL
+    };
+    for (int i = 0; kMetaTitles[i]; i++) {
+        if (strcasecmp(title, kMetaTitles[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+static int query_has_entity_or_model(const char *query) {
+    if (!query || !query[0]) return 0;
+    char qbuf[160];
+    snprintf(qbuf, sizeof(qbuf), "%s", query);
+    for (char *p = qbuf; *p; ) {
+        while (*p && !isalnum((unsigned char)*p)) p++;
+        if (!*p) break;
+        char *ws = p;
+        while (*p && isalnum((unsigned char)*p)) p++;
+        char sv = *p;
+        *p = '\0';
+        if (token_has_digit(ws) || (strlen(ws) >= 2 && !is_search_stopword(ws) && !is_search_metadata_word(ws) && strcasecmp(ws, "price") != 0)) {
+            *p = sv;
+            return 1;
+        }
+        *p = sv;
+    }
+    return 0;
+}
+
+static int is_numeric_fact_query(const char *query) {
+    if (!query || !query[0]) return 0;
+    static const char *kNumWords[] = {
+        "height", "deep", "long", "wide", "weight", "price",
+        "release", "released", "when", "born", "population", "distance", NULL
+    };
+    for (int i = 0; kNumWords[i]; i++) {
+        if (ci_find_word(query, kNumWords[i], 0) != NULL) return 1;
+    }
+    return (ci_strstr(query, "how tall") != NULL ||
+            ci_strstr(query, "how old") != NULL ||
+            ci_strstr(query, "how far") != NULL ||
+            ci_strstr(query, "how many") != NULL ||
+            ci_strstr(query, "come out") != NULL ||
+            ci_strstr(query, "came out") != NULL);
+}
+
+static int is_release_date_query(const char *query) {
+    if (!query || !query[0]) return 0;
+    return (ci_find_word(query, "release", 1) != NULL ||
+            ci_find_word(query, "released", 0) != NULL ||
+            ci_find_word(query, "launch", 1) != NULL ||
+            ci_find_word(query, "launched", 0) != NULL ||
+            ci_find_word(query, "when", 0) != NULL ||
+            ci_strstr(query, "come out") != NULL ||
+            ci_strstr(query, "came out") != NULL);
+}
+
+static int snippet_has_digit(const char *snip) {
+    for (const char *p = snip; p && *p; p++) {
+        if (isdigit((unsigned char)*p)) return 1;
+    }
+    return 0;
+}
+
+static int snippet_has_year(const char *snip) {
+    for (const char *p = snip; p && *p; ) {
+        if (isdigit((unsigned char)*p)) {
+            int left_ok = (p == snip || !isalnum((unsigned char)p[-1]));
+            int len = 0;
+            while (isdigit((unsigned char)p[len])) len++;
+            int right_ok = !isalnum((unsigned char)p[len]);
+            if (left_ok && right_ok && len == 4) {
+                int y = (p[0] - '0') * 1000 + (p[1] - '0') * 100 + (p[2] - '0') * 10 + (p[3] - '0');
+                if (y >= 1800 && y <= 2199) return 1;
+            }
+            p += len;
+        } else {
+            p++;
+        }
+    }
+    return 0;
+}
+
+static int is_truncated_grokipedia_snippet(const char *snip) {
+    if (!snip || !snip[0]) return 1;
+    size_t len = strlen(snip);
+    while (len > 0 && isspace((unsigned char)snip[len - 1])) len--;
+    if (len == 0) return 1;
+
+    /* Reject ellipses indicating cut-off fragments. */
+    if (len >= 3 && strncmp(snip + len - 3, "...", 3) == 0) return 1;
+    if (len >= 3 && (unsigned char)snip[len - 3] == 0xE2u &&
+        (unsigned char)snip[len - 2] == 0x80u && (unsigned char)snip[len - 1] == 0xA6u) {
+        return 1;
+    }
+
+    char last = snip[len - 1];
+    int ends_term = (last == '.' || last == '!' || last == '?' || last == ')' || last == '"' || last == '\'');
+    if (!ends_term && len >= 3 && (unsigned char)snip[len - 3] == 0xE2u &&
+        (unsigned char)snip[len - 2] == 0x80u &&
+        ((unsigned char)snip[len - 1] == 0x99u || (unsigned char)snip[len - 1] == 0x9Du)) {
+        ends_term = 1;
+    }
+    if (!ends_term) return 1;
+
+    /* Check the final word (ignoring trailing punctuation) for dangling clauses. */
+    size_t wend = len;
+    while (wend > 0 && !isalnum((unsigned char)snip[wend - 1])) wend--;
+    size_t wstart = wend;
+    while (wstart > 0 && isalpha((unsigned char)snip[wstart - 1])) wstart--;
+    if (wstart < wend && (wend - wstart) < 24) {
+        char last_w[24];
+        size_t wl = wend - wstart;
+        memcpy(last_w, snip + wstart, wl);
+        last_w[wl] = '\0';
+        static const char *kDangling[] = {
+            "incorporating", "including", "comprising", "featuring",
+            "and", "or", "of", "the", "in", "to", "with", "for",
+            "by", "as", "is", "was", "are", NULL
+        };
+        for (int i = 0; kDangling[i]; i++) {
+            if (strcasecmp(last_w, kDangling[i]) == 0) return 1;
+        }
+    }
+    return 0;
+}
+
 int tool_parse_grokipedia_search(
     const char *json,
     const char *query,
@@ -5077,6 +5540,9 @@ int tool_parse_grokipedia_search(
 
     int best_score = 0;
     char best_title[160] = "", best_snip[1024] = "";
+    int q_has_entity = query_has_entity_or_model(query);
+    int q_is_numeric = is_numeric_fact_query(query);
+    int q_is_release = is_release_date_query(query);
 
     const char *p = arr + 1;
     for (int idx = 0; idx < 3; idx++) {
@@ -5104,6 +5570,12 @@ int tool_parse_grokipedia_search(
         tool_clean_and_truncate_snippet(raw_title, ctitle, sizeof(ctitle), sizeof(ctitle) - 1);
         size_t clen = tool_clean_and_truncate_snippet(stripped, csnip, sizeof(csnip), WEB_SEARCH_SNIPPET_MAX);
         if (clen < 24) { p = oe; continue; }
+
+        /* Reject truncated mid-clause fragments and generic meta-articles for named entities. */
+        if (is_truncated_grokipedia_snippet(csnip)) { p = oe; continue; }
+        if (q_has_entity && is_generic_meta_title(ctitle)) { p = oe; continue; }
+        if (q_is_numeric && !snippet_has_digit(csnip)) { p = oe; continue; }
+        if (q_is_release && !snippet_has_year(csnip)) { p = oe; continue; }
 
         int sc = score_wiki_search_hit(query, ctitle, csnip);
         if (sc > 0 && ctitle[0]) {
@@ -7427,75 +7899,53 @@ int tool_match_officeholder_query(
     const char *role = "President";
     if (!has_polity_office_intent(query, &prop, &role)) return 0;
 
-    const char *of = ci_strstr(query, " of ");
-    if (!of) return 0;
-    const char *raw = of + 4;
-    while (*raw == ' ' || *raw == '\t') raw++;
-    if (strncasecmp(raw, "the ", 4) == 0) raw += 4;
-    while (*raw == ' ' || *raw == '\t') raw++;
+    const char *opos = NULL;
+    size_t olen = 0;
+    if (!find_office_phrase(query, &opos, &olen, &prop, &role)) return 0;
 
-    char ctry[96];
-    snprintf(ctry, sizeof(ctry), "%s", raw);
-    static const char *kTrail[] = {
-        " right now", " today", " currently", " at the moment", " now", NULL
-    };
-    for (int i = 0; kTrail[i]; i++) {
-        const char *tp = ci_strstr(ctry, kTrail[i]);
-        if (tp) ctry[tp - ctry] = '\0';
-    }
-    trim_place_inplace(ctry);
-    if (!ctry[0]) return 0;
-
-    /* Curated sovereign country fast-table (saves 1 HTTPS call + avoids disambiguation). */
-    static const struct { const char *alias; const char *name; const char *qid; } kCountries[] = {
-        {"us", "United States", "Q30"},
-        {"u.s.", "United States", "Q30"},
-        {"u.s", "United States", "Q30"},
-        {"usa", "United States", "Q30"},
-        {"u.s.a.", "United States", "Q30"},
-        {"america", "United States", "Q30"},
-        {"united states", "United States", "Q30"},
-        {"united states of america", "United States", "Q30"},
-        {"uk", "United Kingdom", "Q145"},
-        {"u.k.", "United Kingdom", "Q145"},
-        {"britain", "United Kingdom", "Q145"},
-        {"great britain", "United Kingdom", "Q145"},
-        {"united kingdom", "United Kingdom", "Q145"},
-        {"england", "United Kingdom", "Q145"},
-        {"france", "France", "Q142"},
-        {"canada", "Canada", "Q16"},
-        {"india", "India", "Q668"},
-        {"japan", "Japan", "Q17"},
-        {"germany", "Germany", "Q183"},
-        {"australia", "Australia", "Q408"},
-        {"italy", "Italy", "Q38"},
-        {"spain", "Spain", "Q29"},
-        {"brazil", "Brazil", "Q155"},
-        {"mexico", "Mexico", "Q96"},
-        {"russia", "Russia", "Q159"},
-        {"china", "China", "Q148"},
-        {"south korea", "South Korea", "Q884"},
-        {"ukraine", "Ukraine", "Q212"},
-        {"israel", "Israel", "Q801"},
-        {"poland", "Poland", "Q36"},
-        {"netherlands", "Netherlands", "Q55"},
-        {"sweden", "Sweden", "Q34"},
-        {"norway", "Norway", "Q20"},
-        {"ireland", "Ireland", "Q27"},
-        {"new zealand", "New Zealand", "Q664"},
-        {"argentina", "Argentina", "Q414"},
-        {"turkey", "Turkey", "Q43"},
-        {NULL, NULL, NULL}
-    };
     const char *matched_name = NULL;
     const char *matched_qid = "";
-    for (int i = 0; kCountries[i].alias; i++) {
-        if (strcasecmp(ctry, kCountries[i].alias) == 0) {
-            matched_name = kCountries[i].name;
-            matched_qid = kCountries[i].qid;
-            break;
+    char ctry[96];
+    ctry[0] = '\0';
+
+    /* 1. Try "<office> of/for/in <country>" right after the office title. */
+    const char *after = opos + olen;
+    while (*after == ' ' || *after == '\t') after++;
+    const char *raw = NULL;
+    if (strncasecmp(after, "of ", 3) == 0) raw = after + 3;
+    else if (strncasecmp(after, "for ", 4) == 0) raw = after + 4;
+    else if (strncasecmp(after, "in ", 3) == 0) raw = after + 3;
+
+    if (raw) {
+        while (*raw == ' ' || *raw == '\t') raw++;
+        if (strncasecmp(raw, "the ", 4) == 0) raw += 4;
+        while (*raw == ' ' || *raw == '\t') raw++;
+        snprintf(ctry, sizeof(ctry), "%s", raw);
+        static const char *kTrail[] = {
+            " right now", " today", " currently", " at the moment", " now", NULL
+        };
+        for (int i = 0; kTrail[i]; i++) {
+            const char *tp = ci_strstr(ctry, kTrail[i]);
+            if (tp) ctry[tp - ctry] = '\0';
         }
+        trim_place_inplace(ctry);
+        if (!ctry[0]) return 0;
+        for (int i = 0; kPolityAliases[i].alias; i++) {
+            if (strcasecmp(ctry, kPolityAliases[i].alias) == 0) {
+                matched_name = kPolityAliases[i].name;
+                matched_qid = kPolityAliases[i].qid;
+                break;
+            }
+        }
+    } else {
+        /* 2. Adjectival/prefix "<country/demonym> <office>" (e.g. "US President", "French president"). */
+        const polity_alias_t *pa = match_polity_before_pos(query, opos);
+        if (!pa) return 0;
+        matched_name = pa->name;
+        matched_qid = pa->qid;
+        snprintf(ctry, sizeof(ctry), "%s", pa->name);
     }
+
     if (out_country && country_cap > 0) snprintf(out_country, country_cap, "%s", matched_name ? matched_name : ctry);
     if (out_qid && qid_cap > 0) snprintf(out_qid, qid_cap, "%s", matched_qid);
     if (out_prop) *out_prop = prop;
@@ -7905,6 +8355,37 @@ int tool_try_dev_util(
     return 1;
 }
 
+static int match_superlative_location_query(const char *query) {
+    if (!query || !query[0]) return 0;
+    static const char *kSupLoc[] = {
+        "tallest building in ",
+        "highest mountain in ",
+        "largest city in ",
+        "longest river in ",
+        "deepest lake in ",
+        "oldest university in ",
+        NULL
+    };
+    for (int i = 0; kSupLoc[i]; i++) {
+        const char *p = ci_strstr(query, kSupLoc[i]);
+        if (p) {
+            const char *rest = p + strlen(kSupLoc[i]);
+            while (*rest == ' ' || *rest == '\t') rest++;
+            size_t rl = strlen(rest);
+            while (rl > 0 && (rest[rl - 1] == '?' || rest[rl - 1] == '!' || rest[rl - 1] == '.' || rest[rl - 1] == ' ')) rl--;
+            if (rl >= 2) return 1;
+        }
+    }
+    /* Also ground explicit height/measurement queries (e.g. "Empire State Building height")
+     * via the overlapped prefill fast-path so falsely-confident hallucinations cannot slip through. */
+    if (ci_find_word(query, "height", 0) != NULL ||
+        ci_strstr(query, "how tall ") != NULL) {
+        char ent[96];
+        if (tool_extract_entity_candidate(query, ent, sizeof(ent)) == 0) return 1;
+    }
+    return 0;
+}
+
 int tool_try_fast_path(
     const char *prompt,
     char *out_tool_name,
@@ -8035,8 +8516,23 @@ int tool_try_fast_path(
         char wd_ent[96];
         if (tool_extract_entity_candidate(qclean, wd_ent, sizeof(wd_ent)) != 0) is_wd = 0;
     }
+    int is_sup_loc = (!is_crypto && !is_fx && !is_stock && !is_wext && !is_hol && !is_oh && !is_wd &&
+                      match_superlative_location_query(qclean));
 
-    if (!is_crypto && !is_fx && !is_stock && !is_wext && !is_hol && !is_oh && !is_wd) return 0;
+    if (!is_crypto && !is_fx && !is_stock && !is_wext && !is_hol && !is_oh && !is_wd && !is_sup_loc) return 0;
+
+    if (is_sup_loc) {
+        char sup_err[128];
+        sup_err[0] = '\0';
+        if (tool_web_search(qclean, 3400, out_source, src_cap, out_title, title_cap,
+                            out_snippet, snip_cap, sup_err, sizeof(sup_err)) == 0 &&
+            out_snippet && out_snippet[0] != '\0') {
+            if (out_tool_name && name_cap > 0) snprintf(out_tool_name, name_cap, "web_search");
+            if (out_query && q_cap > 0) snprintf(out_query, q_cap, "%s", qclean);
+            return 1;
+        }
+        return 0;
+    }
 
     /* Heap-allocate reusable 64 KiB HTTP buffer so large Wikidata P6/P35 claim sets (e.g. Q16=30KB) fit safely. */
     const size_t resp_cap = 65536;
@@ -8500,6 +8996,11 @@ int tool_web_search(
             if (rc == 0 && status == 200 &&
                 tool_parse_grokipedia_search(resp, gquery, out_title, title_cap, out_snippet, snip_cap) == 0) {
                 int reject_g = (corp_intent && looks_non_company_extract(out_snippet));
+                /* Re-check truncation, numeric, and release-date constraints against full qclean
+                 * (gquery strips leading "when did " / "when was "). */
+                if (!reject_g && is_truncated_grokipedia_snippet(out_snippet)) reject_g = 1;
+                if (!reject_g && is_numeric_fact_query(qclean) && !snippet_has_digit(out_snippet)) reject_g = 1;
+                if (!reject_g && is_release_date_query(qclean) && !snippet_has_year(out_snippet)) reject_g = 1;
                 /* Reject non-answering "List of ..." stubs on superlative queries so Wikipedia
                  * search + lead excerpt extraction can pull the actual winning item & figure. */
                 if (!reject_g && is_superlative_query(gquery) &&
@@ -8528,11 +9029,12 @@ int tool_web_search(
         int64_t rem = deadline - tools_now_ms();
         if (rem >= 350) {
             int step_ms = (int)(rem < 1500 ? rem : 1500);
+            int q_num = is_numeric_fact_query(qclean);
             tool_wiki_slug_encode(entity, slug, sizeof(slug));
             snprintf(
                 url, sizeof(url),
-                "https://en.wikipedia.org/w/api.php?action=query&prop=extracts&exintro=1&explaintext=1&exsentences=3&redirects=1&format=json&formatversion=2&titles=%s",
-                slug
+                "https://en.wikipedia.org/w/api.php?action=query&prop=extracts&exintro=1&explaintext=1&exsentences=%d&redirects=1&format=json&formatversion=2&titles=%s",
+                q_num ? 8 : 3, slug
             );
             rc = https_get_curl(url, step_ms, &status, resp, resp_cap);
             if (rc == -2) {
@@ -8541,6 +9043,17 @@ int tool_web_search(
             }
             if (rc == 0 && status == 200 &&
                 tool_parse_wikipedia_extract(resp, out_title, title_cap, out_snippet, snip_cap) == 0) {
+                if (q_num && out_snippet && snip_cap > 32) {
+                    /* For numeric/measurement queries, pick the lead sentence carrying the actual figure
+                     * when Wikipedia puts it after sentence 3 (e.g. Empire State Building 1,250 / 1,454 ft). */
+                    const char *pg = strstr(resp, "\"pages\"");
+                    if (pg) pg = strchr(pg, '{');
+                    char raw_ext[4096], best_snip[1024];
+                    if (pg && biscuit_json_get_str(pg, "extract", raw_ext, sizeof(raw_ext)) == 0 &&
+                        extract_relevant_superlative_excerpt(raw_ext, qclean, best_snip, sizeof(best_snip))) {
+                        snprintf(out_snippet, snip_cap, "%s", best_snip);
+                    }
+                }
                 int reject_extract = 0;
                 for (int i = 0; i < nyears; i++) {
                     if (!contains_year_token(out_title, qyears[i]) &&

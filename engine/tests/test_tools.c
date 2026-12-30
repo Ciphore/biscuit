@@ -41,6 +41,8 @@ static void test_hardware_ring_guard(void) {
                               t, sizeof(t), q, sizeof(q), s, sizeof(s), ti, sizeof(ti), sn, sizeof(sn)) == 0);
     assert(tool_try_fast_path("set the LED yellow if 255 to hex is 0xFF",
                               t, sizeof(t), q, sizeof(q), s, sizeof(s), ti, sizeof(ti), sn, sizeof(sn)) == 0);
+    assert(tool_try_fast_path("tallest building in los angeles and set the ring blue",
+                              t, sizeof(t), q, sizeof(q), s, sizeof(s), ti, sizeof(ti), sn, sizeof(sn)) == 0);
     printf("PASS: test_hardware_ring_guard\n");
 }
 
@@ -315,6 +317,48 @@ static void test_wikidata_officeholder_filtering(void) {
                                          ctry, sizeof(ctry), qid, sizeof(qid), &prop, &role) == 1);
     assert(strcmp(qid, "Q884") == 0);
 
+    /* P0-3: Adjectival/prefix <country/demonym> <office> and for/in forms */
+    assert(tool_match_officeholder_query("Who is the current US President?",
+                                         ctry, sizeof(ctry), qid, sizeof(qid), &prop, &role) == 1);
+    assert(strcmp(ctry, "United States") == 0 && strcmp(qid, "Q30") == 0 && strcmp(prop, "P35") == 0);
+    assert(tool_match_officeholder_query("Who is the UK prime minister?",
+                                         ctry, sizeof(ctry), qid, sizeof(qid), &prop, &role) == 1);
+    assert(strcmp(qid, "Q145") == 0 && strcmp(prop, "P6") == 0);
+    assert(tool_match_officeholder_query("current American president",
+                                         ctry, sizeof(ctry), qid, sizeof(qid), &prop, &role) == 1);
+    assert(strcmp(qid, "Q30") == 0 && strcmp(prop, "P35") == 0);
+    assert(tool_match_officeholder_query("French president",
+                                         ctry, sizeof(ctry), qid, sizeof(qid), &prop, &role) == 1);
+    assert(strcmp(qid, "Q142") == 0 && strcmp(prop, "P35") == 0);
+    assert(tool_match_officeholder_query("German chancellor",
+                                         ctry, sizeof(ctry), qid, sizeof(qid), &prop, &role) == 1);
+    assert(strcmp(qid, "Q183") == 0 && strcmp(prop, "P6") == 0);
+    assert(tool_match_officeholder_query("Canadian prime minister",
+                                         ctry, sizeof(ctry), qid, sizeof(qid), &prop, &role) == 1);
+    assert(strcmp(qid, "Q16") == 0 && strcmp(prop, "P6") == 0);
+    assert(tool_match_officeholder_query("Japanese prime minister",
+                                         ctry, sizeof(ctry), qid, sizeof(qid), &prop, &role) == 1);
+    assert(strcmp(qid, "Q17") == 0 && strcmp(prop, "P6") == 0);
+    assert(tool_match_officeholder_query("Indian prime minister",
+                                         ctry, sizeof(ctry), qid, sizeof(qid), &prop, &role) == 1);
+    assert(strcmp(qid, "Q668") == 0 && strcmp(prop, "P6") == 0);
+    assert(tool_match_officeholder_query("Chinese president",
+                                         ctry, sizeof(ctry), qid, sizeof(qid), &prop, &role) == 1);
+    assert(strcmp(qid, "Q148") == 0 && strcmp(prop, "P35") == 0);
+    assert(tool_match_officeholder_query("Iranian president",
+                                         ctry, sizeof(ctry), qid, sizeof(qid), &prop, &role) == 1);
+    assert(strcmp(qid, "Q794") == 0 && strcmp(prop, "P35") == 0);
+    assert(tool_match_officeholder_query("prime minister for Canada",
+                                         ctry, sizeof(ctry), qid, sizeof(qid), &prop, &role) == 1);
+    assert(strcmp(qid, "Q16") == 0 && strcmp(prop, "P6") == 0);
+    assert(tool_match_officeholder_query("president in France",
+                                         ctry, sizeof(ctry), qid, sizeof(qid), &prop, &role) == 1);
+    assert(strcmp(qid, "Q142") == 0 && strcmp(prop, "P35") == 0);
+    assert(tool_match_officeholder_query("Who was the first US president?",
+                                         ctry, sizeof(ctry), qid, sizeof(qid), &prop, &role) == 0);
+    assert(tool_match_officeholder_query("former US president",
+                                         ctry, sizeof(ctry), qid, sizeof(qid), &prop, &role) == 0);
+
     /* Phase A regressions: entity 'the ' strip, sovereign scoring, stock share, weather, New Year's Eve */
     char ent[96];
     assert(tool_extract_entity_candidate("What is the capital of the United States?", ent, sizeof(ent)) == 0 &&
@@ -451,6 +495,93 @@ static void test_bill_split_and_dev_utils(void) {
     printf("PASS: test_bill_split_and_dev_utils\n");
 }
 
+static void test_audit_regressions_p0_p1(void) {
+    /* P0-1: release date / come out entity extraction, metadata scoring, stemming, meta-article penalty */
+    char ent[160];
+    assert(tool_extract_entity_candidate("Nokia 3310 release date", ent, sizeof(ent)) == 0 &&
+           strcmp(ent, "Nokia 3310") == 0);
+    assert(tool_extract_entity_candidate("when did nokia 3310 come out?", ent, sizeof(ent)) == 0 &&
+           strcmp(ent, "Nokia 3310") == 0);
+    assert(tool_extract_entity_candidate("iPhone 18 Pro release date", ent, sizeof(ent)) == 0 &&
+           strcmp(ent, "iPhone 18 Pro") == 0);
+    assert(tool_extract_entity_candidate("iphone 18 pro release date", ent, sizeof(ent)) == 0 &&
+           strcmp(ent, "iPhone 18 Pro") == 0);
+    assert(tool_extract_entity_candidate("iPhone 18 Pro specs", ent, sizeof(ent)) == 0 &&
+           strcmp(ent, "iPhone 18 Pro") == 0);
+    assert(tool_extract_entity_candidate("iPhone 18 Pro price", ent, sizeof(ent)) == 0 &&
+           strcmp(ent, "iPhone 18 Pro") == 0);
+    assert(tool_extract_entity_candidate("when was Nokia 3310 launched?", ent, sizeof(ent)) == 0 &&
+           strcmp(ent, "Nokia 3310") == 0);
+
+    char title[160], snip[512];
+    const char *wiki_nokia =
+        "{\"query\":{\"search\":["
+        "{\"title\":\"Nokia 3310\",\"snippet\":\"The Nokia 3310 is a GSM mobile phone announced on September 1, 2000.\"}"
+        "]}}";
+    assert(tool_parse_wikipedia_search(wiki_nokia, "Nokia 3310 release date",
+                                       title, sizeof(title), snip, sizeof(snip)) == 0);
+    assert(strcmp(title, "Nokia 3310") == 0);
+
+    const char *wiki_stem =
+        "{\"query\":{\"search\":["
+        "{\"title\":\"iPhone 18 Pro\",\"snippet\":\"The iPhone 18 Pro was released on September 9, 2026.\"}"
+        "]}}";
+    assert(tool_parse_wikipedia_search(wiki_stem, "iPhone 18 Pro release date",
+                                       title, sizeof(title), snip, sizeof(snip)) == 0);
+    assert(strcmp(title, "iPhone 18 Pro") == 0);
+
+    /* Generic meta-article title "Release Date" rejected for named entity query */
+    const char *grok_meta =
+        "{\"results\":["
+        "{\"title\":\"Release Date\",\"snippet\":\"A release date is when an iPhone 18 Pro or product becomes available in 2026.\"}"
+        "]}";
+    assert(tool_parse_grokipedia_search(grok_meta, "iPhone 18 Pro release date",
+                                        title, sizeof(title), snip, sizeof(snip)) != 0);
+
+    /* P0-2: Reject truncated / dangling / digitless Grokipedia fragments */
+    const char *grok_trunc =
+        "{\"results\":["
+        "{\"title\":\"Empire State Building\",\"snippet\":\"The Empire State Building is a 102-story Art Deco skyscraper in Midtown Manhattan, incorporating\"}"
+        "]}";
+    assert(tool_parse_grokipedia_search(grok_trunc, "Empire State Building height",
+                                        title, sizeof(title), snip, sizeof(snip)) != 0);
+    const char *grok_nodigit =
+        "{\"results\":["
+        "{\"title\":\"Empire State Building\",\"snippet\":\"The Empire State Building is a famous skyscraper located in Midtown Manhattan, New York City.\"}"
+        "]}";
+    assert(tool_parse_grokipedia_search(grok_nodigit, "Empire State Building height",
+                                        title, sizeof(title), snip, sizeof(snip)) != 0);
+    const char *grok_nokia_noyear =
+        "{\"results\":["
+        "{\"title\":\"Nokia 3310\",\"snippet\":\"The Nokia 3310 is a durable GSM mobile phone widely praised for its battery life.\"}"
+        "]}";
+    assert(tool_parse_grokipedia_search(grok_nokia_noyear, "Nokia 3310 release date",
+                                        title, sizeof(title), snip, sizeof(snip)) != 0);
+    const char *grok_good_esb =
+        "{\"results\":["
+        "{\"title\":\"Empire State Building\",\"snippet\":\"The Empire State Building is a 102-story skyscraper in Midtown Manhattan, New York City, standing 1,250 ft (381 m) tall.\"}"
+        "]}";
+    assert(tool_parse_grokipedia_search(grok_good_esb, "Empire State Building height",
+                                        title, sizeof(title), snip, sizeof(snip)) == 0);
+
+    /* P1-5: Cross-turn entity-bleed guard in tool_preserve_search_intent */
+    char rew[160];
+    assert(tool_preserve_search_intent("iphone 18 pro release date", "Nokia 18 Pro release date",
+                                       rew, sizeof(rew)) == 1);
+    assert(strcasecmp(rew, "iphone 18 pro release date") == 0);
+    assert(tool_preserve_search_intent("when did nokia 3310 come out?", "Nokia 3310 release date",
+                                       rew, sizeof(rew)) == 0);
+    assert(tool_preserve_search_intent("Who is the current US President?", "US president",
+                                       rew, sizeof(rew)) == 0);
+    assert(tool_preserve_search_intent("are you sure?", "Nokia 3310 release date",
+                                       rew, sizeof(rew)) == 0);
+    assert(tool_preserve_search_intent("tallest building in los angeles", "Empire State Building",
+                                       rew, sizeof(rew)) == 1);
+    assert(strcasecmp(rew, "tallest building in los angeles") == 0);
+
+    printf("PASS: test_audit_regressions_p0_p1\n");
+}
+
 static void test_live_endpoints(void) {
     static const char *kPrompts[] = {
         "NVDA stock price",
@@ -464,6 +595,7 @@ static void test_live_endpoints(void) {
         "when is Thanksgiving 2026",
         "When is New Year's Eve?",
         "who is the current president of the United States",
+        "Who is the current US President?",
         "who is the prime minister of the UK",
         "who is the prime minister of Canada",
         "capital of Iran",
@@ -474,6 +606,8 @@ static void test_live_endpoints(void) {
         "What is the capital of the Czech Republic?",
         "What is the population of Tokyo?",
         "Who is the CEO of AMD?",
+        "tallest building in los angeles",
+        "tallest building in new york",
         NULL
     };
     for (int i = 0; kPrompts[i]; i++) {
@@ -484,6 +618,15 @@ static void test_live_endpoints(void) {
                kPrompts[i], ok, src, title, snip);
         assert(ok == 1);
         if (strcasecmp(kPrompts[i], "When is New Year's Eve?") == 0) assert(strstr(snip, "December 31") != NULL);
+        if (strcasecmp(kPrompts[i], "Who is the current US President?") == 0) {
+            assert(strcmp(src, "wikidata") == 0 && strstr(snip, "Donald Trump") != NULL);
+        }
+        if (strcasecmp(kPrompts[i], "tallest building in los angeles") == 0) {
+            assert(strstr(snip, "Wilshire Grand Center") != NULL);
+        }
+        if (strcasecmp(kPrompts[i], "tallest building in new york") == 0) {
+            assert(strstr(snip, "One World Trade Center") != NULL);
+        }
         if (strcasecmp(kPrompts[i], "capital of Iran") == 0) assert(strstr(snip, "Tehran") != NULL);
         if (strcasecmp(kPrompts[i], "capital of Chile") == 0) assert(strstr(snip, "Santiago") != NULL);
         if (strcasecmp(kPrompts[i], "What is the capital of the United States?") == 0) assert(strstr(snip, "Washington") != NULL);
@@ -491,14 +634,42 @@ static void test_live_endpoints(void) {
         if (strcasecmp(kPrompts[i], "What is the capital of Poland?") == 0) assert(strstr(snip, "Warsaw") != NULL);
         if (strcasecmp(kPrompts[i], "What is the capital of the Czech Republic?") == 0) assert(strstr(snip, "Prague") != NULL);
     }
-    /* Live web_search checks for superlative ranking & qualifier guard */
+    /* Live web_search checks for P0-1, P0-2, superlative ranking & qualifier guard */
     {
         char src[32], title[160], snip[512], err[128];
-        int wrc = tool_web_search("tallest building in los angeles", 3500,
+        int wrc = tool_web_search("Nokia 3310 release date", 3500,
                                   src, sizeof(src), title, sizeof(title), snip, sizeof(snip), err, sizeof(err));
+        printf("  LIVE_SEARCH [Nokia 3310 release date] -> rc=%d src=%s title=%s | %s\n",
+               wrc, src, title, snip);
+        assert(wrc == 0 && strstr(snip, "2000") != NULL);
+
+        src[0] = title[0] = snip[0] = err[0] = '\0';
+        wrc = tool_web_search("iPhone 18 Pro release date", 3500,
+                              src, sizeof(src), title, sizeof(title), snip, sizeof(snip), err, sizeof(err));
+        printf("  LIVE_SEARCH [iPhone 18 Pro release date] -> rc=%d src=%s title=%s | %s\n",
+               wrc, src, title, snip);
+        assert(wrc == 0 && strstr(snip, "2026") != NULL);
+
+        src[0] = title[0] = snip[0] = err[0] = '\0';
+        wrc = tool_web_search("Empire State Building height", 3500,
+                              src, sizeof(src), title, sizeof(title), snip, sizeof(snip), err, sizeof(err));
+        printf("  LIVE_SEARCH [Empire State Building height] -> rc=%d src=%s title=%s | %s\n",
+               wrc, src, title, snip);
+        assert(wrc == 0 && (strstr(snip, "1,250") != NULL || strstr(snip, "1,454") != NULL));
+
+        src[0] = title[0] = snip[0] = err[0] = '\0';
+        wrc = tool_web_search("tallest building in los angeles", 3500,
+                              src, sizeof(src), title, sizeof(title), snip, sizeof(snip), err, sizeof(err));
         printf("  LIVE_SEARCH [tallest building in los angeles] -> rc=%d src=%s title=%s | %s\n",
                wrc, src, title, snip);
         assert(wrc == 0 && strstr(snip, "Wilshire Grand Center") != NULL);
+
+        src[0] = title[0] = snip[0] = err[0] = '\0';
+        wrc = tool_web_search("tallest building in new york", 3500,
+                              src, sizeof(src), title, sizeof(title), snip, sizeof(snip), err, sizeof(err));
+        printf("  LIVE_SEARCH [tallest building in new york] -> rc=%d src=%s title=%s | %s\n",
+               wrc, src, title, snip);
+        assert(wrc == 0 && strstr(snip, "One World Trade Center") != NULL);
 
         src[0] = title[0] = snip[0] = err[0] = '\0';
         wrc = tool_web_search("most popular newspaper in the world", 3500,
@@ -519,6 +690,7 @@ int main(int argc, char **argv) {
     test_calendar_and_holidays();
     test_wikidata_officeholder_filtering();
     test_bill_split_and_dev_utils();
+    test_audit_regressions_p0_p1();
     if (argc > 1 && strcmp(argv[1], "--live") == 0) {
         test_live_endpoints();
     }

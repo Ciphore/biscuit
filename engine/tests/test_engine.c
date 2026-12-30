@@ -2099,11 +2099,32 @@ static void test_web_search_and_active_rag(void) {
     strcpy(te.text, "<tool_call>"); te.entropy_bits = 4.0f;
     assert(auto_rag_observe(&tr, &te, 1) == 0 && tr.disarmed == 1);
 
-    /* Low entropy disarms cleanly after AUTO_RAG_MAX_TOKENS */
+    /* Low entropy disarms cleanly after AUTO_RAG_MAX_TOKENS (16) */
+    assert(AUTO_RAG_MAX_TOKENS == 16);
     auto_rag_init(&tr, 1, 2.2f);
-    strcpy(te.text, "Paris"); te.entropy_bits = 0.4f;
-    for (int i = 0; i < 12; i++) assert(auto_rag_observe(&tr, &te, 0) == 0);
+    strcpy(te.text, "Paris"); te.entropy_bits = 0.4f; te.top5[0].prob = 0.9f;
+    for (int i = 0; i < 15; i++) assert(auto_rag_observe(&tr, &te, 0) == 0);
+    assert(tr.disarmed == 0 && tr.triggered == 0);
+    assert(auto_rag_observe(&tr, &te, 0) == 0);
     assert(tr.disarmed == 1 && tr.triggered == 0);
+
+    /* Single-token spike beats prompt-echo dilution at token 11 (' Empire' @ 7.61 bits, p=0.071) */
+    auto_rag_init(&tr, 1, 2.2f);
+    strcpy(te.text, "The"); te.entropy_bits = 0.3f; te.top5[0].prob = 0.95f;
+    for (int i = 0; i < 10; i++) assert(auto_rag_observe(&tr, &te, 0) == 0);
+    strcpy(te.text, "..."); te.entropy_bits = 6.0f; te.top5[0].prob = 0.05f;
+    assert(auto_rag_observe(&tr, &te, 0) == 0); /* pure punctuation ignored for single-token spike */
+    strcpy(te.text, " Empire"); te.entropy_bits = 7.61f; te.top5[0].prob = 0.071f;
+    assert(auto_rag_observe(&tr, &te, 0) == 1 && tr.triggered == 1 && tr.disarmed == 1);
+
+    /* Rolling 3-token window triggers after low-entropy echo prefix (> threshold + 0.7f = 2.9f) */
+    auto_rag_init(&tr, 1, 2.2f);
+    strcpy(te.text, "The"); te.entropy_bits = 0.2f; te.top5[0].prob = 0.96f;
+    for (int i = 0; i < 6; i++) assert(auto_rag_observe(&tr, &te, 0) == 0);
+    strcpy(te.text, " maybe"); te.entropy_bits = 3.1f; te.top5[0].prob = 0.30f;
+    assert(auto_rag_observe(&tr, &te, 0) == 0);
+    assert(auto_rag_observe(&tr, &te, 0) == 0);
+    assert(auto_rag_observe(&tr, &te, 0) == 1 && tr.triggered == 1 && tr.disarmed == 1);
 
     /* Early high-entropy trigger at count >= 3 when last_mean > threshold + 0.6f */
     auto_rag_init(&tr, 1, 2.2f);
@@ -3279,9 +3300,14 @@ static void test_daemon_qwen35_repin_fastpath_and_autorag(const char *tmp_q35) {
     unix_http(sock, "GET /ai/status HTTP/1.1\r\nHost: local\r\n\r\n", resp, sizeof(resp));
     assert(strstr(resp, "\"arch\":\"qwen3_5\"") && strstr(resp, "\"kv_quant\":\"q8_0\""));
 
-    /* 1. Acquire lease -> triggers midnight date rollover auto-repin! */
+    /* 1. Acquire lease -> triggers midnight date rollover auto-repin! Also verifies solo 600s lease cap. */
     unix_http(sock, "POST /ai/lease HTTP/1.1\r\nHost: local\r\nX-Client-IP: 10.0.0.21\r\nContent-Length: 2\r\n\r\n{}", resp, sizeof(resp));
     assert(strstr(resp, "\"you_are_active\":true"));
+    {
+        double rem_s = 0.0;
+        assert(biscuit_json_get_num(resp, "active_remaining_s", &rem_s) == 0);
+        assert(rem_s > 90.0 && rem_s <= 600.0);
+    }
 
     char expected_repin[128];
     snprintf(expected_repin, sizeof(expected_repin), "\"status\":\"prefix_repin\",\"date\":\"%s\",\"weekday\":\"%s\",\"prefix_len\":%d",
@@ -3369,23 +3395,44 @@ static void test_daemon_qwen35_repin_fastpath_and_autorag(const char *tmp_q35) {
         assert(biscuit_json_get_num(dp, "tokens", &done_toks) == 0);
         char rag_user[128], rag_suf[2048];
         snprintf(rag_user, sizeof(rag_user), "<|im_start|>user\nWho is the CEO of Wikipedia?<|im_end|>\n");
-        char today_str[16];
-        tool_format_today_utc(today_str);
         snprintf(rag_suf, sizeof(rag_suf),
                  "<|im_start|>assistant\n<think>\n\n</think>\n\n"
                  "<tool_call>\n<function=web_search>\n<parameter=query>\nCEO of Wikipedia\n</parameter>\n</function>\n</tool_call><|im_end|>\n"
-                 "<|im_start|>user\n<tool_response>\n"
-                 "{\"ok\":true,\"today\":\"%s\",\"query\":\"CEO of Wikipedia\",\"source\":\"wikipedia\",\"title\":\"MT8163\",\"snippet\":\"MediaTek MT8163 is a quad-core ARM Cortex-A53 SoC used in the Amazon Echo Dot 2nd Gen.\"}\n"
-                 "</tool_response><|im_end|>\n"
-                 "<|im_start|>assistant\n<think>\n\n</think>\n\n",
-                 today_str);
+                 "<|im_start|>user\n<tool_response>{\"snippet\":\"MediaTek MT8163 is a quad-core ARM Cortex-A53 SoC used in the Amazon Echo Dot 2nd Gen.\"}</tool_response><|im_end|>\n"
+                 "<|im_start|>assistant\n<think>\n\n</think>\n\n");
         uint32_t tmp_ids[1024];
         int u_n = tok_encode(&eng.tok, rag_user, strlen(rag_user), tmp_ids, 1024);
         int r_n = tok_encode(&eng.tok, rag_suf, strlen(rag_suf), tmp_ids, 1024);
-        /* round0 triggered early (3 tokens at >thresh+0.6, or 6 at >thresh); round1 emitted 12 tokens + trailing '\n' (1 token) */
-        assert((int)done_toks == 3 + 12 || (int)done_toks == 6 + 12);
+        /* round0 triggered via spike (1..2 tokens), early window (3), or min window (6); round1 emitted 12 tokens + trailing '\n' (1 token) */
+        assert((int)done_toks >= 1 + 12 && (int)done_toks <= 6 + 12);
         int expected_pos = (int)eng.prefix_len + u_n + r_n + 12 + 1;
         assert((int)done_pos == expected_pos);
+    }
+
+    /* 4. P2-7: Deterministic local fast-path (bill-split) emits direct 1-line answer & skips LLM decode */
+    {
+        double sq = 0.0;
+        assert(biscuit_json_get_num(resp, "seq", &sq) == 0);
+        last_seq = (uint64_t)sq;
+        const char *bs_body = "{\"prompt\":\"Split $185 4 ways with 18% tip\"}";
+        snprintf(req, sizeof(req),
+                 "POST /ai/prompt HTTP/1.1\r\nHost: local\r\nX-Client-IP: 10.0.0.21\r\nContent-Length: %zu\r\n\r\n%s",
+                 strlen(bs_body), bs_body);
+        unix_http(sock, req, resp, sizeof(resp));
+        assert(strstr(resp, "202 Accepted"));
+
+        snprintf(poll_req, sizeof(poll_req),
+                 "GET /ai/poll?since=%llu&client_id=q35b HTTP/1.1\r\nHost: local\r\nX-Client-IP: 10.0.0.22\r\n\r\n",
+                 (unsigned long long)last_seq);
+        int saw_bs_done = 0;
+        for (int i = 0; i < 80; i++) {
+            usleep(20000);
+            unix_http(sock, poll_req, resp, sizeof(resp));
+            if (strstr(resp, "\"type\":\"turn_done\"")) { saw_bs_done = 1; break; }
+        }
+        assert(saw_bs_done);
+        assert(strstr(resp, "\"source\":\"bill-split\"") != NULL);
+        assert(strstr(resp, "$54.58 per person ($185.00 + 18% tip = $218.30 \xC3\xB7 4).") != NULL);
     }
 
     /* Stop daemon and search proxy cleanly */

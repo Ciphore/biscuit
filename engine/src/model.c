@@ -2074,6 +2074,14 @@ void auto_rag_init(auto_rag_tracker_t *tr, int armed, float threshold) {
     tr->threshold = (threshold > 0.0f && isfinite(threshold)) ? threshold : AUTO_RAG_ENTROPY_THRESHOLD;
 }
 
+static int is_pure_punct_token(const char *s) {
+    if (!s || !s[0]) return 1;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (*p >= 0x80u || isalnum(*p)) return 0;
+    }
+    return 1;
+}
+
 int auto_rag_observe(auto_rag_tracker_t *tr, const biscuit_token_event_t *ev, int in_tool_call) {
     if (!tr || !tr->armed || tr->disarmed || tr->triggered || !ev) return 0;
 
@@ -2101,10 +2109,32 @@ int auto_rag_observe(auto_rag_tracker_t *tr, const biscuit_token_event_t *ev, in
     }
     if (all_ws) return 0;
 
+    float ent = (ev->entropy_bits > 0.0f && isfinite(ev->entropy_bits)) ? ev->entropy_bits : 0.0f;
     tr->count++;
-    tr->sum_entropy += (ev->entropy_bits > 0.0f && isfinite(ev->entropy_bits)) ? ev->entropy_bits : 0.0f;
+    tr->sum_entropy += ent;
     tr->last_mean = tr->sum_entropy / (float)tr->count;
 
+    tr->recent[tr->recent_idx] = ent;
+    tr->recent_idx = (tr->recent_idx + 1) % 3;
+    if (tr->recent_count < 3) tr->recent_count++;
+    float recent_sum = 0.0f;
+    for (int i = 0; i < tr->recent_count; i++) recent_sum += tr->recent[i];
+    float recent_mean = (tr->recent_count > 0) ? (recent_sum / (float)tr->recent_count) : 0.0f;
+
+    /* Single-token uncertainty spike on a non-punctuation content token beats prompt-echo dilution. */
+    if (!is_pure_punct_token(ev->text) && ent >= 5.2f && ev->top5[0].prob < 0.22f) {
+        tr->last_mean = ent;
+        tr->triggered = 1;
+        tr->disarmed = 1;
+        return 1;
+    }
+    /* Rolling 3-token window catches sudden mid-clause hedging/guessing. */
+    if (tr->recent_count == 3 && recent_mean > (tr->threshold + 0.7f)) {
+        tr->last_mean = recent_mean;
+        tr->triggered = 1;
+        tr->disarmed = 1;
+        return 1;
+    }
     if ((tr->count >= AUTO_RAG_MIN_TOKENS && tr->last_mean > tr->threshold) ||
         (tr->count >= 3 && tr->last_mean > (tr->threshold + 0.6f))) {
         tr->triggered = 1;

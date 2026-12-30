@@ -281,7 +281,7 @@ static inline double engine_mtp_turn_accept_mean(const biscuit_engine_t *e) {
 
 #define AUTO_RAG_ENTROPY_THRESHOLD 2.2f
 #define AUTO_RAG_MIN_TOKENS 6
-#define AUTO_RAG_MAX_TOKENS 10
+#define AUTO_RAG_MAX_TOKENS 16
 
 typedef struct {
     int   armed;
@@ -291,6 +291,9 @@ typedef struct {
     float threshold;
     float sum_entropy;
     float last_mean;
+    float recent[3];
+    int   recent_idx;
+    int   recent_count;
 } auto_rag_tracker_t;
 
 /* Guardrail: returns 1 only when prompt looks like a factual/knowledge question

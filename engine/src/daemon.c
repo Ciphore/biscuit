@@ -2,6 +2,7 @@
 #include "tools.h"
 
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -35,11 +36,21 @@
 #define SSE_KEEPALIVE_INTERVAL_MS 15000LL
 #define SSE_STALL_DROP_MS         5000LL
 
-#define LEASE_MAX_MS        90000LL
-#define LEASE_IDLE_EVICT_MS 20000LL
-#define LEASE_MAX_PROMPTS   10
-#define QUEUE_STALE_MS      15000LL
-#define SPEC_ACTIVE_MS      10000LL
+#define LEASE_MAX_MS             90000LL
+#define LEASE_SOLO_MAX_MS        600000LL
+#define LEASE_IDLE_EVICT_MS      20000LL
+#define LEASE_SOLO_IDLE_EVICT_MS 60000LL
+#define LEASE_MAX_PROMPTS        10
+#define QUEUE_STALE_MS           15000LL
+#define SPEC_ACTIVE_MS           10000LL
+
+static inline int64_t effective_lease_max_ms(int queue_len) {
+    return (queue_len > 0) ? LEASE_MAX_MS : LEASE_SOLO_MAX_MS;
+}
+
+static inline int64_t effective_idle_evict_ms(int queue_len) {
+    return (queue_len > 0) ? LEASE_IDLE_EVICT_MS : LEASE_SOLO_IDLE_EVICT_MS;
+}
 
 #define THERMAL_BRAKE_C     76.0
 #define THERMAL_PAUSE_C     82.0
@@ -206,6 +217,8 @@ typedef struct {
     int  pending_prompt;
     int  cancel_gen;
     char prompt_buf[512];
+    char last_user_prompt[512];
+    int  last_turn_grounded;
     int  thermal_cooldown;
 
     /* Live ablation config */
@@ -452,18 +465,23 @@ static void maintenance_locked(daemon_state_t *d, int64_t now_ms) {
         bump_status_locked(d);
     }
 
-    /* 2. Check active lease expiry / eviction (never evict mid-generation) */
+    /* 2. Check active lease expiry / eviction (never evict mid-generation).
+     * Only enforce the 90s rotation cap when another visitor is actually queued. */
     if (d->active_hash[0] && !d->generating && !d->pending_prompt) {
         const char *reason = NULL;
-        if (now_ms - d->active_started_ms >= LEASE_MAX_MS) reason = "lease_expired";
+        int64_t max_ms = effective_lease_max_ms(d->queue_len);
+        int64_t idle_evict_ms = effective_idle_evict_ms(d->queue_len);
+        if (now_ms - d->active_started_ms >= max_ms) reason = "lease_expired";
         else if (d->prompts_used >= LEASE_MAX_PROMPTS) reason = "prompt_limit";
-        else if (d->queue_len > 0 && now_ms - d->active_last_active_ms >= LEASE_IDLE_EVICT_MS) reason = "idle_evicted";
+        else if (now_ms - d->active_last_active_ms >= idle_evict_ms) reason = "idle_evicted";
         if (reason) {
             char ev[256];
             snprintf(ev, sizeof(ev), "\"type\":\"lease_change\",\"event\":\"released\",\"reason\":\"%s\",\"queue_len\":%d",
                      reason, d->queue_len);
             d->active_hash[0] = '\0';
             d->prompts_used = 0;
+            d->last_user_prompt[0] = '\0';
+            d->last_turn_grounded = 0;
             d->status_ver++;
             append_event_locked(d, ev);
         }
@@ -476,6 +494,8 @@ static void maintenance_locked(daemon_state_t *d, int64_t now_ms) {
         d->active_last_active_ms = now_ms;
         d->active_last_seen_ms = now_ms;
         d->prompts_used = 0;
+        d->last_user_prompt[0] = '\0';
+        d->last_turn_grounded = 0;
         for (int i = 1; i < d->queue_len; i++) d->queue[i - 1] = d->queue[i];
         d->queue_len--;
         d->need_kv_reset = 1;
@@ -570,6 +590,108 @@ static void maybe_repin_qwen35_date(daemon_state_t *d, biscuit_engine_t *e) {
         fprintf(stderr, "biscuit-llm: warning: midnight repin to %s failed (pn=%d, prefix_cap=%u)\n",
                 today_ymd, pn, e->prefix_cap);
     }
+}
+
+static void build_slim_kv_json(
+    const char *title,
+    const char *snippet,
+    char *out,
+    size_t out_cap
+) {
+    char esc_title[256], esc_snip[960];
+    biscuit_json_escape(title ? title : "", esc_title, sizeof(esc_title));
+    biscuit_json_escape(snippet ? snippet : "", esc_snip, sizeof(esc_snip));
+    int title_redundant = (!title || !title[0]);
+    if (!title_redundant && snippet && snippet[0] && ci_contains_sub(snippet, title)) {
+        title_redundant = 1;
+    }
+    if (title_redundant) {
+        snprintf(out, out_cap, "{\"snippet\":\"%s\"}", esc_snip);
+    } else {
+        snprintf(out, out_cap, "{\"title\":\"%s\",\"snippet\":\"%s\"}", esc_title, esc_snip);
+    }
+}
+
+static int copy_between(const char **cursor, const char *prefix, const char *delim, char *out, size_t cap) {
+    const char *p = strstr(*cursor, prefix);
+    if (!p) return 0;
+    p += strlen(prefix);
+    const char *e = delim ? strstr(p, delim) : (p + strlen(p));
+    if (!e || e <= p) return 0;
+    size_t l = (size_t)(e - p);
+    if (l >= cap) l = cap - 1;
+    memcpy(out, p, l);
+    out[l] = '\0';
+    *cursor = e;
+    return 1;
+}
+
+static void format_deterministic_answer(const char *src, const char *snippet, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!snippet || !snippet[0]) return;
+    if (src && strcmp(src, "bill-split") == 0) {
+        char sb[32], pct[24], tb[32], totb[32], ppls[16], ppb[32];
+        const char *cur = snippet;
+        if (copy_between(&cur, "Subtotal: $", ", Tip (", sb, sizeof(sb)) &&
+            copy_between(&cur, ", Tip (", "%): $", pct, sizeof(pct)) &&
+            copy_between(&cur, "%): $", ", Total: $", tb, sizeof(tb)) &&
+            copy_between(&cur, ", Total: $", ", Per person (", totb, sizeof(totb)) &&
+            copy_between(&cur, ", Per person (", "): $", ppls, sizeof(ppls)) &&
+            copy_between(&cur, "): $", NULL, ppb, sizeof(ppb))) {
+            size_t pl = strlen(ppb);
+            while (pl > 0 && (ppb[pl - 1] == '.' || ppb[pl - 1] == ' ')) ppb[--pl] = '\0';
+            int people = atoi(ppls);
+            if (people > 0) {
+                snprintf(out, cap, "$%s per person ($%s + %s%% tip = $%s \xC3\xB7 %d).", ppb, sb, pct, totb, people);
+                return;
+            }
+        }
+        cur = snippet;
+        if (copy_between(&cur, "Subtotal: $", ", Tip (", sb, sizeof(sb)) &&
+            copy_between(&cur, ", Tip (", "%): $", pct, sizeof(pct)) &&
+            copy_between(&cur, "%): $", ", Total: $", tb, sizeof(tb)) &&
+            copy_between(&cur, ", Total: $", NULL, totb, sizeof(totb))) {
+            size_t tl = strlen(totb);
+            while (tl > 0 && (totb[tl - 1] == '.' || totb[tl - 1] == ' ')) totb[--tl] = '\0';
+            snprintf(out, cap, "$%s total ($%s + %s%% tip of $%s).", totb, sb, pct, tb);
+            return;
+        }
+    }
+    snprintf(out, cap, "%s", snippet);
+}
+
+static int is_verification_followup(const char *prompt) {
+    if (!prompt || !prompt[0]) return 0;
+    char buf[96];
+    size_t w = 0;
+    const unsigned char *p = (const unsigned char *)prompt;
+    while (*p && isspace(*p)) p++;
+    int prev_sp = 0;
+    while (*p && w + 1 < sizeof(buf)) {
+        unsigned char c = *p++;
+        if (isspace(c)) {
+            if (!prev_sp) { buf[w++] = ' '; prev_sp = 1; }
+            continue;
+        }
+        buf[w++] = (char)(c < 0x80u ? tolower(c) : c);
+        prev_sp = 0;
+    }
+    while (w > 0 && (buf[w - 1] == ' ' || buf[w - 1] == '?' || buf[w - 1] == '!' ||
+                     buf[w - 1] == '.' || buf[w - 1] == ',')) {
+        w--;
+    }
+    buf[w] = '\0';
+    static const char *kVerify[] = {
+        "are you sure", "really", "check", "double check", "double-check",
+        "verify", "fact check", "fact-check", "source",
+        "is that true", "is that right", "is this true", "confirm",
+        "are you certain", "check again", NULL
+    };
+    for (int i = 0; kVerify[i]; i++) {
+        if (strcmp(buf, kVerify[i]) == 0) return 1;
+    }
+    return 0;
 }
 
 static int build_fast_path_payload(
@@ -700,14 +822,14 @@ static int build_fast_path_payload(
 
     int n = 0;
     if (is_qwen_family) {
+        char kv_json[1280];
+        build_slim_kv_json(fp_title, fp_snippet, kv_json, sizeof(kv_json));
         n = snprintf(out_suffix, suffix_cap,
                      "<|im_start|>assistant\n<think>\n\n</think>\n\n"
                      "%s<|im_end|>\n"
-                     "<|im_start|>user\n<tool_response>\n"
-                     "%s\n"
-                     "</tool_response><|im_end|>\n"
+                     "<|im_start|>user\n<tool_response>%s</tool_response><|im_end|>\n"
                      "<|im_start|>assistant\n<think>\n\n</think>\n\n",
-                     out_raw, out_json);
+                     out_raw, kv_json);
     } else {
         const char *tname = have_tx ? "translate" :
                             ((fp_tool && strcmp(fp_tool, "calculate") == 0) ? "calculate" : "web_search");
@@ -789,7 +911,7 @@ typedef struct {
     const char           *phase;
 } rag_held_ev_t;
 
-#define RAG_HOLD_CAP 16
+#define RAG_HOLD_CAP 8
 
 static void flush_rag_hold(daemon_state_t *d, rag_held_ev_t *hold, int *hold_n) {
     for (int i = 0; i < *hold_n; i++) {
@@ -800,18 +922,40 @@ static void flush_rag_hold(daemon_state_t *d, rag_held_ev_t *hold, int *hold_n) 
 
 typedef struct {
     const char *prompt;
+    const char *verify_query;
     char        tool[24];
     char        query[192];
     char        source[32];
     char        title[160];
     char        snippet[512];
     int         matched;
+    int         is_verify;
     double      ms;
 } fast_path_job_t;
 
 static void *fast_path_thread_entry(void *arg) {
     fast_path_job_t *j = (fast_path_job_t *)arg;
     double t0 = now_mono_ms_d();
+    if (j->verify_query && j->verify_query[0] && !tool_has_hardware_ring_intent(j->verify_query)) {
+        char verr[128];
+        verr[0] = '\0';
+        if (tool_web_search(
+                j->verify_query, 3400,
+                j->source, sizeof(j->source),
+                j->title, sizeof(j->title),
+                j->snippet, sizeof(j->snippet),
+                verr, sizeof(verr)
+            ) == 0 && j->snippet[0] != '\0') {
+            snprintf(j->tool, sizeof(j->tool), "web_search");
+            snprintf(j->query, sizeof(j->query), "%s", j->verify_query);
+            j->matched = 1;
+            j->is_verify = 1;
+            j->ms = now_mono_ms_d() - t0;
+            fprintf(stderr, "biscuit-llm: verify-hook '%s' -> '%s' (src=%s, %.1fms)\n",
+                    j->prompt ? j->prompt : "", j->verify_query, j->source, j->ms);
+            return NULL;
+        }
+    }
     j->matched = tool_try_fast_path(
         j->prompt,
         j->tool, sizeof(j->tool),
@@ -1212,6 +1356,10 @@ static void *gen_thread_entry(void *arg) {
         if (do_reset) {
             engine_reset_to_prefix(e);
             maybe_repin_qwen35_date(d, e);
+            pthread_mutex_lock(&d->lock);
+            d->last_user_prompt[0] = '\0';
+            d->last_turn_grounded = 0;
+            pthread_mutex_unlock(&d->lock);
         }
         if (!do_prompt) continue;
         if (e->cur_pos == e->prefix_len) {
@@ -1264,10 +1412,22 @@ static void *gen_thread_entry(void *arg) {
         }
         uint32_t pre_turn_pos = e->cur_pos;
 
+        /* Snapshot previous turn state for P2-9 verification follow-up hook. */
+        char prev_prompt[512];
+        int prev_grounded = 0;
+        pthread_mutex_lock(&d->lock);
+        snprintf(prev_prompt, sizeof(prev_prompt), "%s", d->last_user_prompt);
+        prev_grounded = d->last_turn_grounded;
+        pthread_mutex_unlock(&d->lock);
+        int is_verify_req = is_verification_followup(prompt);
+
         /* Overlap fast-path API/utility lookup with user-turn prompt prefill (compute_last_logits = 0). */
         fast_path_job_t fp_job;
         memset(&fp_job, 0, sizeof(fp_job));
         fp_job.prompt = prompt;
+        if (is_verify_req && !prev_grounded && prev_prompt[0] != '\0') {
+            fp_job.verify_query = prev_prompt;
+        }
         pthread_t fp_th;
         int fp_started = 0;
         pthread_attr_t fp_attr;
@@ -1331,9 +1491,15 @@ static void *gen_thread_entry(void *arg) {
         }
 
         int fp_injected = 0;
+        int det_direct_done = 0;
+        int det_direct_toks = 0;
+        char det_ans[512];
+        det_ans[0] = '\0';
         char fp_cev[DAEMON_EVENT_JSON - 64], fp_rev[DAEMON_EVENT_JSON - 64];
         fp_cev[0] = fp_rev[0] = '\0';
         double tail_t0 = now_mono_ms_d();
+        int is_det_local = (fp_matched && fp_source[0] &&
+                            (strcmp(fp_source, "bill-split") == 0 || strcmp(fp_source, "dev-util") == 0));
         pool_begin_burst(&e->pool);
         if (fp_matched) {
             char fp_raw[640], fp_json[1280], fp_suffix[2048];
@@ -1341,37 +1507,79 @@ static void *gen_thread_entry(void *arg) {
                     prompt, h->arch_type, fp_tool, fp_query, fp_source, fp_title, fp_snippet,
                     fp_raw, sizeof(fp_raw), fp_json, sizeof(fp_json), fp_suffix, sizeof(fp_suffix)
                 ) == 0) {
-                int unt = tok_encode(&e->tok, fp_suffix, strlen(fp_suffix), aux_buf, 1024);
-                if (unt > 0) {
-                    e->gen_hist_len = 0;
-                    int fed_cnt = user_ntok;
-                    if (post_user_pos + (uint32_t)unt + (uint32_t)d->cfg.max_tokens >= e->model.header.max_seq_len &&
-                        e->prefix_len + (uint32_t)user_ntok + (uint32_t)unt < e->model.header.max_seq_len) {
-                        engine_reset_to_prefix(e);
-                        if (user_ntok > 0) {
-                            for (int i = 0; i < user_ntok; i++) itok_buf[i] = (int)tok_buf[i];
-                            engine_forward_tokens(e, itok_buf, user_ntok, 0);
+                if (is_det_local) {
+                    format_deterministic_answer(fp_source, fp_snippet, det_ans, sizeof(det_ans));
+                    char direct_suffix[768];
+                    if (is_qwen_family) {
+                        snprintf(direct_suffix, sizeof(direct_suffix),
+                                 "<|im_start|>assistant\n%s<|im_end|>\n", det_ans);
+                    } else {
+                        snprintf(direct_suffix, sizeof(direct_suffix),
+                                 "<start_of_turn>model\n%s<end_of_turn>\n", det_ans);
+                    }
+                    int dnt = tok_encode(&e->tok, direct_suffix, strlen(direct_suffix), aux_buf, 1024);
+                    if (dnt > 0) {
+                        e->gen_hist_len = 0;
+                        if (post_user_pos + (uint32_t)dnt + 16u >= e->model.header.max_seq_len &&
+                            e->prefix_len + (uint32_t)user_ntok + (uint32_t)dnt < e->model.header.max_seq_len) {
+                            engine_reset_to_prefix(e);
+                            if (user_ntok > 0) {
+                                for (int i = 0; i < user_ntok; i++) itok_buf[i] = (int)tok_buf[i];
+                                engine_forward_tokens(e, itok_buf, user_ntok, 0);
+                            }
+                        }
+                        int max_fit = (int)(e->model.header.max_seq_len - e->cur_pos);
+                        if (dnt <= max_fit) {
+                            for (int i = 0; i < dnt; i++) itok_buf[i] = (int)aux_buf[i];
+                            engine_forward_tokens(e, itok_buf, dnt, 0);
+                            fp_injected = 1;
+                            det_direct_done = 1;
+                            det_direct_toks = dnt;
+                            char esc_call[640], esc_src[48];
+                            biscuit_json_escape(fp_raw, esc_call, sizeof(esc_call));
+                            biscuit_json_escape(fp_source, esc_src, sizeof(esc_src));
+                            const char *ev_name = fp_tool[0] ? fp_tool : "calculate";
+                            snprintf(fp_cev, sizeof(fp_cev), "\"type\":\"tool_call\",\"name\":\"%s\",\"raw\":\"%s\"",
+                                     ev_name, esc_call);
+                            snprintf(fp_rev, sizeof(fp_rev),
+                                     "\"type\":\"tool_response\",\"name\":\"%s\",\"ok\":true,\"source\":\"%s\",\"ms\":%.1f,\"result\":%s",
+                                     ev_name, esc_src, fp_ms, fp_json);
                         }
                     }
-                    int max_fit = (int)(e->model.header.max_seq_len - e->cur_pos);
-                    if (unt <= max_fit) {
-                        for (int i = 0; i < unt; i++) itok_buf[i] = (int)aux_buf[i];
-                        engine_forward_tokens(e, itok_buf, unt, 1);
-                        fed_cnt += unt;
-                        fp_injected = 1;
-                        if (fed_cnt > 0) {
-                            pre_ms = (user_prefill_ms + (now_mono_ms_d() - tail_t0)) / (double)fed_cnt;
+                }
+                if (!det_direct_done) {
+                    int unt = tok_encode(&e->tok, fp_suffix, strlen(fp_suffix), aux_buf, 1024);
+                    if (unt > 0) {
+                        e->gen_hist_len = 0;
+                        int fed_cnt = user_ntok;
+                        if (post_user_pos + (uint32_t)unt + (uint32_t)d->cfg.max_tokens >= e->model.header.max_seq_len &&
+                            e->prefix_len + (uint32_t)user_ntok + (uint32_t)unt < e->model.header.max_seq_len) {
+                            engine_reset_to_prefix(e);
+                            if (user_ntok > 0) {
+                                for (int i = 0; i < user_ntok; i++) itok_buf[i] = (int)tok_buf[i];
+                                engine_forward_tokens(e, itok_buf, user_ntok, 0);
+                            }
                         }
+                        int max_fit = (int)(e->model.header.max_seq_len - e->cur_pos);
+                        if (unt <= max_fit) {
+                            for (int i = 0; i < unt; i++) itok_buf[i] = (int)aux_buf[i];
+                            engine_forward_tokens(e, itok_buf, unt, 1);
+                            fed_cnt += unt;
+                            fp_injected = 1;
+                            if (fed_cnt > 0) {
+                                pre_ms = (user_prefill_ms + (now_mono_ms_d() - tail_t0)) / (double)fed_cnt;
+                            }
 
-                        char esc_call[640], esc_src[48];
-                        biscuit_json_escape(fp_raw, esc_call, sizeof(esc_call));
-                        biscuit_json_escape(fp_source[0] ? fp_source : "fast-path", esc_src, sizeof(esc_src));
-                        const char *ev_name = fp_tool[0] ? fp_tool : "web_search";
-                        snprintf(fp_cev, sizeof(fp_cev), "\"type\":\"tool_call\",\"name\":\"%s\",\"raw\":\"%s\"",
-                                 ev_name, esc_call);
-                        snprintf(fp_rev, sizeof(fp_rev),
-                                 "\"type\":\"tool_response\",\"name\":\"%s\",\"ok\":true,\"source\":\"%s\",\"ms\":%.1f,\"result\":%s",
-                                 ev_name, esc_src, fp_ms, fp_json);
+                            char esc_call[640], esc_src[48];
+                            biscuit_json_escape(fp_raw, esc_call, sizeof(esc_call));
+                            biscuit_json_escape(fp_source[0] ? fp_source : "fast-path", esc_src, sizeof(esc_src));
+                            const char *ev_name = fp_tool[0] ? fp_tool : "web_search";
+                            snprintf(fp_cev, sizeof(fp_cev), "\"type\":\"tool_call\",\"name\":\"%s\",\"raw\":\"%s\"",
+                                     ev_name, esc_call);
+                            snprintf(fp_rev, sizeof(fp_rev),
+                                     "\"type\":\"tool_response\",\"name\":\"%s\",\"ok\":true,\"source\":\"%s\",\"ms\":%.1f,\"result\":%s",
+                                     ev_name, esc_src, fp_ms, fp_json);
+                        }
                     }
                 }
             }
@@ -1388,13 +1596,24 @@ static void *gen_thread_entry(void *arg) {
             pthread_mutex_lock(&d->lock);
             append_event_locked(d, fp_cev);
             append_event_locked(d, fp_rev);
+            if (det_direct_done) {
+                char esc_ans[640], ans_ev[DAEMON_EVENT_JSON - 64];
+                biscuit_json_escape(det_ans, esc_ans, sizeof(esc_ans));
+                snprintf(ans_ev, sizeof(ans_ev),
+                         "\"type\":\"token\",\"id\":0,\"text\":\"%s\",\"top5\":[],"
+                         "\"entropy\":0.000,\"fsm_state\":\"FREE\",\"fsm_allowed\":1,"
+                         "\"ms\":%.2f,\"cycles\":0,\"instrs\":0,\"gbps\":0.00",
+                         esc_ans, fp_ms);
+                append_event_locked(d, ans_ev);
+            }
             pthread_mutex_unlock(&d->lock);
         }
 
         biscuit_gen_cfg_t gcfg;
         gcfg.act_mode = act_mode;
         gcfg.fsm_enabled = fsm_on;
-        gcfg.temperature = d->cfg.temperature;
+        /* P1-6: Force greedy decoding on factual/grounded turns to prevent random number flips. */
+        gcfg.temperature = (fp_injected || arm_rag) ? 0.0f : d->cfg.temperature;
         gcfg.top_p = d->cfg.top_p;
         gcfg.repetition_penalty = d->cfg.repetition_penalty;
         gcfg.max_tokens = d->cfg.max_tokens;
@@ -1407,9 +1626,10 @@ static void *gen_thread_entry(void *arg) {
         memset(&rag_res, 0, sizeof(rag_res));
 
         char gen_text[2048];
-        int total_toks = 0;
+        int total_toks = det_direct_done ? det_direct_toks : 0;
+        int this_grounded = fp_injected ? 1 : 0;
 
-        for (int round = 0; round < 3; round++) {
+        for (int round = 0; !det_direct_done && round < 3; round++) {
             int rtoks = 0;
             uint32_t stop_id = UINT32_MAX;
             int cancelled = 0;
@@ -1428,27 +1648,22 @@ static void *gen_thread_entry(void *arg) {
             if (g_stop || cancelled) break;
 
             if (rag_restarted && rag_res.snippet[0]) {
+                this_grounded = 1;
+                gcfg.temperature = 0.0f;
                 int rnt = 0;
                 if (is_qwen3_5) {
                     char rag_suffix_str[2048];
-                    char today_str[16];
-                    tool_format_today_utc(today_str);
-                    char raw_q[192], esc_q[256], esc_src[48], esc_title[256], esc_snip[960];
+                    char raw_q[192], kv_json[1280];
                     const char *qsrc = rag_res.query[0] ? rag_res.query : prompt;
                     sanitize_xml_value(qsrc, raw_q, sizeof(raw_q));
-                    biscuit_json_escape(qsrc, esc_q, sizeof(esc_q));
-                    biscuit_json_escape(rag_res.source[0] ? rag_res.source : "wikipedia", esc_src, sizeof(esc_src));
-                    biscuit_json_escape(rag_res.title, esc_title, sizeof(esc_title));
-                    biscuit_json_escape(rag_res.snippet, esc_snip, sizeof(esc_snip));
+                    build_slim_kv_json(rag_res.title, rag_res.snippet, kv_json, sizeof(kv_json));
                     snprintf(
                         rag_suffix_str, sizeof(rag_suffix_str),
                         "<|im_start|>assistant\n<think>\n\n</think>\n\n"
                         "<tool_call>\n<function=web_search>\n<parameter=query>\n%s\n</parameter>\n</function>\n</tool_call><|im_end|>\n"
-                        "<|im_start|>user\n<tool_response>\n"
-                        "{\"ok\":true,\"today\":\"%s\",\"query\":\"%s\",\"source\":\"%s\",\"title\":\"%s\",\"snippet\":\"%s\"}\n"
-                        "</tool_response><|im_end|>\n"
+                        "<|im_start|>user\n<tool_response>%s</tool_response><|im_end|>\n"
                         "<|im_start|>assistant\n<think>\n\n</think>\n\n",
-                        raw_q, today_str, esc_q, esc_src, esc_title, esc_snip
+                        raw_q, kv_json
                     );
                     rnt = tok_encode(&e->tok, rag_suffix_str, strlen(rag_suffix_str), aux_buf, 1024);
                     if (rnt > 0) {
@@ -1478,22 +1693,16 @@ static void *gen_thread_entry(void *arg) {
                     }
                 } else if (is_qwen_family) {
                     char rag_suffix_str[2048];
-                    char today_str[16];
-                    tool_format_today_utc(today_str);
-                    char esc_q[256], esc_src[48], esc_title[256], esc_snip[960];
+                    char esc_q[256], kv_json[1280];
                     biscuit_json_escape(rag_res.query[0] ? rag_res.query : prompt, esc_q, sizeof(esc_q));
-                    biscuit_json_escape(rag_res.source[0] ? rag_res.source : "wikipedia", esc_src, sizeof(esc_src));
-                    biscuit_json_escape(rag_res.title, esc_title, sizeof(esc_title));
-                    biscuit_json_escape(rag_res.snippet, esc_snip, sizeof(esc_snip));
+                    build_slim_kv_json(rag_res.title, rag_res.snippet, kv_json, sizeof(kv_json));
                     snprintf(
                         rag_suffix_str, sizeof(rag_suffix_str),
                         "<|im_start|>assistant\n<think>\n\n</think>\n\n"
                         "<tool_call>\n{\"name\": \"web_search\", \"arguments\": {\"query\": \"%s\"}}\n</tool_call><|im_end|>\n"
-                        "<|im_start|>user\n<tool_response>\n"
-                        "{\"ok\": true, \"today\": \"%s\", \"query\": \"%s\", \"source\": \"%s\", \"title\": \"%s\", \"snippet\": \"%s\"}\n"
-                        "</tool_response><|im_end|>\n"
+                        "<|im_start|>user\n<tool_response>%s</tool_response><|im_end|>\n"
                         "<|im_start|>assistant\n<think>\n\n</think>\n\n",
-                        esc_q, today_str, esc_q, esc_src, esc_title, esc_snip
+                        esc_q, kv_json
                     );
                     rnt = tok_encode(&e->tok, rag_suffix_str, strlen(rag_suffix_str), aux_buf, 1024);
                     if (rnt > 0) {
@@ -1590,6 +1799,8 @@ static void *gen_thread_entry(void *arg) {
                     if (strcmp(call.args[ai].key, "query") == 0 && call.args[ai].type == TVAL_STR && call.args[ai].str_val[0]) {
                         char rewritten[256];
                         if (tool_preserve_search_intent(prompt, call.args[ai].str_val, rewritten, sizeof(rewritten))) {
+                            fprintf(stderr, "biscuit-llm: search intent rewrite '%s' -> '%s' (prompt='%s')\n",
+                                    call.args[ai].str_val, rewritten, prompt);
                             snprintf(call.args[ai].str_val, sizeof(call.args[ai].str_val), "%s", rewritten);
                         }
                         break;
@@ -1598,6 +1809,10 @@ static void *gen_thread_entry(void *arg) {
             }
             double t_tool0 = now_mono_ms_d();
             int ok_rc = tool_execute_for_arch(&call, d->cfg.blood_addr, h->arch_type, tool_resp, sizeof(tool_resp), json_resp, sizeof(json_resp));
+            if (ok_rc == 0) {
+                this_grounded = 1;
+                gcfg.temperature = 0.0f;
+            }
             double t_tool_ms = now_mono_ms_d() - t_tool0;
             char tool_src[48], esc_tool_src[64];
             tool_src[0] = esc_tool_src[0] = '\0';
@@ -1647,6 +1862,12 @@ static void *gen_thread_entry(void *arg) {
         pthread_mutex_lock(&d->lock);
         d->generating = 0;
         d->active_last_active_ms = now_mono_ms();
+        if (is_verify_req) {
+            if (this_grounded) d->last_turn_grounded = 1;
+        } else {
+            snprintf(d->last_user_prompt, sizeof(d->last_user_prompt), "%s", prompt);
+            d->last_turn_grounded = this_grounded;
+        }
         d->status_ver++;
         append_event_locked(d, done_ev);
         maintenance_locked(d, now_mono_ms());
@@ -1763,7 +1984,7 @@ static int format_status_json_locked(
         int is_active = (d->active_hash[0] && strcmp(d->active_hash, vhash) == 0);
         int qi = find_in_queue_locked(d, vhash);
         int qpos = qi >= 0 ? (qi + 1) : 0;
-        int64_t rem_ms = is_active ? (LEASE_MAX_MS - (now_ms - d->active_started_ms)) : 0;
+        int64_t rem_ms = is_active ? (effective_lease_max_ms(d->queue_len) - (now_ms - d->active_started_ms)) : 0;
         if (rem_ms < 0) rem_ms = 0;
         int64_t idle_ms = is_active ? (now_ms - d->active_last_active_ms) : 0;
         int prompts_left = is_active ? (LEASE_MAX_PROMPTS - d->prompts_used) : 0;
@@ -2044,7 +2265,7 @@ static int handle_http_request(daemon_state_t *d, int fd, const char *raw, sse_c
         int is_active = (d->active_hash[0] && strcmp(d->active_hash, vhash) == 0);
         qi = find_in_queue_locked(d, vhash);
         int qpos = qi >= 0 ? (qi + 1) : 0;
-        int64_t rem_ms = is_active ? (LEASE_MAX_MS - (now_ms - d->active_started_ms)) : 0;
+        int64_t rem_ms = is_active ? (effective_lease_max_ms(d->queue_len) - (now_ms - d->active_started_ms)) : 0;
         if (rem_ms < 0) rem_ms = 0;
         int64_t idle_ms = is_active ? (now_ms - d->active_last_active_ms) : 0;
         int prompts_left = is_active ? (LEASE_MAX_PROMPTS - d->prompts_used) : 0;
@@ -2114,6 +2335,8 @@ static int handle_http_request(daemon_state_t *d, int fd, const char *raw, sse_c
             if (d->active_hash[0] && strcmp(d->active_hash, vhash) == 0) {
                 d->active_hash[0] = '\0';
                 d->prompts_used = 0;
+                d->last_user_prompt[0] = '\0';
+                d->last_turn_grounded = 0;
                 d->cancel_gen = 1;
                 d->status_ver++;
                 append_event_locked(d, "\"type\":\"lease_change\",\"event\":\"released\",\"reason\":\"voluntary\"");
@@ -2143,6 +2366,8 @@ static int handle_http_request(daemon_state_t *d, int fd, const char *raw, sse_c
             d->active_last_active_ms = now_ms;
             d->active_last_seen_ms = now_ms;
             d->prompts_used = 0;
+            d->last_user_prompt[0] = '\0';
+            d->last_turn_grounded = 0;
             d->need_kv_reset = 1;
             pthread_cond_signal(&d->gen_cv);
             char ev[160];
@@ -2165,7 +2390,7 @@ static int handle_http_request(daemon_state_t *d, int fd, const char *raw, sse_c
 
         int qi = find_in_queue_locked(d, vhash);
         int qpos = qi >= 0 ? qi + 1 : 0;
-        int64_t rem_ms = is_active ? (LEASE_MAX_MS - (now_ms - d->active_started_ms)) : 0;
+        int64_t rem_ms = is_active ? (effective_lease_max_ms(d->queue_len) - (now_ms - d->active_started_ms)) : 0;
         if (rem_ms < 0) rem_ms = 0;
         int n = snprintf(
             resp, sizeof(resp),
