@@ -64,6 +64,21 @@ typedef struct {
     uint32_t      snap_cap[BSCT_MAX_LAYERS];
     uint32_t      prefix_cap;
 
+    /* BSCT v3 Qwen3.5 Gated DeltaNet live state (FP32 or FP16) + FP16 prefix snapshot */
+    void         *dn_state[BSCT_MAX_LAYERS];
+    uint16_t     *dn_snap[BSCT_MAX_LAYERS];
+    float        *dn_conv_state[BSCT_MAX_LAYERS];
+    uint16_t     *dn_conv_snap[BSCT_MAX_LAYERS];
+    float        *dn_z_b;
+    float        *dn_y_b;
+    float        *dn_a_b;
+    float        *dn_b_b;
+    float        *dn_conv_out;
+    float        *dn_decay;
+    float        *dn_beta;
+    float        *q_tmp;
+    float        *attn_gate_b;
+
     float *x;
     float *h;
     float *qkv;

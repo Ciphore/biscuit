@@ -58,10 +58,30 @@ void vec_add(float *dst, const float *src, int n);
 void vec_scale(float *dst, float s, int n);
 void vec_rope_precompute(const float *inv_freq, int half_dim, int pos, float *cos_out, float *sin_out);
 void vec_rope_apply(float *v, int n_heads, int head_dim, const float *cos_t, const float *sin_t);
+void vec_rope_apply_partial(float *v, int n_heads, int head_dim, int rotary_dim, const float *cos_t, const float *sin_t);
 void vec_gelu_tanh_mul(float *out, const float *gate, const float *up, int n);
 void vec_silu_mul(float *out, const float *gate, const float *up, int n);
+void vec_sigmoid_mul(float *out, const float *x, const float *gate, int n);
 void vec_store_kv_f16(uint16_t *dst_f16, const float *src, int n);
+void vec_load_f16_to_f32(float *dst, const uint16_t *src_f16, int n);
 void kv_quantize_q8_0(block_q8_0_t *dst, const float *src, int n);
+
+/* Qwen3.5 Gated DeltaNet helpers (pure ARMv8.0 NEON, ZERO FP16 ALU / LSE / DOT) */
+void gemm_f16_matvec(const uint16_t *w, const float *x_in, int in_stride, float *y_out, int out_stride, int N, int K, int B);
+void vec_causal_conv1d_step(float *out_silu, const float *x_in, float *conv_state, const float *weight, int conv_dim, int conv_k);
+void vec_dn_gated_rms_norm(float *out, const float *o, const float *z, const float *weight, int n_heads, int v_head_dim, float eps);
+void gated_delta_step_head(
+    float *o_h,
+    void *state_h,
+    int state_is_fp16,
+    const float *q_h,
+    const float *k_h,
+    const float *v_h,
+    float decay,
+    float beta,
+    int k_dim,
+    int v_dim
+);
 void vec_attn_mqa_layer(
     float *attn_out,
     const float *q,
@@ -110,10 +130,11 @@ int biscuit_pin_cpu(int cpu);
 #define POOL_IDLE   1
 #define POOL_STOP   2
 
-#define POOL_JOB_GEMV     0
-#define POOL_JOB_ATTN_F16 1
-#define POOL_JOB_ATTN_Q8  2
-#define POOL_JOB_GEMM_Q4  3
+#define POOL_JOB_GEMV       0
+#define POOL_JOB_ATTN_F16   1
+#define POOL_JOB_ATTN_Q8    2
+#define POOL_JOB_GEMM_Q4    3
+#define POOL_JOB_DELTA_STEP 4
 
 struct biscuit_pool;
 typedef struct {
@@ -167,6 +188,20 @@ typedef struct biscuit_pool {
     int          attn_window;
     int          attn_cache_cap;
     float        attn_scale;
+
+    /* Parallel Gated DeltaNet job descriptor */
+    float       *dn_out;
+    void        *dn_state;
+    int          dn_state_fp16;
+    const float *dn_q;
+    const float *dn_k;
+    const float *dn_v;
+    const float *dn_decay;
+    const float *dn_beta;
+    int          dn_nk_heads;
+    int          dn_nv_heads;
+    int          dn_k_dim;
+    int          dn_v_dim;
 } biscuit_pool_t;
 
 int  pool_init(biscuit_pool_t *p, int num_threads);
@@ -222,6 +257,21 @@ void pool_dispatch_attn_q8(
     int window,
     int cache_cap,
     float attn_scale
+);
+void pool_dispatch_delta_step(
+    biscuit_pool_t *p,
+    float *dn_out,
+    void *dn_state,
+    int state_is_fp16,
+    const float *q,
+    const float *k,
+    const float *v,
+    const float *decay,
+    const float *beta,
+    int nk_heads,
+    int nv_heads,
+    int k_dim,
+    int v_dim
 );
 
 #endif /* BISCUIT_KERNELS_H */

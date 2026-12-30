@@ -101,9 +101,10 @@ const char *bsct_quant_name(uint32_t quant) {
 
 const char *bsct_arch_name(uint32_t arch) {
     switch (arch) {
-        case BSCT_ARCH_GEMMA3: return "gemma3";
-        case BSCT_ARCH_QWEN3:  return "qwen3";
-        default:               return "unknown";
+        case BSCT_ARCH_GEMMA3:  return "gemma3";
+        case BSCT_ARCH_QWEN3:   return "qwen3";
+        case BSCT_ARCH_QWEN3_5: return "qwen3_5";
+        default:                return "unknown";
     }
 }
 
@@ -196,7 +197,7 @@ int bsct_load(bsct_model_t *m, const char *path, char *err_buf, size_t err_cap) 
         set_err(err_buf, err_cap, "bad BSCT magic");
         return -1;
     }
-    if (h->version != BSCT_VERSION && h->version != BSCT_VERSION_V2) {
+    if (h->version != BSCT_VERSION && h->version != BSCT_VERSION_V2 && h->version != BSCT_VERSION_V3) {
         bsct_close(m);
         set_err(err_buf, err_cap, "unsupported BSCT version");
         return -1;
@@ -219,14 +220,30 @@ int bsct_load(bsct_model_t *m, const char *path, char *err_buf, size_t err_cap) 
         h->q8_gate_up_mask = 0;
         h->q8_down_mask = 0;
     }
+    if (h->version != BSCT_VERSION_V3) {
+        h->q35_flags = 0;
+        h->full_attn_interval = 0;
+        h->full_attn_mask = 0;
+        h->linear_num_k_heads = 0;
+        h->linear_num_v_heads = 0;
+        h->linear_key_head_dim = 0;
+        h->linear_val_head_dim = 0;
+        h->linear_conv_kernel = 0;
+        h->rotary_dim = 0;
+    }
     if ((h->tensor_quant_flags & ~BSCT_TQF_PER_TENSOR_Q8) != 0u) {
         bsct_close(m);
         set_err(err_buf, err_cap, "unsupported tensor_quant_flags");
         return -1;
     }
-    if (h->arch_type != BSCT_ARCH_GEMMA3 && h->arch_type != BSCT_ARCH_QWEN3) {
+    if (h->arch_type != BSCT_ARCH_GEMMA3 && h->arch_type != BSCT_ARCH_QWEN3 && h->arch_type != BSCT_ARCH_QWEN3_5) {
         bsct_close(m);
         set_err(err_buf, err_cap, "unsupported BSCT arch_type");
+        return -1;
+    }
+    if (h->arch_type == BSCT_ARCH_QWEN3_5 && (h->q35_flags & ~BSCT_Q35_FLAG_DN_STATE_FP16) != 0u) {
+        bsct_close(m);
+        set_err(err_buf, err_cap, "unsupported BSCT q35_flags");
         return -1;
     }
     if (h->kv_quant != BSCT_KV_FP16 && h->kv_quant != BSCT_KV_Q8_0) {
@@ -297,7 +314,8 @@ int bsct_load(bsct_model_t *m, const char *path, char *err_buf, size_t err_cap) 
         set_err(err_buf, err_cap, "unsupported act_quant_default");
         return -1;
     }
-    if (h->arch_type == BSCT_ARCH_QWEN3 && (!isfinite(h->rope_local_theta) || h->rope_local_theta <= 0.0f)) {
+    if ((h->arch_type == BSCT_ARCH_QWEN3 || h->arch_type == BSCT_ARCH_QWEN3_5) &&
+        (!isfinite(h->rope_local_theta) || h->rope_local_theta <= 0.0f)) {
         h->rope_local_theta = h->rope_global_theta;
     }
     if (!isfinite(h->rope_local_theta) || h->rope_local_theta <= 0.0f ||
@@ -311,17 +329,68 @@ int bsct_load(bsct_model_t *m, const char *path, char *err_buf, size_t err_cap) 
 
     uint32_t q_dim = h->num_heads * h->head_dim;
     uint32_t kv_dim = h->num_kv_heads * h->head_dim;
-    uint32_t qkv_dim = q_dim + 2u * kv_dim;
+    uint32_t qkv_dim = (h->arch_type == BSCT_ARCH_QWEN3_5)
+        ? (2u * q_dim + 2u * kv_dim)
+        : (q_dim + 2u * kv_dim);
     uint32_t gu_dim = 2u * h->intermediate_size;
 
-    if (!valid_matrix_dims(h->lm_head_quant, h->vocab_size, h->hidden_size) ||
-        !valid_matrix_dims(h->body_quant, qkv_dim, h->hidden_size) ||
-        !valid_matrix_dims(h->body_quant, h->hidden_size, q_dim) ||
-        !valid_matrix_dims(h->body_quant, gu_dim, h->hidden_size) ||
-        !valid_matrix_dims(h->body_quant, h->hidden_size, h->intermediate_size)) {
-        bsct_close(m);
-        set_err(err_buf, err_cap, "matrix dimensions incompatible with quantization tile alignment");
-        return -1;
+    uint32_t lin_k_dim = 0, lin_v_dim = 0, conv_dim = 0;
+    uint32_t has_full = 0, has_lin = 0;
+    if (h->arch_type == BSCT_ARCH_QWEN3_5) {
+        if (h->full_attn_mask == 0 && h->full_attn_interval > 0) {
+            for (uint32_t l = 0; l < h->num_layers; l++) {
+                if (((l + 1u) % h->full_attn_interval) == 0u) {
+                    h->full_attn_mask |= (1ULL << l);
+                }
+            }
+        }
+        if (h->rotary_dim == 0) h->rotary_dim = h->head_dim;
+        if (h->rotary_dim > h->head_dim || (h->rotary_dim % 2u) != 0) {
+            bsct_close(m);
+            set_err(err_buf, err_cap, "invalid Qwen3.5 rotary_dim");
+            return -1;
+        }
+        for (uint32_t l = 0; l < h->num_layers; l++) {
+            if (h->full_attn_mask & (1ULL << l)) has_full = 1;
+            else has_lin = 1;
+        }
+        if (has_lin) {
+            if (h->linear_num_k_heads == 0 || h->linear_num_v_heads == 0 ||
+                (h->linear_num_v_heads % h->linear_num_k_heads) != 0 ||
+                h->linear_key_head_dim == 0 || h->linear_val_head_dim == 0 ||
+                (h->linear_key_head_dim % 4u) != 0 || (h->linear_val_head_dim % 4u) != 0 ||
+                h->linear_key_head_dim > 256u || h->linear_val_head_dim > 256u ||
+                h->linear_conv_kernel < 1u || h->linear_conv_kernel > 16u) {
+                bsct_close(m);
+                set_err(err_buf, err_cap, "invalid Qwen3.5 linear_attn hyperparameters");
+                return -1;
+            }
+            lin_k_dim = h->linear_num_k_heads * h->linear_key_head_dim;
+            lin_v_dim = h->linear_num_v_heads * h->linear_val_head_dim;
+            conv_dim = 2u * lin_k_dim + lin_v_dim;
+        }
+        if (!valid_matrix_dims(h->lm_head_quant, h->vocab_size, h->hidden_size) ||
+            (has_full && (!valid_matrix_dims(h->body_quant, qkv_dim, h->hidden_size) ||
+                          !valid_matrix_dims(h->body_quant, h->hidden_size, q_dim))) ||
+            (has_lin && (!valid_matrix_dims(h->body_quant, conv_dim, h->hidden_size) ||
+                         !valid_matrix_dims(h->body_quant, lin_v_dim, h->hidden_size) ||
+                         !valid_matrix_dims(h->body_quant, h->hidden_size, lin_v_dim))) ||
+            !valid_matrix_dims(h->body_quant, gu_dim, h->hidden_size) ||
+            !valid_matrix_dims(h->body_quant, h->hidden_size, h->intermediate_size)) {
+            bsct_close(m);
+            set_err(err_buf, err_cap, "Qwen3.5 matrix dimensions incompatible with quantization tile alignment");
+            return -1;
+        }
+    } else {
+        if (!valid_matrix_dims(h->lm_head_quant, h->vocab_size, h->hidden_size) ||
+            !valid_matrix_dims(h->body_quant, qkv_dim, h->hidden_size) ||
+            !valid_matrix_dims(h->body_quant, h->hidden_size, q_dim) ||
+            !valid_matrix_dims(h->body_quant, gu_dim, h->hidden_size) ||
+            !valid_matrix_dims(h->body_quant, h->hidden_size, h->intermediate_size)) {
+            bsct_close(m);
+            set_err(err_buf, err_cap, "matrix dimensions incompatible with quantization tile alignment");
+            return -1;
+        }
     }
 
     if ((h->vocab_table_offset & 63ULL) != 0 ||
@@ -360,7 +429,7 @@ int bsct_load(bsct_model_t *m, const char *path, char *err_buf, size_t err_cap) 
     size_t down_b = bsct_matrix_bytes(h->body_quant, h->hidden_size, h->intermediate_size);
 
     int use_pt_q8 = (h->tensor_quant_flags & BSCT_TQF_PER_TENSOR_Q8) != 0u;
-    if (use_pt_q8) {
+    if (use_pt_q8 && h->arch_type != BSCT_ARCH_QWEN3_5) {
         if ((h->q8_qkv_mask && !valid_matrix_dims(BSCT_QUANT_Q8_0_ROW, qkv_dim, h->hidden_size)) ||
             (h->q8_o_mask && !valid_matrix_dims(BSCT_QUANT_Q8_0_ROW, h->hidden_size, q_dim)) ||
             (h->q8_gate_up_mask && !valid_matrix_dims(BSCT_QUANT_Q8_0_ROW, gu_dim, h->hidden_size)) ||
@@ -371,7 +440,106 @@ int bsct_load(bsct_model_t *m, const char *path, char *err_buf, size_t err_cap) 
         }
     }
 
-    if (h->arch_type == BSCT_ARCH_QWEN3) {
+    if (h->arch_type == BSCT_ARCH_QWEN3_5) {
+        size_t lin_qkv_b = has_lin ? bsct_matrix_bytes(h->body_quant, conv_dim, h->hidden_size) : 0;
+        size_t lin_z_b   = has_lin ? bsct_matrix_bytes(h->body_quant, lin_v_dim, h->hidden_size) : 0;
+        size_t lin_o_b   = has_lin ? bsct_matrix_bytes(h->body_quant, h->hidden_size, lin_v_dim) : 0;
+        size_t lin_ab_b  = has_lin ? ((size_t)h->linear_num_v_heads * h->hidden_size * 2u) : 0;
+        size_t conv_b    = has_lin ? ((size_t)conv_dim * h->linear_conv_kernel * 4u) : 0;
+        size_t nv_f32_b  = (size_t)h->linear_num_v_heads * 4u;
+        size_t dn_norm_b = (size_t)h->linear_val_head_dim * 4u;
+
+        for (uint32_t l = 0; l < h->num_layers; l++) {
+            bsct_layer_t *ly = &m->layers[l];
+            uint64_t bit = 1ULL << l;
+            int is_full = (h->full_attn_mask & bit) != 0ULL;
+            ly->is_full_attn = (uint8_t)(is_full ? 1 : 0);
+            uint32_t qq = (use_pt_q8 && (h->q8_qkv_mask & bit)) ? BSCT_QUANT_Q8_0_ROW : h->body_quant;
+            uint32_t oq = (use_pt_q8 && (h->q8_o_mask & bit)) ? BSCT_QUANT_Q8_0_ROW : h->body_quant;
+            uint32_t gq = (use_pt_q8 && (h->q8_gate_up_mask & bit)) ? BSCT_QUANT_Q8_0_ROW : h->body_quant;
+            uint32_t dq = (use_pt_q8 && (h->q8_down_mask & bit)) ? BSCT_QUANT_Q8_0_ROW : h->body_quant;
+            ly->qkv_quant = (uint8_t)qq;
+            ly->o_quant = (uint8_t)oq;
+            ly->z_quant = (uint8_t)h->body_quant;
+            ly->gate_up_quant = (uint8_t)gq;
+            ly->down_quant = (uint8_t)dq;
+
+            ly->input_layernorm = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->hidden_size * 4ULL);
+            if (!ly->input_layernorm) {
+                bsct_close(m);
+                set_err(err_buf, err_cap, "truncated Qwen3.5 input_layernorm");
+                return -1;
+            }
+            if (is_full) {
+                if ((qq == BSCT_QUANT_Q8_0_ROW && !valid_matrix_dims(qq, qkv_dim, h->hidden_size)) ||
+                    (oq == BSCT_QUANT_Q8_0_ROW && !valid_matrix_dims(oq, h->hidden_size, q_dim))) {
+                    bsct_close(m);
+                    set_err(err_buf, err_cap, "Qwen3.5 full_attn Q8_0 dims invalid");
+                    return -1;
+                }
+                size_t l_qkv_b = (qq == h->body_quant) ? qkv_b : bsct_matrix_bytes(qq, qkv_dim, h->hidden_size);
+                size_t l_o_b   = (oq == h->body_quant) ? o_b   : bsct_matrix_bytes(oq, h->hidden_size, q_dim);
+                ly->q_norm   = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->head_dim * 4ULL);
+                ly->k_norm   = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->head_dim * 4ULL);
+                ly->qkv_proj = take_tensor(m->map_base, h->total_bytes, &cursor, l_qkv_b);
+                ly->o_proj   = take_tensor(m->map_base, h->total_bytes, &cursor, l_o_b);
+                if (!ly->q_norm || !ly->k_norm || !ly->qkv_proj || !ly->o_proj) {
+                    bsct_close(m);
+                    set_err(err_buf, err_cap, "truncated Qwen3.5 full_attn tensors");
+                    return -1;
+                }
+                m->body_bytes += l_qkv_b + l_o_b;
+            } else {
+                if ((qq == BSCT_QUANT_Q8_0_ROW && !valid_matrix_dims(qq, conv_dim, h->hidden_size)) ||
+                    (oq == BSCT_QUANT_Q8_0_ROW && !valid_matrix_dims(oq, h->hidden_size, lin_v_dim))) {
+                    bsct_close(m);
+                    set_err(err_buf, err_cap, "Qwen3.5 linear_attn Q8_0 dims invalid");
+                    return -1;
+                }
+                size_t l_qkv_b = (qq == h->body_quant) ? lin_qkv_b : bsct_matrix_bytes(qq, conv_dim, h->hidden_size);
+                size_t l_o_b   = (oq == h->body_quant) ? lin_o_b   : bsct_matrix_bytes(oq, h->hidden_size, lin_v_dim);
+                ly->qkv_proj  = take_tensor(m->map_base, h->total_bytes, &cursor, l_qkv_b);
+                ly->in_proj_z = take_tensor(m->map_base, h->total_bytes, &cursor, lin_z_b);
+                ly->in_proj_a = (const uint16_t *)take_tensor(m->map_base, h->total_bytes, &cursor, lin_ab_b);
+                ly->in_proj_b = (const uint16_t *)take_tensor(m->map_base, h->total_bytes, &cursor, lin_ab_b);
+                ly->conv1d    = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, conv_b);
+                ly->dt_bias   = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, nv_f32_b);
+                ly->A_log     = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, nv_f32_b);
+                ly->dn_norm   = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, dn_norm_b);
+                ly->o_proj    = take_tensor(m->map_base, h->total_bytes, &cursor, l_o_b);
+                if (!ly->qkv_proj || !ly->in_proj_z || !ly->in_proj_a || !ly->in_proj_b ||
+                    !ly->conv1d || !ly->dt_bias || !ly->A_log || !ly->dn_norm || !ly->o_proj) {
+                    bsct_close(m);
+                    set_err(err_buf, err_cap, "truncated Qwen3.5 linear_attn tensors");
+                    return -1;
+                }
+                m->body_bytes += l_qkv_b + lin_z_b + 2u * lin_ab_b + conv_b + l_o_b;
+            }
+            if ((gq == BSCT_QUANT_Q8_0_ROW && !valid_matrix_dims(gq, gu_dim, h->hidden_size)) ||
+                (dq == BSCT_QUANT_Q8_0_ROW && !valid_matrix_dims(dq, h->hidden_size, h->intermediate_size))) {
+                bsct_close(m);
+                set_err(err_buf, err_cap, "Qwen3.5 MLP Q8_0 dims invalid");
+                return -1;
+            }
+            size_t l_gu_b   = (gq == h->body_quant) ? gu_b   : bsct_matrix_bytes(gq, gu_dim, h->hidden_size);
+            size_t l_down_b = (dq == h->body_quant) ? down_b : bsct_matrix_bytes(dq, h->hidden_size, h->intermediate_size);
+            ly->post_attention_layernorm = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->hidden_size * 4ULL);
+            ly->gate_up_proj = take_tensor(m->map_base, h->total_bytes, &cursor, l_gu_b);
+            ly->down_proj    = take_tensor(m->map_base, h->total_bytes, &cursor, l_down_b);
+            if (!ly->post_attention_layernorm || !ly->gate_up_proj || !ly->down_proj) {
+                bsct_close(m);
+                set_err(err_buf, err_cap, "truncated Qwen3.5 MLP tensors");
+                return -1;
+            }
+            m->body_bytes += l_gu_b + l_down_b;
+        }
+        m->final_norm = (const float *)take_tensor(m->map_base, h->total_bytes, &cursor, (uint64_t)h->hidden_size * 4ULL);
+        if (!m->final_norm) {
+            bsct_close(m);
+            set_err(err_buf, err_cap, "truncated Qwen3.5 final_norm");
+            return -1;
+        }
+    } else if (h->arch_type == BSCT_ARCH_QWEN3) {
         for (uint32_t l = 0; l < h->num_layers; l++) {
             bsct_layer_t *ly = &m->layers[l];
             uint64_t bit = 1ULL << l;

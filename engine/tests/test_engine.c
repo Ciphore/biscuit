@@ -23,6 +23,11 @@
 #include <time.h>
 #include <unistd.h>
 
+extern void biscuit_format_date_utc_ymd_day(time_t t, char ymd[16], char day_name[16]);
+extern int  biscuit_format_qwen35_system_prefix(char *buf, size_t cap, const char *date_iso, const char *day_name);
+extern void biscuit_daemon_set_pinned_qwen35_date(const char *ymd);
+extern int  biscuit_should_use_micro_think(const char *prompt);
+
 static uint64_t g_rng = 0xfeedfacecafebeefULL;
 static uint64_t rng_next(void) {
     uint64_t x = g_rng;
@@ -2646,14 +2651,817 @@ static void test_zero_key_providers(void) {
     printf("PASS: test_zero_key_providers (unit-convert, coinbase, er-api, espn, hn, dict/urban, grokipedia OK)\n");
 }
 
+/* -------------------------------------------------------------------------
+ * Phase 2B tests: Qwen3.5 XML FSM, XML parser, translate & fast-path router
+ * ------------------------------------------------------------------------- */
+static void build_test_qwen35_bsct_v3(const char *path, uint32_t maxs, int mode) {
+    /* mode 0: random weights (for FSM, live-date repin, unit-convert fast-path, Auto-RAG)
+     * mode 1: deterministic Markov XML tool-call chain: "\n\n" -> <tool_call><function=calculate><parameter=expression>6*7</parameter></function></tool_call>
+     * mode 2: no-stop random weights (zeroes stop/think_end/tc_start rows so micro-<think> hits 36-token cap deterministically) */
+    const uint32_t V = 320, H = 64, FF = 128, L = 2, NH = 4, NKV = 2, HD = 32, ROT = 16;
+    const uint32_t NKH = 2, NVH = 4, KD = 16, VD = 16, CK = 4;
+
+    uint16_t b2u[256];
+    uint8_t direct[256];
+    memset(direct, 0, sizeof(direct));
+    for (int b = 0x21; b <= 0x7E; b++) direct[b] = 1;
+    for (int b = 0xA1; b <= 0xAC; b++) direct[b] = 1;
+    for (int b = 0xAE; b <= 0xFF; b++) direct[b] = 1;
+    uint16_t extra = 0x100u;
+    for (int b = 0; b < 256; b++) b2u[b] = direct[b] ? (uint16_t)b : extra++;
+
+    uint8_t vbuf[32768];
+    memset(vbuf, 0, sizeof(vbuf));
+    uint8_t *vp = vbuf + 16;
+    for (uint32_t b = 0; b < 256; b++) {
+        char u[4];
+        gpt2_cp_utf8(b2u[b], u);
+        add_tok(&vp, u, 0);
+    }
+    const char *q35_specials[9] = {
+        "<|endoftext|>", "<|im_start|>", "<|im_end|>",
+        "<think>", "</think>", "<tool_call>", "</tool_call>",
+        "<tool_response>", "</tool_response>"
+    };
+    for (int i = 0; i < 9; i++) add_tok(&vp, q35_specials[i], 1); /* IDs 256..264 */
+
+    /* IDs 265..290: XML grammar pieces (using GPT-2 byte encoding: '\n' -> 0x0A -> U+010A = \xc4\x8a, ' ' -> \xc4\xa0) */
+    const char *xml_pieces[26] = {
+        "<function=",                              /* 265 */
+        "calculate>\xc4\x8a",                      /* 266 */
+        "<parameter=expression>\xc4\x8a",          /* 267 */
+        "6*7",                                     /* 268 */
+        "\xc4\x8a</parameter>\xc4\x8a",            /* 269 */
+        "</function>\xc4\x8a",                     /* 270 */
+        "\xc4\x8a\xc4\x8a",                        /* 271: "\n\n" */
+        "set_ring_light>\xc4\x8a",                 /* 272 */
+        "get_device_telemetry>\xc4\x8a",           /* 273 */
+        "get_weather>\xc4\x8a",                    /* 274 */
+        "get_time>\xc4\x8a",                       /* 275 */
+        "web_search>\xc4\x8a",                     /* 276 */
+        "translate>\xc4\x8a",                      /* 277 */
+        "<parameter=brightness>\xc4\x8a",          /* 278 */
+        "<parameter=pattern>\xc4\x8a",             /* 279 */
+        "<parameter=location>\xc4\x8a",            /* 280 */
+        "<parameter=timezone>\xc4\x8a",            /* 281 */
+        "<parameter=query>\xc4\x8a",               /* 282 */
+        "<parameter=text>\xc4\x8a",                /* 283 */
+        "<parameter=target_lang>\xc4\x8a",         /* 284 */
+        "<parameter=source_lang>\xc4\x8a",         /* 285 */
+        "aurora",                                  /* 286 */
+        "hello",                                   /* 287 */
+        "es",                                      /* 288 */
+        "en",                                      /* 289 */
+        "Tokyo"                                    /* 290 */
+    };
+    for (int i = 0; i < 26; i++) add_tok(&vp, xml_pieces[i], 0);
+    for (uint32_t i = 291; i < V; i++) {
+        char pad[16];
+        snprintf(pad, sizeof(pad), "q%u", i);
+        add_tok(&vp, pad, 0);
+    }
+
+    /* Single merge so "\n\n" encodes atomically to 271 (needed by mode 1 Markov trigger). */
+    uint32_t num_merges = 0;
+    write_u32(&vp, (uint32_t)0x0A); write_u32(&vp, (uint32_t)0x0A); write_u32(&vp, 271); num_merges++;
+
+    uint8_t *vh = vbuf;
+    write_u32(&vh, V); write_u32(&vh, num_merges); write_u32(&vh, 0); write_u32(&vh, 0);
+    uint64_t vbytes = (uint64_t)(vp - vbuf);
+    uint64_t woff = bsct_align64(512 + vbytes);
+
+    uint32_t q_dim = NH * HD, kv_dim = NKV * HD, qkv_dim = 2u * q_dim + 2u * kv_dim;
+    uint32_t lin_k_dim = NKH * KD, lin_v_dim = NVH * VD, conv_dim = 2u * lin_k_dim + lin_v_dim;
+    size_t embed_b   = bsct_matrix_bytes(BSCT_QUANT_Q4_0_TILE, V, H);
+    size_t lin_qkv_b = bsct_matrix_bytes(BSCT_QUANT_Q4_0_TILE, conv_dim, H);
+    size_t lin_z_b   = bsct_matrix_bytes(BSCT_QUANT_Q4_0_TILE, lin_v_dim, H);
+    size_t lin_ab_b  = (size_t)NVH * H * 2u;
+    size_t conv_b    = (size_t)conv_dim * CK * 4u;
+    size_t lin_o_b   = bsct_matrix_bytes(BSCT_QUANT_Q4_0_TILE, H, lin_v_dim);
+    size_t full_qkv_b = bsct_matrix_bytes(BSCT_QUANT_Q4_0_TILE, qkv_dim, H);
+    size_t full_o_b   = bsct_matrix_bytes(BSCT_QUANT_Q4_0_TILE, H, q_dim);
+    size_t gu_b       = bsct_matrix_bytes(BSCT_QUANT_Q4_0_TILE, 2u * FF, H);
+    size_t down_b     = bsct_matrix_bytes(BSCT_QUANT_Q4_0_TILE, H, FF);
+
+    uint64_t cur = woff;
+    cur = bsct_align64(cur + embed_b);
+    /* Layer 0: linear_attention (DeltaNet) */
+    cur = bsct_align64(cur + H * 4);
+    cur = bsct_align64(cur + lin_qkv_b);
+    cur = bsct_align64(cur + lin_z_b);
+    cur = bsct_align64(cur + lin_ab_b);
+    cur = bsct_align64(cur + lin_ab_b);
+    cur = bsct_align64(cur + conv_b);
+    cur = bsct_align64(cur + NVH * 4);
+    cur = bsct_align64(cur + NVH * 4);
+    cur = bsct_align64(cur + VD * 4);
+    cur = bsct_align64(cur + lin_o_b);
+    cur = bsct_align64(cur + H * 4);
+    cur = bsct_align64(cur + gu_b);
+    cur = bsct_align64(cur + down_b);
+    /* Layer 1: full_attention (Gated GQA w/ partial RoPE) */
+    cur = bsct_align64(cur + H * 4);
+    cur = bsct_align64(cur + HD * 4);
+    cur = bsct_align64(cur + HD * 4);
+    cur = bsct_align64(cur + full_qkv_b);
+    cur = bsct_align64(cur + full_o_b);
+    cur = bsct_align64(cur + H * 4);
+    cur = bsct_align64(cur + gu_b);
+    cur = bsct_align64(cur + down_b);
+    /* final_norm */
+    cur = bsct_align64(cur + H * 4);
+    uint64_t total = cur;
+
+    uint8_t *filebuf = (uint8_t *)calloc(1, total);
+    assert(filebuf != NULL);
+
+    bsct_header_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    memcpy(hdr.magic, BSCT_MAGIC, 4);
+    hdr.version = BSCT_VERSION_V3;
+    hdr.arch_type = BSCT_ARCH_QWEN3_5;
+    hdr.kv_quant = BSCT_KV_Q8_0;
+    hdr.tok_type = BSCT_TOK_GPT2_BPE;
+    hdr.vocab_size = V; hdr.hidden_size = H; hdr.intermediate_size = FF;
+    hdr.num_layers = L; hdr.num_heads = NH; hdr.num_kv_heads = NKV; hdr.head_dim = HD;
+    hdr.sliding_window = maxs; hdr.sliding_window_pattern = 1; hdr.max_seq_len = maxs;
+    hdr.body_quant = BSCT_QUANT_Q4_0_TILE; hdr.lm_head_quant = BSCT_QUANT_Q4_0_TILE;
+    hdr.act_quant_default = BSCT_ACT_Q8;
+    hdr.bos_id = 256; hdr.eos_id = 256; hdr.eot_id = 258;
+    hdr.im_start_id = 257; hdr.im_end_id = 258;
+    hdr.think_start_id = 259; hdr.think_end_id = 260;
+    hdr.tc_start_id = 261; hdr.tc_end_id = 262;
+    hdr.tr_start_id = 263; hdr.tr_end_id = 264;
+    hdr.rope_local_theta = 10000000.0f; hdr.rope_global_theta = 10000000.0f;
+    hdr.rms_norm_eps = 1e-6f; hdr.query_pre_attn_scalar = (float)HD;
+    hdr.vocab_table_offset = 512; hdr.vocab_table_bytes = vbytes;
+    hdr.weights_offset = woff; hdr.total_bytes = total;
+    hdr.full_attn_interval = 2;
+    hdr.full_attn_mask = (1ULL << 1);
+    hdr.linear_num_k_heads = NKH;
+    hdr.linear_num_v_heads = NVH;
+    hdr.linear_key_head_dim = KD;
+    hdr.linear_val_head_dim = VD;
+    hdr.linear_conv_kernel = CK;
+    hdr.rotary_dim = ROT;
+    snprintf(hdr.model_name, sizeof(hdr.model_name), "qwen35-synthetic");
+    memcpy(filebuf, &hdr, sizeof(hdr));
+    memcpy(filebuf + 512, vbuf, vbytes);
+
+    size_t max_w = (size_t)qkv_dim * H;
+    if ((size_t)V * H > max_w) max_w = (size_t)V * H;
+    if ((size_t)2u * FF * H > max_w) max_w = (size_t)2u * FF * H;
+    float *tmpW = (float *)calloc(max_w, sizeof(float));
+    assert(tmpW != NULL);
+
+    uint64_t pos = woff;
+    /* embed_tokens */
+    memset(tmpW, 0, (size_t)V * H * sizeof(float));
+    if (mode == 1) {
+        /* Orthogonal basis for deterministic chain:
+         * 271("\n\n") -> 261(<tool_call>) -> 265("<function=") -> 266("calculate>\n")
+         * -> 267("<parameter=expression>\n") -> 268("6*7") -> 269("\n</parameter>\n")
+         * -> 270("</function>\n") -> 262(</tool_call>) */
+        const uint32_t chain[9] = {271, 261, 265, 266, 267, 268, 269, 270, 262};
+        for (int ci = 0; ci < 9; ci++) {
+            tmpW[(size_t)chain[ci] * H + (size_t)ci] = 1.0f;
+        }
+    } else {
+        for (size_t i = 0; i < (size_t)V * H; i++) tmpW[i] = rng_f32() * 0.05f;
+        if (mode == 2 || mode == 3) {
+            /* Suppress stop/think_end/tool_call/whitespace-merge rows so random decode stays active. */
+            const uint32_t suppress[7] = {256, 258, 259, 260, 261, 262, 271};
+            for (int si = 0; si < 7; si++) {
+                memset(tmpW + (size_t)suppress[si] * H, 0, H * sizeof(float));
+            }
+            if (mode == 2) {
+                /* Boost 'a' so micro-<think> deterministically hits 36 non-stop tokens. */
+                for (uint32_t j = 0; j < H; j++) tmpW[(size_t)'a' * H + j] = 0.0f;
+                tmpW[(size_t)'a' * H + 0] = 0.8f;
+            }
+        }
+    }
+    pack_q4_tile(tmpW, filebuf + pos, (int)V, (int)H);
+    pos = bsct_align64(pos + embed_b);
+
+    /* Layer 0: linear_attention */
+    float *p0_ln = (float *)(filebuf + pos);
+    for (uint32_t i = 0; i < H; i++) p0_ln[i] = 1.0f;
+    pos = bsct_align64(pos + H * 4);
+
+    if (mode == 1) {
+        memset(tmpW, 0, (size_t)conv_dim * H * sizeof(float));
+    } else {
+        for (size_t i = 0; i < (size_t)conv_dim * H; i++) tmpW[i] = rng_f32() * 0.05f;
+    }
+    pack_q4_tile(tmpW, filebuf + pos, (int)conv_dim, (int)H);
+    pos = bsct_align64(pos + lin_qkv_b);
+
+    if (mode == 1) {
+        memset(tmpW, 0, (size_t)lin_v_dim * H * sizeof(float));
+    } else {
+        for (size_t i = 0; i < (size_t)lin_v_dim * H; i++) tmpW[i] = rng_f32() * 0.05f;
+    }
+    pack_q4_tile(tmpW, filebuf + pos, (int)lin_v_dim, (int)H);
+    pos = bsct_align64(pos + lin_z_b);
+
+    /* in_proj_a, in_proj_b (FP16) */
+    uint16_t *pa = (uint16_t *)(filebuf + pos);
+    for (size_t i = 0; i < (size_t)NVH * H; i++) pa[i] = bsct_f32_to_f16(mode == 1 ? 0.0f : rng_f32() * 0.05f);
+    pos = bsct_align64(pos + lin_ab_b);
+    uint16_t *pb = (uint16_t *)(filebuf + pos);
+    for (size_t i = 0; i < (size_t)NVH * H; i++) pb[i] = bsct_f32_to_f16(mode == 1 ? 0.0f : rng_f32() * 0.05f);
+    pos = bsct_align64(pos + lin_ab_b);
+
+    float *pc = (float *)(filebuf + pos);
+    for (size_t i = 0; i < (size_t)conv_dim * CK; i++) pc[i] = (mode == 1) ? 0.0f : rng_f32() * 0.1f;
+    pos = bsct_align64(pos + conv_b);
+    float *pdt = (float *)(filebuf + pos);
+    for (uint32_t i = 0; i < NVH; i++) pdt[i] = 0.2f;
+    pos = bsct_align64(pos + NVH * 4);
+    float *palog = (float *)(filebuf + pos);
+    for (uint32_t i = 0; i < NVH; i++) palog[i] = -0.5f;
+    pos = bsct_align64(pos + NVH * 4);
+    float *pdnn = (float *)(filebuf + pos);
+    for (uint32_t i = 0; i < VD; i++) pdnn[i] = 1.0f;
+    pos = bsct_align64(pos + VD * 4);
+
+    if (mode == 1) {
+        memset(tmpW, 0, (size_t)H * lin_v_dim * sizeof(float));
+    } else {
+        for (size_t i = 0; i < (size_t)H * lin_v_dim; i++) tmpW[i] = rng_f32() * 0.05f;
+    }
+    pack_q4_tile(tmpW, filebuf + pos, (int)H, (int)lin_v_dim);
+    pos = bsct_align64(pos + lin_o_b);
+
+    float *p0_pa = (float *)(filebuf + pos);
+    for (uint32_t i = 0; i < H; i++) p0_pa[i] = 1.0f;
+    pos = bsct_align64(pos + H * 4);
+
+    /* Layer 0 MLP */
+    memset(tmpW, 0, (size_t)2u * FF * H * sizeof(float));
+    if (mode == 1) {
+        /* gate_i reads dim i, up_i reads dim i (positive), silu(gate_i)*up_i fires strongly for chain token i! */
+        for (int ci = 0; ci < 8; ci++) {
+            tmpW[(size_t)ci * H + (size_t)ci] = 1.0f;           /* gate[ci] = x[ci] */
+            tmpW[(size_t)(FF + ci) * H + (size_t)ci] = 1.0f;    /* up[ci] = x[ci] */
+        }
+    } else {
+        for (size_t i = 0; i < (size_t)2u * FF * H; i++) tmpW[i] = rng_f32() * 0.05f;
+    }
+    pack_q4_tile(tmpW, filebuf + pos, (int)(2u * FF), (int)H);
+    pos = bsct_align64(pos + gu_b);
+
+    memset(tmpW, 0, (size_t)H * FF * sizeof(float));
+    if (mode == 1) {
+        /* down maps FF channel ci -> +12.0 on dim ci+1! */
+        for (int ci = 0; ci < 8; ci++) {
+            tmpW[(size_t)(ci + 1) * FF + (size_t)ci] = 12.0f;
+        }
+    } else {
+        for (size_t i = 0; i < (size_t)H * FF; i++) tmpW[i] = rng_f32() * 0.05f;
+    }
+    pack_q4_tile(tmpW, filebuf + pos, (int)H, (int)FF);
+    pos = bsct_align64(pos + down_b);
+
+    /* Layer 1: full_attention */
+    float *p1_ln = (float *)(filebuf + pos);
+    for (uint32_t i = 0; i < H; i++) p1_ln[i] = 1.0f;
+    pos = bsct_align64(pos + H * 4);
+    float *p1_qn = (float *)(filebuf + pos);
+    for (uint32_t i = 0; i < HD; i++) p1_qn[i] = 1.0f;
+    pos = bsct_align64(pos + HD * 4);
+    float *p1_kn = (float *)(filebuf + pos);
+    for (uint32_t i = 0; i < HD; i++) p1_kn[i] = 1.0f;
+    pos = bsct_align64(pos + HD * 4);
+
+    if (mode == 1) memset(tmpW, 0, (size_t)qkv_dim * H * sizeof(float));
+    else for (size_t i = 0; i < (size_t)qkv_dim * H; i++) tmpW[i] = rng_f32() * 0.05f;
+    pack_q4_tile(tmpW, filebuf + pos, (int)qkv_dim, (int)H);
+    pos = bsct_align64(pos + full_qkv_b);
+
+    if (mode == 1) memset(tmpW, 0, (size_t)H * q_dim * sizeof(float));
+    else for (size_t i = 0; i < (size_t)H * q_dim; i++) tmpW[i] = rng_f32() * 0.05f;
+    pack_q4_tile(tmpW, filebuf + pos, (int)H, (int)q_dim);
+    pos = bsct_align64(pos + full_o_b);
+
+    float *p1_pa = (float *)(filebuf + pos);
+    for (uint32_t i = 0; i < H; i++) p1_pa[i] = 1.0f;
+    pos = bsct_align64(pos + H * 4);
+
+    if (mode == 1) memset(tmpW, 0, (size_t)2u * FF * H * sizeof(float));
+    else for (size_t i = 0; i < (size_t)2u * FF * H; i++) tmpW[i] = rng_f32() * 0.05f;
+    pack_q4_tile(tmpW, filebuf + pos, (int)(2u * FF), (int)H);
+    pos = bsct_align64(pos + gu_b);
+
+    if (mode == 1) memset(tmpW, 0, (size_t)H * FF * sizeof(float));
+    else for (size_t i = 0; i < (size_t)H * FF; i++) tmpW[i] = rng_f32() * 0.05f;
+    pack_q4_tile(tmpW, filebuf + pos, (int)H, (int)FF);
+    pos = bsct_align64(pos + down_b);
+
+    float *fn = (float *)(filebuf + pos);
+    for (uint32_t i = 0; i < H; i++) fn[i] = 1.0f;
+    pos = bsct_align64(pos + H * 4);
+    assert(pos == total);
+    free(tmpW);
+
+    FILE *f = fopen(path, "wb");
+    assert(f != NULL);
+    assert(fwrite(filebuf, 1, total, f) == total);
+    fclose(f);
+    free(filebuf);
+}
+
+static void xml_feed_str(biscuit_fsm_t *fsm, tokenizer_t *tok, const char *s) {
+    uint32_t ids[256];
+    int n = tok_encode(tok, s, strlen(s), ids, 256);
+    assert(n > 0);
+    float logits[320];
+    for (int i = 0; i < n; i++) {
+        for (int v = 0; v < 320; v++) logits[v] = 1.0f;
+        fsm_apply_mask(fsm, logits);
+        if (!isfinite(logits[ids[i]])) {
+            fprintf(stderr, "FAIL xml FSM rejected token %u in '%s' at idx %d (state=%s)\n",
+                    ids[i], s, i, fsm_state_name(fsm));
+            exit(1);
+        }
+        fsm_advance(fsm, ids[i]);
+    }
+}
+
+static void test_phase2b_xml_fsm_and_translate(const char *tmp_q35) {
+    bsct_model_t m;
+    char err[128];
+    assert(bsct_load(&m, tmp_q35, err, sizeof(err)) == 0);
+    tokenizer_t tok;
+    assert(tok_init(&tok, &m, err, sizeof(err)) == 0);
+
+    biscuit_fsm_t fsm;
+    assert(fsm_init_fmt(&fsm, &tok, &m.header, FSM_FMT_QWEN3_5_XML, 0) == 0);
+    fsm_set_max_call_tokens(&fsm, 256); /* byte-level synthetic vocab emits ~1 token/char */
+
+    /* 1. All 7 tools accepted end-to-end by FSM_FMT_QWEN3_5_XML */
+    const char *xml_calls[7] = {
+        "<tool_call>\n<function=set_ring_light>\n<parameter=brightness>\n80\n</parameter>\n<parameter=pattern>\naurora\n</parameter>\n</function>\n</tool_call>",
+        "<tool_call>\n<function=get_device_telemetry>\n</function>\n</tool_call>",
+        "<tool_call>\n<function=get_weather>\n<parameter=location>\nTokyo\n</parameter>\n<parameter=units>\ncelsius\n</parameter>\n</function>\n</tool_call>",
+        "<tool_call>\n<function=calculate>\n<parameter=expression>\n6*7\n</parameter>\n</function>\n</tool_call>",
+        "<tool_call>\n<function=get_time>\n<parameter=timezone>\nAsia/Tokyo\n</parameter>\n</function>\n</tool_call>",
+        "<tool_call>\n<function=web_search>\n<parameter=query>\nMT8163 SoC\n</parameter>\n</function>\n</tool_call>",
+        "<tool_call>\n<function=translate>\n<parameter=text>\nhello\n</parameter>\n<parameter=target_lang>\nes\n</parameter>\n<parameter=source_lang>\nen\n</parameter>\n</function>\n</tool_call>"
+    };
+    for (int i = 0; i < 7; i++) {
+        fsm_reset(&fsm);
+        xml_feed_str(&fsm, &tok, xml_calls[i]);
+        assert(fsm_should_stop(&fsm) == 1);
+        assert(fsm_in_tool_call(&fsm) == 0);
+    }
+
+    /* 2. allow_think toggle */
+    float logits[320];
+    fsm_reset(&fsm);
+    fsm_set_allow_think(&fsm, 0);
+    for (int v = 0; v < 320; v++) logits[v] = 1.0f;
+    fsm_apply_mask(&fsm, logits);
+    assert(!isfinite(logits[259]) && !isfinite(logits[260])); /* <think>, </think> masked */
+
+    fsm_set_allow_think(&fsm, 1);
+    for (int v = 0; v < 320; v++) logits[v] = 1.0f;
+    fsm_apply_mask(&fsm, logits);
+    assert(isfinite(logits[259]) && !isfinite(logits[260])); /* <think> allowed, </think> blocked outside */
+    fsm_advance(&fsm, 259);
+    assert(fsm.in_think == 1);
+    for (int v = 0; v < 320; v++) logits[v] = 1.0f;
+    fsm_apply_mask(&fsm, logits);
+    assert(isfinite(logits[260]) && !isfinite(logits[259]) && !isfinite(logits[261])); /* </think> allowed, nested <think>/<tool_call> blocked */
+    fsm_advance(&fsm, 260);
+    assert(fsm.in_think == 0);
+    fsm_advance(&fsm, 259);
+    assert(fsm.in_think == 1);
+    fsm_set_allow_think(&fsm, 0);
+    assert(fsm.in_think == 0);
+
+    /* 3. max_call_tokens forced close */
+    fsm_reset(&fsm);
+    fsm_set_max_call_tokens(&fsm, 3);
+    fsm_advance(&fsm, 261); /* <tool_call> -> call_tokens=0 */
+    fsm_advance(&fsm, (uint32_t)'\n'); /* 1 */
+    fsm_advance(&fsm, 265); /* "<function=" -> 2 */
+    fsm_advance(&fsm, 266); /* "calculate>\n" -> 3 (hits cap!) */
+    for (int v = 0; v < 320; v++) logits[v] = 1.0f;
+    assert(fsm_apply_mask(&fsm, logits) == 1);
+    assert(isfinite(logits[262])); /* ONLY </tool_call> allowed! */
+    fsm_advance(&fsm, 262);
+    assert(fsm_should_stop(&fsm) == 1);
+
+    /* 4. tool_parse_qwen35_xml() valid & invalid cases */
+    parsed_tool_call_t c;
+    assert(tool_parse_qwen35_xml(
+        "<tool_call>\n<function=set_ring_light>\n<parameter=brightness>\n75\n</parameter>\n"
+        "<parameter=speed>\n1.5\n</parameter>\n<parameter=color>\ncyan\n</parameter>\n</function>\n</tool_call>", &c) == 0);
+    assert(strcmp(c.name, "set_ring_light") == 0 && c.num_args == 3);
+    assert(c.args[0].type == TVAL_INT && c.args[0].int_val == 75);
+    assert(c.args[1].type == TVAL_FLOAT && fabsf((float)c.args[1].float_val - 1.5f) < 1e-5f);
+    assert(c.args[2].type == TVAL_STR && strcmp(c.args[2].str_val, "cyan") == 0);
+
+    assert(tool_parse_qwen35_xml(
+        "<tool_call>\n<function=calculate>\n<parameter=expression>\n42\n</parameter>\n</function>\n</tool_call>", &c) == 0);
+    assert(c.args[0].type == TVAL_STR && strcmp(c.args[0].str_val, "42") == 0); /* numeric expr stays TVAL_STR! */
+
+    assert(tool_parse_qwen35_xml(xml_calls[1], &c) == 0 && strcmp(c.name, "get_device_telemetry") == 0 && c.num_args == 0);
+    assert(tool_parse_qwen35_xml(xml_calls[6], &c) == 0 && strcmp(c.name, "translate") == 0 && c.num_args == 3);
+    assert(tool_parse_call(xml_calls[3], &c) == 0 && strcmp(c.name, "calculate") == 0 && strcmp(c.args[0].str_val, "6*7") == 0);
+
+    assert(tool_parse_qwen35_xml("<tool_call><function=calculate>", &c) != 0); /* unclosed */
+    assert(tool_parse_qwen35_xml("<tool_call><tool_call></tool_call></tool_call>", &c) != 0); /* nested */
+    assert(tool_parse_qwen35_xml("<tool_call>{\"name\":\"calculate\"}</tool_call>", &c) != 0); /* JSON rejected by XML parser */
+    assert(tool_parse_qwen35_xml("<tool_call><function=calculate><parameter=expression>1+1</function></tool_call>", &c) != 0); /* unclosed param */
+    assert(tool_parse_qwen35_xml("<tool_call><function=calculate><parameter=expression>1</parameter><parameter=expression>2</parameter></function></tool_call>", &c) != 0); /* dup key */
+    assert(tool_parse_qwen35_xml("<tool_call><function=calculate></function>junk</tool_call>", &c) != 0); /* trailing junk */
+
+    /* 5. tool_try_parse_translate_prompt() */
+    char tx_text[128], tx_src[16], tx_tgt[16];
+    assert(tool_try_parse_translate_prompt("translate hello to Spanish", tx_text, sizeof(tx_text), tx_src, sizeof(tx_src), tx_tgt, sizeof(tx_tgt)) == 1);
+    assert(strcmp(tx_text, "hello") == 0 && strcmp(tx_src, "en") == 0 && strcmp(tx_tgt, "es") == 0);
+    assert(tool_try_parse_translate_prompt("translate good morning from English to French", tx_text, sizeof(tx_text), tx_src, sizeof(tx_src), tx_tgt, sizeof(tx_tgt)) == 1);
+    assert(strcmp(tx_text, "good morning") == 0 && strcmp(tx_src, "en") == 0 && strcmp(tx_tgt, "fr") == 0);
+    assert(tool_try_parse_translate_prompt("how do you say thank you in Japanese?", tx_text, sizeof(tx_text), tx_src, sizeof(tx_src), tx_tgt, sizeof(tx_tgt)) == 1);
+    assert(strcmp(tx_text, "thank you") == 0 && strcmp(tx_tgt, "ja") == 0);
+    assert(tool_try_parse_translate_prompt("what is 'water' in German", tx_text, sizeof(tx_text), tx_src, sizeof(tx_src), tx_tgt, sizeof(tx_tgt)) == 1);
+    assert(strcmp(tx_text, "water") == 0 && strcmp(tx_tgt, "de") == 0);
+    assert(tool_try_parse_translate_prompt("what is the weather in Tokyo", tx_text, sizeof(tx_text), tx_src, sizeof(tx_src), tx_tgt, sizeof(tx_tgt)) == 0);
+    assert(tool_try_parse_translate_prompt("what is the time in London", tx_text, sizeof(tx_text), tx_src, sizeof(tx_src), tx_tgt, sizeof(tx_tgt)) == 0);
+    assert(tool_try_parse_translate_prompt("what is the tallest building in New York", tx_text, sizeof(tx_text), tx_src, sizeof(tx_src), tx_tgt, sizeof(tx_tgt)) == 0);
+
+    /* 6. tool_parse_mymemory() (BMP UTF-8, surrogate pair emoji, poisoned demo fallback, errors) */
+    char title[128], trans[256], snip[512];
+    assert(tool_parse_mymemory(
+        "{\"responseStatus\":200,\"quotaFinished\":false,\"responseData\":{\"translatedText\":\"caf\\u00e9 \\uD83D\\uDE00\"}}",
+        "coffee smile", "French", title, sizeof(title), trans, sizeof(trans), snip, sizeof(snip)) == 0);
+    assert(strcmp(trans, "caf\xC3\xA9 \xF0\x9F\x98\x80") == 0);
+    assert(strstr(snip, "French translation") != NULL);
+
+    /* Poisoned responseData + demo match skipped in favor of real match >= 0.7 */
+    assert(tool_parse_mymemory(
+        "{\"responseStatus\":200,\"quotaFinished\":false,"
+        "\"responseData\":{\"translatedText\":\"Please, specify two different languages\"},"
+        "\"matches\":["
+        "{\"translation\":\"BAD DEMO\",\"created-by\":\"demo\",\"match\":1.0},"
+        "{\"translation\":\"hola\",\"created-by\":\"mt\",\"match\":0.85}"
+        "]}",
+        "hello", "Spanish", title, sizeof(title), trans, sizeof(trans), snip, sizeof(snip)) == 0);
+    assert(strcmp(trans, "hola") == 0);
+
+    assert(tool_parse_mymemory("{\"responseStatus\":403,\"responseData\":{\"translatedText\":\"x\"}}", "hi", "Spanish", title, sizeof(title), trans, sizeof(trans), snip, sizeof(snip)) != 0);
+    assert(tool_parse_mymemory("{\"responseStatus\":200,\"quotaFinished\":true,\"responseData\":{\"translatedText\":\"hola\"}}", "hi", "Spanish", title, sizeof(title), trans, sizeof(trans), snip, sizeof(snip)) != 0);
+    assert(tool_parse_mymemory(
+        "{\"responseStatus\":200,\"responseData\":{\"translatedText\":\"MYMEMORY WARNING: limit\"},"
+        "\"matches\":[{\"translation\":\"BAD\",\"created-by\":\"demo\",\"match\":1.0}]}",
+        "hi", "Spanish", title, sizeof(title), trans, sizeof(trans), snip, sizeof(snip)) != 0);
+
+    /* 7. tool_try_fast_path() negative + unit-convert positive */
+    char fp_tool[24], fp_q[160], fp_src[32], fp_title[128], fp_snip[512];
+    assert(tool_try_fast_path("hello", fp_tool, sizeof(fp_tool), fp_q, sizeof(fp_q), fp_src, sizeof(fp_src), fp_title, sizeof(fp_title), fp_snip, sizeof(fp_snip)) == 0);
+    assert(tool_try_fast_path("who invented the transistor?", fp_tool, sizeof(fp_tool), fp_q, sizeof(fp_q), fp_src, sizeof(fp_src), fp_title, sizeof(fp_title), fp_snip, sizeof(fp_snip)) == 0);
+    assert(tool_try_fast_path("weather in Tokyo", fp_tool, sizeof(fp_tool), fp_q, sizeof(fp_q), fp_src, sizeof(fp_src), fp_title, sizeof(fp_title), fp_snip, sizeof(fp_snip)) == 0);
+    assert(tool_try_fast_path("convert 72F to Celsius", fp_tool, sizeof(fp_tool), fp_q, sizeof(fp_q), fp_src, sizeof(fp_src), fp_title, sizeof(fp_title), fp_snip, sizeof(fp_snip)) == 1);
+    assert(strcmp(fp_tool, "web_search") == 0 && strcmp(fp_src, "unit-convert") == 0 && strstr(fp_snip, "22.22\xC2\xB0""C") != NULL);
+
+    fsm_free(&fsm);
+    tok_free(&tok);
+    bsct_close(&m);
+    printf("PASS: test_phase2b_xml_fsm_and_translate (7 XML tools, allow_think, cap, parser, MyMemory, fast-path OK)\n");
+}
+
+/* -------------------------------------------------------------------------
+ * Phase 2C tests: Qwen3.5 prefix, midnight repin, XML loop, fast-path, Auto-RAG, micro-<think>
+ * ------------------------------------------------------------------------- */
+static void test_phase2c_qwen35_prefix_and_micro_think(void) {
+    char buf[1536];
+    int n = biscuit_format_qwen35_system_prefix(buf, sizeof(buf), "2026-12-29", "Tuesday");
+    assert(n > 0);
+    assert(strstr(buf, "<|im_start|>system\n") == buf);
+    assert(strstr(buf, "Current date: 2026-12-29 (Tuesday).") != NULL);
+    assert(strstr(buf, "For future events after 2026-12-29, state that the event has not happened yet.") != NULL);
+    assert(strstr(buf, "- get_time(timezone)\n") != NULL);
+    assert(strstr(buf, "- translate(text, target_lang, source_lang)<|im_end|>\n") != NULL);
+    assert(strstr(buf, "DATE_ISO") == NULL && strstr(buf, "DAY_OF_WEEK") == NULL);
+
+    assert(biscuit_should_use_micro_think("Which is heavier, a pound of steel or a pound of feathers?") == 1);
+    assert(biscuit_should_use_micro_think("Tell me a riddle") == 1);
+    assert(biscuit_should_use_micro_think("The car wash is 5 minutes away, walk or drive?") == 1);
+    assert(biscuit_should_use_micro_think("Split $120 three ways") == 1);
+    assert(biscuit_should_use_micro_think("Dinner bill with 20% tip") == 1);
+    assert(biscuit_should_use_micro_think("If I have 5 apples and eat 2, how many left?") == 1);
+    assert(biscuit_should_use_micro_think("How many seats remaining?") == 1);
+    assert(biscuit_should_use_micro_think("hello") == 0);
+    assert(biscuit_should_use_micro_think("weather in Tokyo") == 0);
+    assert(biscuit_should_use_micro_think("price of bitcoin") == 0);
+    assert(biscuit_should_use_micro_think("who invented the transistor?") == 0);
+    printf("PASS: test_phase2c_qwen35_prefix_and_micro_think\n");
+}
+
+static void test_daemon_qwen35_repin_fastpath_and_autorag(const char *tmp_q35) {
+    const char *sock = "/tmp/biscuit-test-q35.sock";
+    unlink(sock);
+    biscuit_engine_t eng;
+    char err[128];
+    assert(engine_init(&eng, tmp_q35, 2, 1536, err, sizeof(err)) == 0);
+
+    /* Pin stale date prefix initially to test midnight auto-repin */
+    char old_sys[1536], today_ymd[16], today_day[16], cur_sys[1536];
+    biscuit_format_date_utc_ymd_day(0, today_ymd, today_day);
+    assert(biscuit_format_qwen35_system_prefix(old_sys, sizeof(old_sys), "2026-01-01", "Thursday") > 0);
+    assert(biscuit_format_qwen35_system_prefix(cur_sys, sizeof(cur_sys), today_ymd, today_day) > 0);
+    uint32_t old_pids[1536], cur_pids[1536];
+    int old_pn = tok_encode(&eng.tok, old_sys, strlen(old_sys), old_pids, 1536);
+    int cur_pn = tok_encode(&eng.tok, cur_sys, strlen(cur_sys), cur_pids, 1536);
+    assert(old_pn > 0 && cur_pn > 0 && old_pn < 1536 && cur_pn < 1536);
+    assert(engine_pin_prefix(&eng, old_pids, old_pn) == 0);
+    biscuit_daemon_set_pinned_qwen35_date("2026-01-01");
+
+    /* Start mock search proxy for Auto-RAG test */
+    mock_search_t ms;
+    memset(&ms, 0, sizeof(ms));
+    pthread_t sth;
+    assert(pthread_create(&sth, NULL, mock_search_thread, &ms) == 0);
+    while (ms.port == 0) usleep(1000);
+    char proxy_env[48];
+    snprintf(proxy_env, sizeof(proxy_env), "127.0.0.1:%d", ms.port);
+    setenv("BISCUIT_SEARCH_PROXY", proxy_env, 1);
+    setenv("BISCUIT_AUTO_RAG_THRESHOLD", "0.5", 1);
+
+    dthread_arg_t da;
+    da.engine = &eng;
+    memset(&da.cfg, 0, sizeof(da.cfg));
+    da.cfg.unix_path = sock;
+    da.cfg.blood_addr = "127.0.0.1:1";
+    da.cfg.max_tokens = 12;
+    da.cfg.fsm_enabled = 1;
+    da.cfg.act_mode = BSCT_ACT_Q8;
+    da.cfg.top_p = 0.95f;
+
+    pthread_t th;
+    assert(pthread_create(&th, NULL, daemon_runner, &da) == 0);
+    for (int i = 0; i < 50 && access(sock, F_OK) != 0; i++) usleep(10000);
+    assert(access(sock, F_OK) == 0);
+
+    char resp[32768];
+    unix_http(sock, "GET /ai/status HTTP/1.1\r\nHost: local\r\n\r\n", resp, sizeof(resp));
+    assert(strstr(resp, "\"arch\":\"qwen3_5\"") && strstr(resp, "\"kv_quant\":\"q8_0\""));
+
+    /* 1. Acquire lease -> triggers midnight date rollover auto-repin! */
+    unix_http(sock, "POST /ai/lease HTTP/1.1\r\nHost: local\r\nX-Client-IP: 10.0.0.21\r\nContent-Length: 2\r\n\r\n{}", resp, sizeof(resp));
+    assert(strstr(resp, "\"you_are_active\":true"));
+
+    char expected_repin[128];
+    snprintf(expected_repin, sizeof(expected_repin), "\"status\":\"prefix_repin\",\"date\":\"%s\",\"weekday\":\"%s\",\"prefix_len\":%d",
+             today_ymd, today_day, cur_pn);
+    int saw_repin = 0;
+    for (int i = 0; i < 60; i++) {
+        usleep(20000);
+        unix_http(sock, "GET /ai/poll?since=0&client_id=q35r HTTP/1.1\r\nHost: local\r\nX-Client-IP: 10.0.0.22\r\n\r\n", resp, sizeof(resp));
+        if (strstr(resp, expected_repin)) { saw_repin = 1; break; }
+    }
+    assert(saw_repin);
+    assert((int)eng.prefix_len == cur_pn);
+
+    /* 2. Unit-convert fast-path emits native XML <tool_call> (NOT JSON) */
+    const char *uc_body = "{\"prompt\":\"convert 72F to Celsius\"}";
+    char req[256];
+    snprintf(req, sizeof(req),
+             "POST /ai/prompt HTTP/1.1\r\nHost: local\r\nX-Client-IP: 10.0.0.21\r\nContent-Length: %zu\r\n\r\n%s",
+             strlen(uc_body), uc_body);
+    unix_http(sock, req, resp, sizeof(resp));
+    assert(strstr(resp, "202 Accepted"));
+
+    uint64_t last_seq = 0;
+    {
+        double sq = 0.0;
+        assert(biscuit_json_get_num(resp, "seq", &sq) != 0); /* 202 has no seq; grab after done below */
+    }
+    int saw_uc_done = 0;
+    for (int i = 0; i < 100; i++) {
+        usleep(25000);
+        unix_http(sock, "GET /ai/poll?since=0&client_id=q35u HTTP/1.1\r\nHost: local\r\nX-Client-IP: 10.0.0.22\r\n\r\n", resp, sizeof(resp));
+        if (strstr(resp, "\"type\":\"turn_done\"")) { saw_uc_done = 1; break; }
+    }
+    assert(saw_uc_done);
+    const char *uc_call = strstr(resp, "\"type\":\"tool_call\",\"name\":\"web_search\"");
+    assert(uc_call != NULL);
+    assert(strstr(uc_call, "<function=web_search>") != NULL);
+    assert(strstr(uc_call, "<parameter=query>") != NULL);
+    assert(strstr(uc_call, "\\\"name\\\"") == NULL); /* Must be XML, NOT JSON! */
+    char raw_xml[512];
+    assert(biscuit_json_get_str(uc_call, "raw", raw_xml, sizeof(raw_xml)) == 0);
+    parsed_tool_call_t parsed_uc;
+    assert(tool_parse_qwen35_xml(raw_xml, &parsed_uc) == 0);
+    assert(strcmp(parsed_uc.name, "web_search") == 0);
+    assert(strstr(resp, "\"source\":\"unit-convert\"") != NULL);
+    assert(strstr(resp, "72\xC2\xB0""F = 22.22\xC2\xB0""C.") != NULL);
+    {
+        double sq = 0.0;
+        assert(biscuit_json_get_num(resp, "seq", &sq) == 0);
+        last_seq = (uint64_t)sq;
+    }
+
+    /* 3. Auto-RAG triggers on factual question -> engine_reset_to_prefix + M=8 re-prefill! */
+    const char *rag_body = "{\"prompt\":\"Who is the CEO of Wikipedia?\"}";
+    snprintf(req, sizeof(req),
+             "POST /ai/prompt HTTP/1.1\r\nHost: local\r\nX-Client-IP: 10.0.0.21\r\nContent-Length: %zu\r\n\r\n%s",
+             strlen(rag_body), rag_body);
+    unix_http(sock, req, resp, sizeof(resp));
+    assert(strstr(resp, "202 Accepted"));
+
+    char poll_req[128];
+    snprintf(poll_req, sizeof(poll_req),
+             "GET /ai/poll?since=%llu&client_id=q35a HTTP/1.1\r\nHost: local\r\nX-Client-IP: 10.0.0.22\r\n\r\n",
+             (unsigned long long)last_seq);
+    int saw_rag_done = 0;
+    for (int i = 0; i < 120; i++) {
+        usleep(25000);
+        unix_http(sock, poll_req, resp, sizeof(resp));
+        if (strstr(resp, "\"type\":\"turn_done\"")) { saw_rag_done = 1; break; }
+    }
+    assert(saw_rag_done);
+    if (ms.got_search != 1) {
+        fprintf(stderr, "FAIL autorag resp:\n%s\n", resp);
+    }
+    assert(ms.got_search == 1);
+    assert(strstr(resp, "\"type\":\"rag_trigger\"") != NULL);
+    assert(strstr(resp, "\"found\":true") != NULL);
+    assert(strstr(resp, "Cortex-A53") != NULL);
+    /* Verify engine_reset_to_prefix + M=8 re-prefill kept pos grounded at prefix_len + user + XML rag_suffix + round1 (not stale Turn 1 KV!) */
+    {
+        const char *dp = strstr(resp, "\"type\":\"turn_done\"");
+        assert(dp != NULL);
+        double done_pos = 0.0, done_toks = 0.0;
+        assert(biscuit_json_get_num(dp, "pos", &done_pos) == 0);
+        assert(biscuit_json_get_num(dp, "tokens", &done_toks) == 0);
+        char rag_user[128], rag_suf[2048];
+        snprintf(rag_user, sizeof(rag_user), "<|im_start|>user\nWho is the CEO of Wikipedia?<|im_end|>\n");
+        char today_str[16];
+        tool_format_today_utc(today_str);
+        snprintf(rag_suf, sizeof(rag_suf),
+                 "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                 "<tool_call>\n<function=web_search>\n<parameter=query>\nCEO of Wikipedia\n</parameter>\n</function>\n</tool_call><|im_end|>\n"
+                 "<|im_start|>user\n<tool_response>\n"
+                 "{\"ok\":true,\"today\":\"%s\",\"query\":\"CEO of Wikipedia\",\"source\":\"wikipedia\",\"title\":\"MT8163\",\"snippet\":\"MediaTek MT8163 is a quad-core ARM Cortex-A53 SoC used in the Amazon Echo Dot 2nd Gen.\"}\n"
+                 "</tool_response><|im_end|>\n"
+                 "<|im_start|>assistant\n<think>\n\n</think>\n\n",
+                 today_str);
+        uint32_t tmp_ids[1024];
+        int u_n = tok_encode(&eng.tok, rag_user, strlen(rag_user), tmp_ids, 1024);
+        int r_n = tok_encode(&eng.tok, rag_suf, strlen(rag_suf), tmp_ids, 1024);
+        /* round0 triggered after 6 tokens; round1 emitted 12 tokens + trailing '\n' (1 token) */
+        int expected_pos = (int)eng.prefix_len + u_n + r_n + ((int)done_toks - 6) + 1;
+        assert((int)done_pos == expected_pos);
+    }
+
+    /* Stop daemon and search proxy cleanly */
+    kill(getpid(), SIGTERM);
+    pthread_join(th, NULL);
+    pthread_join(sth, NULL);
+    unsetenv("BISCUIT_SEARCH_PROXY");
+    unsetenv("BISCUIT_AUTO_RAG_THRESHOLD");
+    engine_free(&eng);
+    unlink(sock);
+    printf("PASS: test_daemon_qwen35_repin_fastpath_and_autorag (live date repin, XML fast-path, Auto-RAG reset+M=8 OK)\n");
+}
+
+static void test_daemon_qwen35_xml_tool_loop(const char *tmp_q35_xml) {
+    const char *sock = "/tmp/biscuit-test-q35-xml.sock";
+    unlink(sock);
+    biscuit_engine_t eng;
+    char err[128];
+    assert(engine_init(&eng, tmp_q35_xml, 2, 16, err, sizeof(err)) == 0);
+    uint32_t pref[4] = {257, 287, 258, 10};
+    assert(engine_pin_prefix(&eng, pref, 4) == 0);
+
+    dthread_arg_t da;
+    da.engine = &eng;
+    memset(&da.cfg, 0, sizeof(da.cfg));
+    da.cfg.unix_path = sock;
+    da.cfg.blood_addr = "127.0.0.1:1";
+    da.cfg.max_tokens = 12;
+    da.cfg.fsm_enabled = 1;
+    da.cfg.act_mode = BSCT_ACT_Q8;
+    da.cfg.top_p = 0.95f;
+    da.cfg.temperature = 0.0f;
+
+    pthread_t th;
+    assert(pthread_create(&th, NULL, daemon_runner, &da) == 0);
+    for (int i = 0; i < 50 && access(sock, F_OK) != 0; i++) usleep(10000);
+    assert(access(sock, F_OK) == 0);
+
+    char resp[32768];
+    unix_http(sock, "POST /ai/lease HTTP/1.1\r\nHost: local\r\nX-Client-IP: 10.0.0.31\r\nContent-Length: 2\r\n\r\n{}", resp, sizeof(resp));
+    assert(strstr(resp, "\"you_are_active\":true"));
+
+    const char *body = "{\"prompt\":\"what is 6*7\"}";
+    char req[256];
+    snprintf(req, sizeof(req),
+             "POST /ai/prompt HTTP/1.1\r\nHost: local\r\nX-Client-IP: 10.0.0.31\r\nContent-Length: %zu\r\n\r\n%s",
+             strlen(body), body);
+    unix_http(sock, req, resp, sizeof(resp));
+    assert(strstr(resp, "202 Accepted"));
+
+    int saw_done = 0;
+    for (int i = 0; i < 100; i++) {
+        usleep(25000);
+        unix_http(sock, "GET /ai/poll?since=0&client_id=q35x HTTP/1.1\r\nHost: local\r\nX-Client-IP: 10.0.0.32\r\n\r\n", resp, sizeof(resp));
+        if (strstr(resp, "\"type\":\"turn_done\"")) { saw_done = 1; break; }
+    }
+    assert(saw_done);
+    assert(strstr(resp, "\"type\":\"tool_call\",\"name\":\"calculate\"") != NULL);
+    assert(strstr(resp, "<function=calculate>") != NULL);
+    assert(strstr(resp, "\"type\":\"tool_response\",\"name\":\"calculate\",\"ok\":true") != NULL);
+    assert(strstr(resp, "\"result\":42") != NULL);
+
+    kill(getpid(), SIGTERM);
+    pthread_join(th, NULL);
+    engine_free(&eng);
+    unlink(sock);
+    printf("PASS: test_daemon_qwen35_xml_tool_loop (native XML <tool_call> -> calculate -> <tool_response> 42 OK)\n");
+}
+
+static void test_daemon_qwen35_micro_think_cap(const char *tmp_q35_nostop) {
+    const char *sock = "/tmp/biscuit-test-q35-think.sock";
+    unlink(sock);
+    biscuit_engine_t eng;
+    char err[128];
+    assert(engine_init(&eng, tmp_q35_nostop, 2, 16, err, sizeof(err)) == 0);
+    uint32_t pref[4] = {257, 287, 258, 10};
+    assert(engine_pin_prefix(&eng, pref, 4) == 0);
+
+    dthread_arg_t da;
+    da.engine = &eng;
+    memset(&da.cfg, 0, sizeof(da.cfg));
+    da.cfg.unix_path = sock;
+    da.cfg.blood_addr = "127.0.0.1:1";
+    da.cfg.max_tokens = 42;
+    da.cfg.fsm_enabled = 1;
+    da.cfg.act_mode = BSCT_ACT_Q8;
+    da.cfg.top_p = 0.95f;
+    da.cfg.temperature = 0.0f;
+
+    pthread_t th;
+    assert(pthread_create(&th, NULL, daemon_runner, &da) == 0);
+    for (int i = 0; i < 50 && access(sock, F_OK) != 0; i++) usleep(10000);
+    assert(access(sock, F_OK) == 0);
+
+    char resp[65536];
+    unix_http(sock, "POST /ai/lease HTTP/1.1\r\nHost: local\r\nX-Client-IP: 10.0.0.41\r\nContent-Length: 2\r\n\r\n{}", resp, sizeof(resp));
+    assert(strstr(resp, "\"you_are_active\":true"));
+
+    const char *body = "{\"prompt\":\"Which is heavier, a pound of steel or a pound of feathers?\"}";
+    char req[256];
+    snprintf(req, sizeof(req),
+             "POST /ai/prompt HTTP/1.1\r\nHost: local\r\nX-Client-IP: 10.0.0.41\r\nContent-Length: %zu\r\n\r\n%s",
+             strlen(body), body);
+    unix_http(sock, req, resp, sizeof(resp));
+    assert(strstr(resp, "202 Accepted"));
+
+    int saw_done = 0;
+    for (int i = 0; i < 160; i++) {
+        usleep(25000);
+        unix_http(sock, "GET /ai/poll?since=0&client_id=q35t HTTP/1.1\r\nHost: local\r\nX-Client-IP: 10.0.0.42\r\n\r\n", resp, sizeof(resp));
+        if (strstr(resp, "\"type\":\"turn_done\"")) { saw_done = 1; break; }
+    }
+    assert(saw_done);
+    /* Count think-phase tokens and verify think_capped fired at 36 */
+    int think_count = 0;
+    const char *p = resp;
+    while ((p = strstr(p, "\"phase\":\"think\"")) != NULL) { think_count++; p += 15; }
+    assert(think_count == 36);
+    assert(strstr(resp, "\"status\":\"think_capped\",\"think_tokens\":36") != NULL);
+    /* Confirm answer tokens continued after cap (42 total tokens) */
+    const char *dp = strstr(resp, "\"type\":\"turn_done\"");
+    double done_toks = 0.0;
+    assert(biscuit_json_get_num(dp, "tokens", &done_toks) == 0);
+    assert((int)done_toks == 42);
+
+    kill(getpid(), SIGTERM);
+    pthread_join(th, NULL);
+    engine_free(&eng);
+    unlink(sock);
+    printf("PASS: test_daemon_qwen35_micro_think_cap (36 think tokens -> think_capped -> answer phase OK)\n");
+}
+
 int main(void) {
     const char *tmp = "/tmp/biscuit-unit-test.bsct";
     const char *tmp_q3 = "/tmp/biscuit-unit-test-qwen3.bsct";
     const char *tmp_q3_uc = "/tmp/biscuit-unit-test-qwen3-uc.bsct";
+    const char *tmp_q35 = "/tmp/biscuit-unit-test-qwen35.bsct";
+    const char *tmp_q35_xml = "/tmp/biscuit-unit-test-qwen35-xml.bsct";
+    const char *tmp_q35_nostop = "/tmp/biscuit-unit-test-qwen35-nostop.bsct";
     const char *tmp_mix = "/tmp/biscuit-unit-test-mixed.bsct";
     build_test_bsct(tmp, 1);
     build_test_qwen3_bsct_v2(tmp_q3, 28);
     build_test_qwen3_bsct_v2_maxs(tmp_q3_uc, 2, 512);
+    build_test_qwen35_bsct_v3(tmp_q35, 2048, 3);
+    build_test_qwen35_bsct_v3(tmp_q35_xml, 512, 1);
+    build_test_qwen35_bsct_v3(tmp_q35_nostop, 512, 2);
     test_fp16_and_dequant();
     test_quant_lut_gelu_attn_parity();
     test_gemv_parity();
@@ -2663,15 +3471,23 @@ int main(void) {
     test_web_search_and_active_rag();
     test_track2_wikidata_age_distance_guards();
     test_zero_key_providers();
+    test_phase2b_xml_fsm_and_translate(tmp_q35);
+    test_phase2c_qwen35_prefix_and_micro_think();
     test_mixed_q8_and_kv2048(tmp_mix);
     test_batched_prefill_and_q8_kv_parity(tmp_q3, tmp_mix);
     test_daemon_turnstile(tmp);
     test_daemon_sse_stream(tmp);
     test_daemon_qwen3_status_and_kv_boundary(tmp_q3);
     test_daemon_unit_convert_fast_path(tmp_q3_uc);
+    test_daemon_qwen35_repin_fastpath_and_autorag(tmp_q35);
+    test_daemon_qwen35_xml_tool_loop(tmp_q35_xml);
+    test_daemon_qwen35_micro_think_cap(tmp_q35_nostop);
     unlink(tmp);
     unlink(tmp_q3);
     unlink(tmp_q3_uc);
+    unlink(tmp_q35);
+    unlink(tmp_q35_xml);
+    unlink(tmp_q35_nostop);
     unlink(tmp_mix);
     printf("ALL C UNIT & INTEGRATION TESTS PASSED!\n");
     return 0;

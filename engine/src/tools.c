@@ -174,6 +174,17 @@ static int json_parse_string_adv(const char **pp, char *out, size_t out_cap) {
                 char hex[5] = {p[1], p[2], p[3], p[4], 0};
                 unsigned long cp = strtoul(hex, NULL, 16);
                 p += 5;
+                if (cp >= 0xD800u && cp <= 0xDBFFu &&
+                    p[0] == '\\' && p[1] == 'u' &&
+                    isxdigit((unsigned char)p[2]) && isxdigit((unsigned char)p[3]) &&
+                    isxdigit((unsigned char)p[4]) && isxdigit((unsigned char)p[5])) {
+                    char hex2[5] = {p[2], p[3], p[4], p[5], 0};
+                    unsigned long lo = strtoul(hex2, NULL, 16);
+                    if (lo >= 0xDC00u && lo <= 0xDFFFu) {
+                        cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                        p += 6;
+                    }
+                }
                 if (cp < 0x80u) {
                     if (w + 1 < out_cap) out[w++] = (char)cp;
                 } else if (cp < 0x800u) {
@@ -181,9 +192,16 @@ static int json_parse_string_adv(const char **pp, char *out, size_t out_cap) {
                         out[w++] = (char)(0xC0u | (cp >> 6));
                         out[w++] = (char)(0x80u | (cp & 0x3Fu));
                     }
-                } else {
+                } else if (cp < 0x10000u) {
                     if (w + 3 < out_cap) {
                         out[w++] = (char)(0xE0u | (cp >> 12));
+                        out[w++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+                        out[w++] = (char)(0x80u | (cp & 0x3Fu));
+                    }
+                } else if (cp <= 0x10FFFFu) {
+                    if (w + 4 < out_cap) {
+                        out[w++] = (char)(0xF0u | (cp >> 18));
+                        out[w++] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
                         out[w++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
                         out[w++] = (char)(0x80u | (cp & 0x3Fu));
                     }
@@ -384,6 +402,171 @@ static int tool_parse_qwen3_call(const char *s, parsed_tool_call_t *out) {
     return 0;
 }
 
+int tool_parse_qwen35_xml(const char *text, parsed_tool_call_t *out) {
+    memset(out, 0, sizeof(*out));
+    if (!text) {
+        snprintf(out->error, sizeof(out->error), "null input");
+        return -1;
+    }
+    const char *s = strstr(text, TOK_TC_START);
+    if (!s) {
+        snprintf(out->error, sizeof(out->error), "missing <tool_call>");
+        return -1;
+    }
+    s += strlen(TOK_TC_START);
+    const char *e = strstr(s, TOK_TC_END);
+    if (!e) {
+        snprintf(out->error, sizeof(out->error), "unclosed <tool_call>");
+        return -1;
+    }
+    const char *nested = strstr(s, TOK_TC_START);
+    if (nested && nested < e) {
+        snprintf(out->error, sizeof(out->error), "nested <tool_call>");
+        return -1;
+    }
+    size_t inner_len = (size_t)(e - s);
+    char inner[2048];
+    if (inner_len >= sizeof(inner)) {
+        snprintf(out->error, sizeof(out->error), "tool_call block too large");
+        return -1;
+    }
+    memcpy(inner, s, inner_len);
+    inner[inner_len] = '\0';
+
+    const char *p = inner;
+    skip_ws(&p);
+    if (strncmp(p, "<function=", 10) != 0) {
+        snprintf(out->error, sizeof(out->error), "expected '<function=' inside <tool_call>");
+        return -1;
+    }
+    p += 10;
+    size_t nlen = 0;
+    while (isalnum((unsigned char)*p) || *p == '_') {
+        if (nlen + 1 >= sizeof(out->name)) {
+            snprintf(out->error, sizeof(out->error), "tool name too long");
+            return -1;
+        }
+        out->name[nlen++] = *p++;
+    }
+    out->name[nlen] = '\0';
+    if (nlen == 0 || *p != '>') {
+        snprintf(out->error, sizeof(out->error), "invalid <function=...> tag");
+        return -1;
+    }
+    p++;
+
+    for (;;) {
+        skip_ws(&p);
+        if (strncmp(p, "</function>", 11) == 0) {
+            p += 11;
+            skip_ws(&p);
+            if (*p != '\0') {
+                snprintf(out->error, sizeof(out->error), "trailing chars after </function>");
+                return -1;
+            }
+            return 0;
+        }
+        if (strncmp(p, "<parameter=", 11) != 0) {
+            snprintf(out->error, sizeof(out->error), "expected '<parameter=' or '</function>'");
+            return -1;
+        }
+        if (out->num_args >= TOOL_MAX_ARGS) {
+            snprintf(out->error, sizeof(out->error), "too many arguments");
+            return -1;
+        }
+        p += 11;
+        tool_arg_t *arg = &out->args[out->num_args];
+        memset(arg, 0, sizeof(*arg));
+        size_t klen = 0;
+        while (isalnum((unsigned char)*p) || *p == '_' || *p == '-') {
+            if (klen + 1 >= sizeof(arg->key)) {
+                snprintf(out->error, sizeof(out->error), "parameter name too long");
+                return -1;
+            }
+            arg->key[klen++] = *p++;
+        }
+        arg->key[klen] = '\0';
+        if (klen == 0 || *p != '>') {
+            snprintf(out->error, sizeof(out->error), "invalid <parameter=...> tag");
+            return -1;
+        }
+        for (int i = 0; i < out->num_args; i++) {
+            if (strcmp(out->args[i].key, arg->key) == 0) {
+                snprintf(out->error, sizeof(out->error), "duplicate key '%s'", arg->key);
+                return -1;
+            }
+        }
+        p++;
+        const char *ve = strstr(p, "</parameter>");
+        if (!ve) {
+            snprintf(out->error, sizeof(out->error), "unclosed <parameter=%s>", arg->key);
+            return -1;
+        }
+        const char *nested_fn = strstr(p, "<function=");
+        if (nested_fn && nested_fn < ve) {
+            snprintf(out->error, sizeof(out->error), "nested <function=> inside parameter");
+            return -1;
+        }
+        const char *nested_param = strstr(p, "<parameter=");
+        if (nested_param && nested_param < ve) {
+            snprintf(out->error, sizeof(out->error), "nested <parameter=> inside parameter");
+            return -1;
+        }
+        const char *vs = p;
+        const char *vend = ve;
+        /* Strip one optional leading newline and one optional trailing newline, then trim spaces/tabs. */
+        if (vs < vend && vs[0] == '\r' && vs + 1 < vend && vs[1] == '\n') vs += 2;
+        else if (vs < vend && vs[0] == '\n') vs += 1;
+        if (vend > vs && vend[-1] == '\n') {
+            vend--;
+            if (vend > vs && vend[-1] == '\r') vend--;
+        }
+        while (vs < vend && (*vs == ' ' || *vs == '\t')) vs++;
+        while (vend > vs && (vend[-1] == ' ' || vend[-1] == '\t')) vend--;
+
+        size_t vlen = (size_t)(vend - vs);
+        if (vlen >= sizeof(arg->str_val)) vlen = sizeof(arg->str_val) - 1;
+        memcpy(arg->str_val, vs, vlen);
+        arg->str_val[vlen] = '\0';
+
+        /* Type numeric arguments only for set_ring_light's brightness/speed so string params
+         * (e.g. calculate expression "42" or web_search query "2026") remain TVAL_STR. */
+        if (strcmp(out->name, "set_ring_light") == 0 && strcmp(arg->key, "brightness") == 0) {
+            char *endp = NULL;
+            long long iv = strtoll(arg->str_val, &endp, 10);
+            if (endp && endp != arg->str_val && *endp == '\0') {
+                arg->type = TVAL_INT;
+                arg->int_val = iv;
+                arg->float_val = (double)iv;
+            } else {
+                arg->type = TVAL_STR;
+            }
+        } else if (strcmp(out->name, "set_ring_light") == 0 && strcmp(arg->key, "speed") == 0) {
+            char *endp = NULL;
+            double dv = strtod(arg->str_val, &endp);
+            if (endp && endp != arg->str_val && *endp == '\0' && isfinite(dv)) {
+                int is_flt = (strchr(arg->str_val, '.') != NULL ||
+                              strchr(arg->str_val, 'e') != NULL ||
+                              strchr(arg->str_val, 'E') != NULL);
+                if (is_flt) {
+                    arg->type = TVAL_FLOAT;
+                    arg->float_val = dv;
+                } else {
+                    arg->type = TVAL_INT;
+                    arg->int_val = strtoll(arg->str_val, NULL, 10);
+                    arg->float_val = (double)arg->int_val;
+                }
+            } else {
+                arg->type = TVAL_STR;
+            }
+        } else {
+            arg->type = TVAL_STR;
+        }
+        out->num_args++;
+        p = ve + 12;
+    }
+}
+
 int tool_parse_call(const char *text, parsed_tool_call_t *out) {
     memset(out, 0, sizeof(*out));
     if (!text) {
@@ -393,7 +576,14 @@ int tool_parse_call(const char *text, parsed_tool_call_t *out) {
     const char *s = strstr(text, TOK_SFC);
     if (!s) {
         const char *q = strstr(text, TOK_TC_START);
-        if (q) return tool_parse_qwen3_call(q, out);
+        if (q) {
+            const char *after = q + strlen(TOK_TC_START);
+            skip_ws(&after);
+            if (strncmp(after, "<function=", 10) == 0) {
+                return tool_parse_qwen35_xml(q, out);
+            }
+            return tool_parse_qwen3_call(q, out);
+        }
         snprintf(out->error, sizeof(out->error), "missing <start_function_call> or <tool_call>");
         return -1;
     }
@@ -4837,6 +5027,574 @@ static int ddg_hit_passes_guard(const char *query, const char *raw_json, const c
     return 1;
 }
 
+/* -------------------------------------------------------------------------
+ * MyMemory zero-key live translation & fast-path helpers
+ * ------------------------------------------------------------------------- */
+
+typedef struct {
+    const char *alias;
+    const char *code;
+    const char *label;
+    uint8_t     is_short;
+} lang_def_t;
+
+static const lang_def_t kLangTable[] = {
+    {"english", "en", "English", 0}, {"en", "en", "English", 1},
+    {"spanish", "es", "Spanish", 0}, {"espanol", "es", "Spanish", 0},
+    {"espa\xc3\xb1ol", "es", "Spanish", 0}, {"castilian", "es", "Spanish", 0}, {"es", "es", "Spanish", 1},
+    {"french", "fr", "French", 0}, {"francais", "fr", "French", 0},
+    {"fran\xc3\xa7" "ais", "fr", "French", 0}, {"fr", "fr", "French", 1},
+    {"german", "de", "German", 0}, {"deutsch", "de", "German", 0}, {"de", "de", "German", 1},
+    {"italian", "it", "Italian", 0}, {"italiano", "it", "Italian", 0}, {"it", "it", "Italian", 1},
+    {"portuguese", "pt", "Portuguese", 0}, {"pt-br", "pt", "Portuguese", 1},
+    {"pt-pt", "pt", "Portuguese", 1}, {"pt", "pt", "Portuguese", 1},
+    {"japanese", "ja", "Japanese", 0}, {"nihongo", "ja", "Japanese", 0},
+    {"ja", "ja", "Japanese", 1}, {"jp", "ja", "Japanese", 1},
+    {"chinese", "zh-CN", "Chinese", 0}, {"mandarin", "zh-CN", "Chinese", 0},
+    {"simplified chinese", "zh-CN", "Chinese", 0}, {"traditional chinese", "zh-TW", "Chinese", 0},
+    {"zh-cn", "zh-CN", "Chinese", 1}, {"zh-tw", "zh-TW", "Chinese", 1}, {"zh", "zh-CN", "Chinese", 1},
+    {"korean", "ko", "Korean", 0}, {"ko", "ko", "Korean", 1}, {"kr", "ko", "Korean", 1},
+    {"arabic", "ar", "Arabic", 0}, {"ar", "ar", "Arabic", 1},
+    {"farsi", "fa", "Farsi", 0}, {"persian", "fa", "Persian", 0}, {"fa", "fa", "Persian", 1},
+    {"russian", "ru", "Russian", 0}, {"ru", "ru", "Russian", 1},
+    {"hindi", "hi", "Hindi", 0}, {"hi", "hi", "Hindi", 1},
+    {"turkish", "tr", "Turkish", 0}, {"tr", "tr", "Turkish", 1},
+    {"dutch", "nl", "Dutch", 0}, {"nl", "nl", "Dutch", 1},
+    {"polish", "pl", "Polish", 0}, {"pl", "pl", "Polish", 1},
+    {"vietnamese", "vi", "Vietnamese", 0}, {"vi", "vi", "Vietnamese", 1},
+    {"thai", "th", "Thai", 0}, {"th", "th", "Thai", 1},
+    {"greek", "el", "Greek", 0}, {"el", "el", "Greek", 1},
+    {"hebrew", "he", "Hebrew", 0}, {"he", "he", "Hebrew", 1}, {"iw", "he", "Hebrew", 1},
+    {"swedish", "sv", "Swedish", 0}, {"sv", "sv", "Swedish", 1},
+    {"ukrainian", "uk", "Ukrainian", 0}, {"uk", "uk", "Ukrainian", 1},
+    {NULL, NULL, NULL, 0}
+};
+
+static void trim_quotes_and_ws(char *s) {
+    if (!s) return;
+    for (int pass = 0; pass < 3; pass++) {
+        size_t l = strlen(s);
+        while (l > 0 && isspace((unsigned char)s[l - 1])) s[--l] = '\0';
+        char *p = s;
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (p != s) memmove(s, p, strlen(p) + 1);
+        l = strlen(s);
+        if (l >= 2 && ((s[0] == '"' && s[l - 1] == '"') || (s[0] == '\'' && s[l - 1] == '\''))) {
+            s[l - 1] = '\0';
+            memmove(s, s + 1, l - 1);
+            continue;
+        }
+        /* Curly UTF-8 quotes: U+2018/U+2019 (E2 80 98/99) and U+201C/U+201D (E2 80 9C/9D) */
+        if (l >= 6 && (unsigned char)s[0] == 0xE2u && (unsigned char)s[1] == 0x80u &&
+            ((unsigned char)s[2] == 0x98u || (unsigned char)s[2] == 0x9Cu) &&
+            (unsigned char)s[l - 3] == 0xE2u && (unsigned char)s[l - 2] == 0x80u &&
+            ((unsigned char)s[l - 1] == 0x99u || (unsigned char)s[l - 1] == 0x9Du)) {
+            s[l - 3] = '\0';
+            memmove(s, s + 3, l - 5);
+            continue;
+        }
+        break;
+    }
+}
+
+int tool_resolve_lang_code(const char *name_or_code, int allow_short_code, char out_code[12], char out_label[24]) {
+    if (out_code) out_code[0] = '\0';
+    if (out_label) out_label[0] = '\0';
+    if (!name_or_code || !name_or_code[0]) return 0;
+
+    char buf[48];
+    snprintf(buf, sizeof(buf), "%s", name_or_code);
+    size_t l = strlen(buf);
+    while (l > 0 && (isspace((unsigned char)buf[l - 1]) || buf[l - 1] == '?' ||
+                     buf[l - 1] == '!' || buf[l - 1] == '.' || buf[l - 1] == ',')) {
+        buf[--l] = '\0';
+    }
+    char *p = buf;
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (!*p) return 0;
+
+    for (int i = 0; kLangTable[i].alias; i++) {
+        if (kLangTable[i].is_short && !allow_short_code) continue;
+        if (strcasecmp(p, kLangTable[i].alias) == 0) {
+            if (out_code) snprintf(out_code, 12, "%s", kLangTable[i].code);
+            if (out_label) snprintf(out_label, 24, "%s", kLangTable[i].label);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static const char *ci_rfind_str(const char *hay, const char *needle) {
+    size_t nl = strlen(needle);
+    size_t hl = strlen(hay);
+    if (nl == 0 || nl > hl) return NULL;
+    for (size_t i = hl - nl + 1; i-- > 0; ) {
+        if (strncasecmp(hay + i, needle, nl) == 0) return hay + i;
+    }
+    return NULL;
+}
+
+static int has_non_translate_intent(const char *text) {
+    static const char *kDeny[] = {
+        "weather", "temperature", "forecast", "humidity", "rain",
+        "capital", "population", "ceo", "founder", "president",
+        "price", "spot", "score", "scores", "news", "distance",
+        "exchange rate", "current time", "local time", "time is it",
+        "timezone", "time zone", NULL
+    };
+    for (int i = 0; kDeny[i]; i++) {
+        if (ci_find_word(text, kDeny[i], 0) != NULL || ci_strstr(text, kDeny[i]) != NULL) {
+            if (strchr(kDeny[i], ' ') != NULL) {
+                if (ci_strstr(text, kDeny[i]) != NULL) return 1;
+            } else if (ci_find_word(text, kDeny[i], 0) != NULL) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+int tool_try_parse_translate_prompt(
+    const char *prompt,
+    char *out_text,
+    size_t text_cap,
+    char *out_src,
+    size_t src_cap,
+    char *out_tgt,
+    size_t tgt_cap
+) {
+    if (out_text && text_cap > 0) out_text[0] = '\0';
+    if (out_src && src_cap > 0) out_src[0] = '\0';
+    if (out_tgt && tgt_cap > 0) out_tgt[0] = '\0';
+    if (!prompt || !prompt[0]) return 0;
+
+    char clean[220];
+    if (tool_sanitize_search_query(prompt, clean, sizeof(clean)) != 0) return 0;
+    size_t clen = strlen(clean);
+    while (clen > 0 && (clean[clen - 1] == '?' || clean[clen - 1] == '!' ||
+                        clean[clen - 1] == '.' || clean[clen - 1] == ' ')) {
+        clean[--clen] = '\0';
+    }
+    if (clen < 8) return 0;
+
+    const char *body = NULL;
+    int mode = 0; /* 1 = explicit translate, 2 = how do you say / word for, 3 = what is ... in LANG / say ... in LANG */
+
+    static const char *kTransLeads[] = {
+        "can you please translate ", "could you please translate ",
+        "can you translate ", "could you translate ", "please translate ",
+        "translate ", NULL
+    };
+    static const char *kSayLeads[] = {
+        "can you tell me how to say ", "can you tell me how do you say ",
+        "how do you say ", "how would you say ", "how can i say ",
+        "how can you say ", "how to say ", "what is the word for ",
+        "what's the word for ", "how do i say ", NULL
+    };
+    static const char *kWhatLeads[] = {
+        "what is ", "what's ", "say ", NULL
+    };
+
+    for (int i = 0; kTransLeads[i]; i++) {
+        size_t pl = strlen(kTransLeads[i]);
+        if (strncasecmp(clean, kTransLeads[i], pl) == 0 && clean[pl] != '\0') {
+            body = clean + pl;
+            mode = 1;
+            break;
+        }
+    }
+    if (!mode) {
+        for (int i = 0; kSayLeads[i]; i++) {
+            size_t pl = strlen(kSayLeads[i]);
+            if (strncasecmp(clean, kSayLeads[i], pl) == 0 && clean[pl] != '\0') {
+                body = clean + pl;
+                mode = 2;
+                break;
+            }
+        }
+    }
+    if (!mode) {
+        for (int i = 0; kWhatLeads[i]; i++) {
+            size_t pl = strlen(kWhatLeads[i]);
+            if (strncasecmp(clean, kWhatLeads[i], pl) == 0 && clean[pl] != '\0') {
+                body = clean + pl;
+                mode = 3;
+                break;
+            }
+        }
+    }
+    if (!mode || !body || !body[0]) return 0;
+
+    while (*body == ' ') body++;
+    const char *sep = NULL;
+    size_t slen = 0;
+    int allow_short = (mode == 1) ? 1 : 0;
+
+    if (mode == 1) {
+        const char *s_into = ci_rfind_str(body, " into ");
+        const char *s_to   = ci_rfind_str(body, " to ");
+        const char *s_in   = ci_rfind_str(body, " in ");
+        if (s_into && (!sep || s_into > sep)) { sep = s_into; slen = 6; }
+        if (s_to   && (!sep || s_to > sep))   { sep = s_to;   slen = 4; }
+        if (s_in   && (!sep || s_in > sep))   { sep = s_in;   slen = 4; allow_short = 0; }
+    } else {
+        sep = ci_rfind_str(body, " in ");
+        slen = 4;
+    }
+    if (!sep || sep == body) return 0;
+
+    char tgt_raw[48];
+    snprintf(tgt_raw, sizeof(tgt_raw), "%s", sep + slen);
+    char tgt_code[12], tgt_label[24];
+    if (!tool_resolve_lang_code(tgt_raw, allow_short, tgt_code, tgt_label)) return 0;
+
+    char text_buf[200];
+    size_t tlen = (size_t)(sep - body);
+    if (tlen == 0 || tlen >= sizeof(text_buf)) return 0;
+    memcpy(text_buf, body, tlen);
+    text_buf[tlen] = '\0';
+
+    char src_code[12] = "";
+    if (mode == 1) {
+        /* Support "translate <text> from <src> to <tgt>" */
+        const char *fsep = ci_rfind_str(text_buf, " from ");
+        if (fsep && fsep > text_buf) {
+            char cand_src[48], sc[12], sl[24];
+            snprintf(cand_src, sizeof(cand_src), "%s", fsep + 6);
+            if (tool_resolve_lang_code(cand_src, 1, sc, sl)) {
+                snprintf(src_code, sizeof(src_code), "%s", sc);
+                text_buf[fsep - text_buf] = '\0';
+            }
+        }
+    }
+
+    int had_quotes = 0;
+    size_t bl = strlen(text_buf);
+    while (bl > 0 && isspace((unsigned char)text_buf[bl - 1])) text_buf[--bl] = '\0';
+    char *tp = text_buf;
+    while (*tp && isspace((unsigned char)*tp)) tp++;
+    if ((*tp == '"' || *tp == '\'' ||
+         ((unsigned char)tp[0] == 0xE2u && (unsigned char)tp[1] == 0x80u &&
+          ((unsigned char)tp[2] == 0x98u || (unsigned char)tp[2] == 0x9Cu)))) {
+        had_quotes = 1;
+    }
+    trim_quotes_and_ws(text_buf);
+    if (!text_buf[0]) return 0;
+
+    if (mode == 3 && !had_quotes) {
+        if (has_non_translate_intent(text_buf)) return 0;
+        if (strncasecmp(text_buf, "the weather", 11) == 0 ||
+            strncasecmp(text_buf, "the time", 8) == 0 ||
+            strncasecmp(text_buf, "the date", 8) == 0) {
+            return 0;
+        }
+    }
+
+    if (!src_code[0]) {
+        snprintf(src_code, sizeof(src_code), "%s",
+                 (strcasecmp(tgt_code, "en") == 0) ? "autodetect" : "en");
+    }
+    if (strcasecmp(src_code, tgt_code) == 0) return 0;
+
+    if (out_text && text_cap > 0) snprintf(out_text, text_cap, "%s", text_buf);
+    if (out_src && src_cap > 0) snprintf(out_src, src_cap, "%s", src_code);
+    if (out_tgt && tgt_cap > 0) snprintf(out_tgt, tgt_cap, "%s", tgt_code);
+    return 1;
+}
+
+static int is_bad_mymemory_text(const char *s) {
+    if (!s || !s[0]) return 1;
+    static const char *kBad[] = {
+        "MYMEMORY WARNING",
+        "INVALID LANGUAGE PAIR",
+        "INVALID TARGET LANGUAGE",
+        "INVALID SOURCE LANGUAGE",
+        "PLEASE SELECT TWO DISTINCT LANGUAGES",
+        "PLEASE, SPECIFY TWO DIFFERENT LANGUAGES",
+        "SPECIFY TWO DIFFERENT LANGUAGES",
+        "QUERY LENGTH LIMIT EXCEEDED",
+        "NO QUERY SPECIFIED",
+        NULL
+    };
+    for (int i = 0; kBad[i]; i++) {
+        if (ci_strstr(s, kBad[i]) != NULL) return 1;
+    }
+    return 0;
+}
+
+static void trim_inplace_utf8(char *s) {
+    size_t l = strlen(s);
+    while (l > 0 && isspace((unsigned char)s[l - 1])) s[--l] = '\0';
+    char *p = s;
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (p != s) memmove(s, p, strlen(p) + 1);
+}
+
+int tool_parse_mymemory(
+    const char *json,
+    const char *orig_text,
+    const char *target_label,
+    char *out_title,
+    size_t title_cap,
+    char *out_translation,
+    size_t trans_cap,
+    char *out_snippet,
+    size_t snip_cap
+) {
+    if (out_title && title_cap > 0) out_title[0] = '\0';
+    if (out_translation && trans_cap > 0) out_translation[0] = '\0';
+    if (out_snippet && snip_cap > 0) out_snippet[0] = '\0';
+    if (!json || !json[0]) return -1;
+
+    const char *end = json + strlen(json);
+    double rstatus = 200.0;
+    if (json_obj_get_num(json, end, "responseStatus", &rstatus) == 0 && (int)llround(rstatus) != 200) {
+        return -1;
+    }
+    int quota_done = 0;
+    if (biscuit_json_get_bool(json, "quotaFinished", &quota_done) == 0 && quota_done) {
+        return -1;
+    }
+
+    const char *rd = NULL, *rd_end = NULL;
+    if (json_obj_find_member(json, end, "responseData", &rd, &rd_end) != 0 || *rd != '{') {
+        return -1;
+    }
+    char translated[512];
+    if (json_obj_get_str(rd, rd_end, "translatedText", translated, sizeof(translated)) != 0) {
+        return -1;
+    }
+    trim_inplace_utf8(translated);
+
+    /* Guard against error/quota strings AND poisoned crowdsourced TM entries
+     * (e.g. "created-by":"demo" returning "Please, specify two different languages"). */
+    if (is_bad_mymemory_text(translated)) {
+        translated[0] = '\0';
+        const char *matches = NULL, *matches_end = NULL;
+        if (json_obj_find_member(json, end, "matches", &matches, &matches_end) == 0 && *matches == '[') {
+            const char *p = matches + 1;
+            double best_score = 0.0;
+            while (p < matches_end) {
+                while (p < matches_end && *p != '{' && *p != ']') p++;
+                if (p >= matches_end || *p == ']') break;
+                const char *obj_s = p;
+                const char *obj_e = NULL;
+                int depth = 0, in_str = 0, esc = 0;
+                for (; p < matches_end; p++) {
+                    char ch = *p;
+                    if (in_str) {
+                        if (esc) esc = 0;
+                        else if (ch == '\\') esc = 1;
+                        else if (ch == '"') in_str = 0;
+                    } else {
+                        if (ch == '"') in_str = 1;
+                        else if (ch == '{') depth++;
+                        else if (ch == '}') {
+                            depth--;
+                            if (depth == 0) { obj_e = p + 1; p++; break; }
+                        }
+                    }
+                }
+                if (!obj_e) break;
+                char cand[512], created_by[64];
+                double mscore = 0.0;
+                if (json_obj_get_str(obj_s, obj_e, "translation", cand, sizeof(cand)) != 0) continue;
+                trim_inplace_utf8(cand);
+                if (is_bad_mymemory_text(cand)) continue;
+                created_by[0] = '\0';
+                json_obj_get_str(obj_s, obj_e, "created-by", created_by, sizeof(created_by));
+                if (strcasecmp(created_by, "demo") == 0) continue;
+                json_obj_get_num(obj_s, obj_e, "match", &mscore);
+                if (mscore >= 0.7 && mscore > best_score) {
+                    best_score = mscore;
+                    snprintf(translated, sizeof(translated), "%s", cand);
+                }
+            }
+        }
+        if (!translated[0]) return -1;
+    }
+
+    const char *lbl = (target_label && target_label[0]) ? target_label : "Target";
+    if (out_translation && trans_cap > 0) snprintf(out_translation, trans_cap, "%s", translated);
+    if (out_title && title_cap > 0) snprintf(out_title, title_cap, "Translation (%s)", lbl);
+    if (out_snippet && snip_cap > 0) {
+        if (orig_text && orig_text[0]) {
+            snprintf(out_snippet, snip_cap, "%s translation of \"%s\": %s", lbl, orig_text, translated);
+        } else {
+            snprintf(out_snippet, snip_cap, "%s translation: %s", lbl, translated);
+        }
+    }
+    return 0;
+}
+
+int tool_translate(
+    const char *text,
+    const char *src_lang,
+    const char *tgt_lang,
+    int timeout_ms,
+    char *out_source,
+    size_t src_cap,
+    char *out_title,
+    size_t title_cap,
+    char *out_translation,
+    size_t trans_cap,
+    char *out_snippet,
+    size_t snip_cap,
+    char *err_buf,
+    size_t err_cap
+) {
+    if (out_source && src_cap > 0) out_source[0] = '\0';
+    if (out_title && title_cap > 0) out_title[0] = '\0';
+    if (out_translation && trans_cap > 0) out_translation[0] = '\0';
+    if (out_snippet && snip_cap > 0) out_snippet[0] = '\0';
+
+    char tclean[200];
+    if (tool_sanitize_search_query(text, tclean, sizeof(tclean)) != 0) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "empty text");
+        return -1;
+    }
+    trim_quotes_and_ws(tclean);
+    if (!tclean[0]) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "empty text");
+        return -1;
+    }
+
+    char tgt_code[12], tgt_label[24];
+    if (!tool_resolve_lang_code(tgt_lang, 1, tgt_code, tgt_label)) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "unsupported target language");
+        return -1;
+    }
+
+    char src_code[12], src_label[24];
+    if (!src_lang || !src_lang[0] || strcasecmp(src_lang, "auto") == 0 || strcasecmp(src_lang, "autodetect") == 0) {
+        snprintf(src_code, sizeof(src_code), "%s",
+                 (src_lang && (strcasecmp(src_lang, "auto") == 0 || strcasecmp(src_lang, "autodetect") == 0))
+                     ? "autodetect"
+                     : ((strcasecmp(tgt_code, "en") == 0) ? "autodetect" : "en"));
+    } else if (!tool_resolve_lang_code(src_lang, 1, src_code, src_label)) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "unsupported source language");
+        return -1;
+    }
+    if (strcasecmp(src_code, tgt_code) == 0) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "source and target languages match");
+        return -1;
+    }
+
+    if (timeout_ms <= 0 || timeout_ms > 3000) timeout_ms = 2500;
+    const size_t resp_cap = 16384;
+    char *resp = (char *)malloc(resp_cap);
+    if (!resp) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "out of memory");
+        return -1;
+    }
+
+    char qenc[512], url[768];
+    tool_url_encode(tclean, qenc, sizeof(qenc));
+    snprintf(url, sizeof(url),
+             "https://api.mymemory.translated.net/get?q=%s&langpair=%s%%7C%s",
+             qenc, src_code, tgt_code);
+    int status = 0;
+    int rc = https_get_curl(url, timeout_ms, &status, resp, resp_cap);
+    int ret = -1;
+    if (rc == -2) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "https client unavailable");
+    } else if (rc == 0 && status == 200 &&
+               tool_parse_mymemory(resp, tclean, tgt_label, out_title, title_cap,
+                                   out_translation, trans_cap, out_snippet, snip_cap) == 0) {
+        if (out_source && src_cap > 0) snprintf(out_source, src_cap, "mymemory");
+        ret = 0;
+    } else {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "translation unavailable");
+    }
+    free(resp);
+    return ret;
+}
+
+int tool_try_fast_path(
+    const char *prompt,
+    char *out_tool_name,
+    size_t name_cap,
+    char *out_query,
+    size_t q_cap,
+    char *out_source,
+    size_t src_cap,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap
+) {
+    if (out_tool_name && name_cap > 0) out_tool_name[0] = '\0';
+    if (out_query && q_cap > 0) out_query[0] = '\0';
+    if (out_source && src_cap > 0) out_source[0] = '\0';
+    if (out_title && title_cap > 0) out_title[0] = '\0';
+    if (out_snippet && snip_cap > 0) out_snippet[0] = '\0';
+
+    char qclean[220];
+    if (tool_sanitize_search_query(prompt, qclean, sizeof(qclean)) != 0) return 0;
+
+    /* 1. Deterministic unit conversion (0 ms, no network). */
+    if (tool_try_unit_convert(qclean, out_title, title_cap, out_snippet, snip_cap)) {
+        if (out_tool_name && name_cap > 0) snprintf(out_tool_name, name_cap, "web_search");
+        if (out_query && q_cap > 0) snprintf(out_query, q_cap, "%s", qclean);
+        if (out_source && src_cap > 0) snprintf(out_source, src_cap, "unit-convert");
+        return 1;
+    }
+
+    /* 2. Explicit translation prompt -> MyMemory zero-key live translation. */
+    char tx_text[200], tx_src[12], tx_tgt[12];
+    if (tool_try_parse_translate_prompt(qclean, tx_text, sizeof(tx_text),
+                                        tx_src, sizeof(tx_src), tx_tgt, sizeof(tx_tgt))) {
+        char trans_only[512], err[96];
+        if (tool_translate(tx_text, tx_src, tx_tgt, 2500, out_source, src_cap,
+                           out_title, title_cap, trans_only, sizeof(trans_only),
+                           out_snippet, snip_cap, err, sizeof(err)) == 0) {
+            if (out_tool_name && name_cap > 0) snprintf(out_tool_name, name_cap, "translate");
+            if (out_query && q_cap > 0) snprintf(out_query, q_cap, "%s", qclean);
+            return 1;
+        }
+        return 0;
+    }
+
+    /* 3. Live crypto spot price -> Coinbase. */
+    char crypto_sym[8], crypto_name[24];
+    double fx_amt = 1.0;
+    char fx_base[4], fx_target[4];
+    int is_crypto = tool_match_crypto_query(qclean, crypto_sym, crypto_name);
+    int is_fx = !is_crypto && tool_parse_fx_query(qclean, &fx_amt, fx_base, fx_target);
+    if (!is_crypto && !is_fx) return 0;
+
+    const size_t resp_cap = 16384;
+    char *resp = (char *)malloc(resp_cap);
+    if (!resp) return 0;
+
+    char url[384], today[16];
+    int status = 0, ok = 0;
+    if (is_crypto) {
+        tool_format_today_utc(today);
+        snprintf(url, sizeof(url), "https://api.coinbase.com/v2/prices/%s-USD/spot", crypto_sym);
+        if (https_get_curl(url, 2000, &status, resp, resp_cap) == 0 && status == 200 &&
+            tool_parse_coinbase_spot(resp, crypto_sym, crypto_name, today,
+                                     out_title, title_cap, out_snippet, snip_cap) == 0) {
+            if (out_tool_name && name_cap > 0) snprintf(out_tool_name, name_cap, "web_search");
+            if (out_query && q_cap > 0) snprintf(out_query, q_cap, "%s", qclean);
+            if (out_source && src_cap > 0) snprintf(out_source, src_cap, "coinbase");
+            ok = 1;
+        }
+    } else if (is_fx) {
+        snprintf(url, sizeof(url), "https://open.er-api.com/v6/latest/%s", fx_base);
+        if (https_get_curl(url, 2000, &status, resp, resp_cap) == 0 && status == 200 &&
+            tool_parse_erapi_rate(resp, fx_base, fx_target, fx_amt,
+                                  out_title, title_cap, out_snippet, snip_cap) == 0) {
+            if (out_tool_name && name_cap > 0) snprintf(out_tool_name, name_cap, "web_search");
+            if (out_query && q_cap > 0) snprintf(out_query, q_cap, "%s", qclean);
+            if (out_source && src_cap > 0) snprintf(out_source, src_cap, "exchange-rate");
+            ok = 1;
+        }
+    }
+    free(resp);
+    return ok;
+}
+
 int tool_web_search(
     const char *query,
     int timeout_ms,
@@ -4940,6 +5698,25 @@ int tool_web_search(
         if (out_source && src_cap) snprintf(out_source, src_cap, "unit-convert");
         ret = 0;
         goto done;
+    }
+
+    /* 2b. Zero-key live translation (MyMemory) so both Qwen3 (6 tools) and Qwen3.5 (7 tools) can translate. */
+    {
+        char tx_text[200], tx_src[12], tx_tgt[12], trans_only[512], tx_err[96];
+        if (tool_try_parse_translate_prompt(qclean, tx_text, sizeof(tx_text),
+                                            tx_src, sizeof(tx_src), tx_tgt, sizeof(tx_tgt))) {
+            int64_t trem = deadline - tools_now_ms();
+            if (trem >= 350 &&
+                tool_translate(tx_text, tx_src, tx_tgt, (int)(trem < 2500 ? trem : 2500),
+                               out_source, src_cap, out_title, title_cap,
+                               trans_only, sizeof(trans_only), out_snippet, snip_cap,
+                               tx_err, sizeof(tx_err)) == 0) {
+                ret = 0;
+                goto done;
+            }
+            if (err_buf && err_cap) snprintf(err_buf, err_cap, "%s", tx_err[0] ? tx_err : "translation unavailable");
+            goto done;
+        }
     }
 
     char url[640];
@@ -5684,6 +6461,66 @@ static int tool_execute_core(
         return 0;
     }
 
+    if (strcmp(name, "translate") == 0) {
+        const tool_arg_t *atext = find_arg(call, "text");
+        const tool_arg_t *atgt  = find_arg(call, "target_lang");
+        const tool_arg_t *asrc  = find_arg(call, "source_lang");
+        if (!atext || atext->type != TVAL_STR || !atext->str_val[0]) {
+            snprintf(out_fg, out_fg_cap, TOK_SFR "response:translate{error:" TOK_ESC "missing text" TOK_ESC ",ok:false}" TOK_EFR);
+            if (out_json && out_json_cap) snprintf(out_json, out_json_cap, "{\"ok\":false,\"error\":\"missing text\"}");
+            return -1;
+        }
+        if (!atgt || atgt->type != TVAL_STR || !atgt->str_val[0]) {
+            snprintf(out_fg, out_fg_cap, TOK_SFR "response:translate{error:" TOK_ESC "missing target_lang" TOK_ESC ",ok:false}" TOK_EFR);
+            if (out_json && out_json_cap) snprintf(out_json, out_json_cap, "{\"ok\":false,\"error\":\"missing target_lang\"}");
+            return -1;
+        }
+        const char *src_arg = (asrc && asrc->type == TVAL_STR) ? asrc->str_val : NULL;
+        char source[32], title[128], trans[512], snippet[768], err[128];
+        if (tool_translate(atext->str_val, src_arg, atgt->str_val, 3000,
+                           source, sizeof(source), title, sizeof(title),
+                           trans, sizeof(trans), snippet, sizeof(snippet),
+                           err, sizeof(err)) != 0) {
+            char esc_err[192];
+            biscuit_json_escape(err[0] ? err : "translation unavailable", esc_err, sizeof(esc_err));
+            snprintf(out_fg, out_fg_cap, TOK_SFR "response:translate{error:" TOK_ESC "%s" TOK_ESC ",ok:false}" TOK_EFR,
+                     err[0] ? err : "translation unavailable");
+            if (out_json && out_json_cap) snprintf(out_json, out_json_cap, "{\"ok\":false,\"error\":\"%s\"}", esc_err);
+            return -1;
+        }
+        char tgt_code[12] = "", tgt_label[24] = "";
+        tool_resolve_lang_code(atgt->str_val, 1, tgt_code, tgt_label);
+        char src_code[12] = "en", src_label[24] = "English";
+        if (src_arg && src_arg[0]) {
+            if (!tool_resolve_lang_code(src_arg, 1, src_code, src_label)) {
+                snprintf(src_code, sizeof(src_code), "%s", "autodetect");
+            }
+        } else if (strcasecmp(tgt_code, "en") == 0) {
+            snprintf(src_code, sizeof(src_code), "autodetect");
+        }
+        char esc_text[320], esc_trans[640], esc_title[192], esc_snip[960];
+        biscuit_json_escape(atext->str_val, esc_text, sizeof(esc_text));
+        biscuit_json_escape(trans, esc_trans, sizeof(esc_trans));
+        biscuit_json_escape(title, esc_title, sizeof(esc_title));
+        biscuit_json_escape(snippet, esc_snip, sizeof(esc_snip));
+        snprintf(
+            out_fg, out_fg_cap,
+            TOK_SFR "response:translate{ok:true,snippet:" TOK_ESC "%s" TOK_ESC
+            ",source:" TOK_ESC "%s" TOK_ESC ",source_lang:" TOK_ESC "%s" TOK_ESC
+            ",target_lang:" TOK_ESC "%s" TOK_ESC ",translation:" TOK_ESC "%s" TOK_ESC "}" TOK_EFR,
+            snippet, source, src_code, tgt_code, trans
+        );
+        if (out_json && out_json_cap) {
+            snprintf(
+                out_json, out_json_cap,
+                "{\"ok\":true,\"source\":\"%s\",\"source_lang\":\"%s\",\"target_lang\":\"%s\","
+                "\"text\":\"%s\",\"translation\":\"%s\",\"title\":\"%s\",\"snippet\":\"%s\"}",
+                source, src_code, tgt_code, esc_text, esc_trans, esc_title, esc_snip
+            );
+        }
+        return 0;
+    }
+
     if (strcmp(name, "web_search") == 0) {
         const tool_arg_t *aq = find_arg(call, "query");
         if (!aq || aq->type != TVAL_STR || !aq->str_val[0]) {
@@ -5769,7 +6606,7 @@ int tool_execute_for_arch(
         snprintf(out_json, out_json_cap, "%s", json_buf[0] ? json_buf : "{}");
     }
     if (out_resp && out_resp_cap > 0) {
-        if (arch_type == BSCT_ARCH_QWEN3) {
+        if (arch_type != BSCT_ARCH_GEMMA3) {
             snprintf(
                 out_resp, out_resp_cap,
                 "<|im_start|>user\n<tool_response>\n%s\n</tool_response><|im_end|>\n"

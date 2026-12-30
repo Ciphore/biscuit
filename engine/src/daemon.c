@@ -222,6 +222,10 @@ typedef struct {
     int     ram_total_mib;
     int64_t vitals_ms;
 
+    /* Live UTC date pinning for Qwen3.5 default system prefix */
+    char pinned_date_ymd[16];
+    int  auto_repin_date;
+
     /* Real-time SSE wakeup pipe + status version */
     int      wake_pipe[2];
     uint64_t status_ver;
@@ -240,6 +244,113 @@ typedef struct {
     size_t   out_off;
     size_t   out_len;
 } sse_client_t;
+
+/* -------------------------------------------------------------------------
+ * Canonical Qwen3.5 live-date system prefix & micro-<think> helpers
+ * ------------------------------------------------------------------------- */
+static pthread_mutex_t g_q35_pin_lock = PTHREAD_MUTEX_INITIALIZER;
+static char g_q35_default_pinned_date[16];
+
+void biscuit_format_date_utc_ymd_day(time_t t, char ymd[16], char day_name[16]) {
+    static const char *kDays[7] = {
+        "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"
+    };
+    if (t <= 0) t = time(NULL);
+    struct tm u;
+    gmtime_r(&t, &u);
+    if (ymd) {
+        snprintf(ymd, 16, "%04d-%02d-%02d", u.tm_year + 1900, u.tm_mon + 1, u.tm_mday);
+    }
+    if (day_name) {
+        snprintf(day_name, 16, "%s", kDays[(u.tm_wday >= 0 && u.tm_wday < 7) ? u.tm_wday : 0]);
+    }
+}
+
+int biscuit_format_qwen35_system_prefix(char *buf, size_t cap, const char *date_iso, const char *day_name) {
+    if (!buf || cap == 0 || !date_iso || !day_name) return -1;
+    int n = snprintf(
+        buf, cap,
+        "<|im_start|>system\n"
+        "You are Biscuit, a sharp, dry-witted AI running locally on a 2016 Amazon Echo Dot (4x Cortex-A53, 512 MiB RAM).\n"
+        "Current date: %s (%s).\n"
+        "Be direct, concise, and accurate. Add subtle dry humor when appropriate, never fluff.\n"
+        "Strict grounding rules:\n"
+        "- Use tools for live facts, weather, time, crypto/FX, scores, news, slang, translations, LED ring control, telemetry, or multi-step math.\n"
+        "- Never invent facts, names, dates, or numbers. If a tool result does not contain the answer or fails, say plainly that you cannot verify it.\n"
+        "- For future events after %s, state that the event has not happened yet.\n"
+        "- For impossible tasks (like listing all digits of pi), deflect briefly with wit instead of looping.\n"
+        "\n"
+        "Available tools (emit inside <tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call>):\n"
+        "- get_time(timezone)\n"
+        "- calculate(expression)\n"
+        "- get_device_telemetry()\n"
+        "- set_ring_light(color, pattern, brightness, speed, direction)\n"
+        "- get_weather(location)\n"
+        "- web_search(query)\n"
+        "- translate(text, target_lang, source_lang)<|im_end|>\n",
+        date_iso, day_name, date_iso
+    );
+    return (n > 0 && (size_t)n < cap) ? n : -1;
+}
+
+void biscuit_daemon_set_pinned_qwen35_date(const char *ymd) {
+    pthread_mutex_lock(&g_q35_pin_lock);
+    if (ymd && ymd[0]) {
+        snprintf(g_q35_default_pinned_date, sizeof(g_q35_default_pinned_date), "%s", ymd);
+    } else {
+        g_q35_default_pinned_date[0] = '\0';
+    }
+    pthread_mutex_unlock(&g_q35_pin_lock);
+}
+
+static int ci_contains_sub(const char *hay, const char *needle) {
+    size_t nl = strlen(needle);
+    if (nl == 0) return 1;
+    for (const char *p = hay; *p; p++) {
+        if (strncasecmp(p, needle, nl) == 0) return 1;
+    }
+    return 0;
+}
+
+int biscuit_should_use_micro_think(const char *prompt) {
+    if (!prompt || !prompt[0]) return 0;
+    if (ci_contains_sub(prompt, "heavier") ||
+        ci_contains_sub(prompt, "pound of") ||
+        ci_contains_sub(prompt, "riddle") ||
+        ci_contains_sub(prompt, "car wash") ||
+        ci_contains_sub(prompt, "split")) {
+        return 1;
+    }
+    if (ci_contains_sub(prompt, "with ") && ci_contains_sub(prompt, "tip")) return 1;
+    if (ci_contains_sub(prompt, "how many ") &&
+        (ci_contains_sub(prompt, "left") || ci_contains_sub(prompt, "remaining"))) {
+        return 1;
+    }
+    return 0;
+}
+
+static void sanitize_xml_value(const char *src, char *dst, size_t dst_cap) {
+    if (!dst || dst_cap == 0) return;
+    dst[0] = '\0';
+    if (!src) return;
+    size_t w = 0;
+    int prev_sp = 1;
+    for (const unsigned char *p = (const unsigned char *)src; *p && w + 1 < dst_cap; p++) {
+        unsigned char c = *p;
+        if (c == '<' || c == '>' || c == '\r' || c == '\n' || c == '\t' || c == ' ') {
+            if (!prev_sp) {
+                dst[w++] = ' ';
+                prev_sp = 1;
+            }
+            continue;
+        }
+        if (c < 0x20u || c == 0x7Fu) continue;
+        dst[w++] = (char)c;
+        prev_sp = 0;
+    }
+    while (w > 0 && dst[w - 1] == ' ') w--;
+    dst[w] = '\0';
+}
 
 static volatile sig_atomic_t g_stop = 0;
 
@@ -385,7 +496,7 @@ static int find_in_queue_locked(const daemon_state_t *d, const char *vhash) {
     return -1;
 }
 
-static void emit_token_event(daemon_state_t *d, const biscuit_token_event_t *te) {
+static void emit_token_event_phase(daemon_state_t *d, const biscuit_token_event_t *te, const char *phase) {
     char esc_txt[160];
     biscuit_json_escape(te->text, esc_txt, sizeof(esc_txt));
     char top5_json[640];
@@ -405,22 +516,189 @@ static void emit_token_event(daemon_state_t *d, const biscuit_token_event_t *te)
     }
     snprintf(top5_json + tp, sizeof(top5_json) - tp, "]");
 
+    char phase_kv[40];
+    phase_kv[0] = '\0';
+    if (phase && phase[0]) {
+        snprintf(phase_kv, sizeof(phase_kv), ",\"phase\":\"%s\"", phase);
+    }
+
     char body[DAEMON_EVENT_JSON - 64];
     snprintf(
         body, sizeof(body),
         "\"type\":\"token\",\"id\":%u,\"text\":\"%s\",\"top5\":%s,"
         "\"entropy\":%.3f,\"fsm_state\":\"%s\",\"fsm_allowed\":%d,"
-        "\"ms\":%.2f,\"cycles\":%llu,\"instrs\":%llu,\"gbps\":%.2f",
+        "\"ms\":%.2f,\"cycles\":%llu,\"instrs\":%llu,\"gbps\":%.2f%s",
         te->token_id, esc_txt, top5_json,
         te->entropy_bits, te->fsm_state, te->fsm_allowed,
         te->decode_ms,
         (unsigned long long)te->pmu_cycles,
         (unsigned long long)te->pmu_instrs,
-        te->eff_gbps
+        te->eff_gbps,
+        phase_kv
     );
     pthread_mutex_lock(&d->lock);
     append_event_locked(d, body);
     pthread_mutex_unlock(&d->lock);
+}
+
+static void maybe_repin_qwen35_date(daemon_state_t *d, biscuit_engine_t *e) {
+    if (!d->auto_repin_date || e->model.header.arch_type != BSCT_ARCH_QWEN3_5) return;
+    char today_ymd[16], today_day[16];
+    biscuit_format_date_utc_ymd_day(0, today_ymd, today_day);
+    if (strcmp(today_ymd, d->pinned_date_ymd) == 0) return;
+
+    char sys_buf[1536];
+    int slen = biscuit_format_qwen35_system_prefix(sys_buf, sizeof(sys_buf), today_ymd, today_day);
+    if (slen <= 0) return;
+
+    uint32_t pids[1536];
+    int max_cap = (e->prefix_cap < 1536u) ? (int)e->prefix_cap : 1536;
+    int pn = tok_encode(&e->tok, sys_buf, (size_t)slen, pids, max_cap);
+    if (pn > 0 && (uint32_t)pn <= e->prefix_cap && engine_pin_prefix(e, pids, pn) == 0) {
+        char old_ymd[16];
+        snprintf(old_ymd, sizeof(old_ymd), "%s", d->pinned_date_ymd);
+        snprintf(d->pinned_date_ymd, sizeof(d->pinned_date_ymd), "%s", today_ymd);
+        fprintf(stderr, "biscuit-llm: midnight repin %s -> %s (%s), %d tokens\n",
+                old_ymd, today_ymd, today_day, pn);
+        char ev[192];
+        snprintf(ev, sizeof(ev),
+                 "\"type\":\"status\",\"status\":\"prefix_repin\",\"date\":\"%s\",\"weekday\":\"%s\",\"prefix_len\":%d",
+                 today_ymd, today_day, pn);
+        pthread_mutex_lock(&d->lock);
+        d->status_ver++;
+        append_event_locked(d, ev);
+        pthread_mutex_unlock(&d->lock);
+    } else {
+        fprintf(stderr, "biscuit-llm: warning: midnight repin to %s failed (pn=%d, prefix_cap=%u)\n",
+                today_ymd, pn, e->prefix_cap);
+    }
+}
+
+static int build_fast_path_payload(
+    const char *prompt,
+    uint32_t arch_type,
+    const char *fp_tool,
+    const char *fp_query,
+    const char *fp_source,
+    const char *fp_title,
+    const char *fp_snippet,
+    char *out_raw,
+    size_t raw_cap,
+    char *out_json,
+    size_t json_cap,
+    char *out_suffix,
+    size_t suffix_cap
+) {
+    int is_qwen3_5 = (arch_type == BSCT_ARCH_QWEN3_5);
+    int is_qwen_family = (arch_type == BSCT_ARCH_QWEN3 || is_qwen3_5);
+
+    char today_str[16];
+    tool_format_today_utc(today_str);
+
+    const char *src_name = (fp_source && fp_source[0]) ? fp_source : "fast-path";
+    char esc_src[48], esc_title[160], esc_snip[480];
+    biscuit_json_escape(src_name, esc_src, sizeof(esc_src));
+    biscuit_json_escape(fp_title ? fp_title : "", esc_title, sizeof(esc_title));
+    biscuit_json_escape(fp_snippet ? fp_snippet : "", esc_snip, sizeof(esc_snip));
+
+    int is_tx = (fp_tool && strcmp(fp_tool, "translate") == 0);
+    char tx_text[200], tx_src[12], tx_tgt[12];
+    tx_text[0] = tx_src[0] = tx_tgt[0] = '\0';
+    int have_tx = is_tx && tool_try_parse_translate_prompt(prompt, tx_text, sizeof(tx_text),
+                                                           tx_src, sizeof(tx_src),
+                                                           tx_tgt, sizeof(tx_tgt));
+
+    if (have_tx) {
+        char esc_tx[256], esc_sl[24], esc_tl[24];
+        biscuit_json_escape(tx_text, esc_tx, sizeof(esc_tx));
+        biscuit_json_escape(tx_src, esc_sl, sizeof(esc_sl));
+        biscuit_json_escape(tx_tgt, esc_tl, sizeof(esc_tl));
+        snprintf(out_json, json_cap,
+                 "{\"ok\":true,\"today\":\"%s\",\"source\":\"%s\",\"source_lang\":\"%s\","
+                 "\"target_lang\":\"%s\",\"text\":\"%s\",\"title\":\"%s\",\"snippet\":\"%s\"}",
+                 today_str, esc_src, esc_sl, esc_tl, esc_tx, esc_title, esc_snip);
+        if (is_qwen3_5) {
+            char xml_tx[224], xml_sl[24], xml_tl[24];
+            sanitize_xml_value(tx_text, xml_tx, sizeof(xml_tx));
+            sanitize_xml_value(tx_src, xml_sl, sizeof(xml_sl));
+            sanitize_xml_value(tx_tgt, xml_tl, sizeof(xml_tl));
+            if (xml_sl[0] && strcmp(xml_sl, "autodetect") != 0) {
+                snprintf(out_raw, raw_cap,
+                         "<tool_call>\n<function=translate>\n"
+                         "<parameter=text>\n%s\n</parameter>\n"
+                         "<parameter=target_lang>\n%s\n</parameter>\n"
+                         "<parameter=source_lang>\n%s\n</parameter>\n"
+                         "</function>\n</tool_call>",
+                         xml_tx, xml_tl, xml_sl);
+            } else {
+                snprintf(out_raw, raw_cap,
+                         "<tool_call>\n<function=translate>\n"
+                         "<parameter=text>\n%s\n</parameter>\n"
+                         "<parameter=target_lang>\n%s\n</parameter>\n"
+                         "</function>\n</tool_call>",
+                         xml_tx, xml_tl);
+            }
+        } else if (is_qwen_family) {
+            if (tx_src[0] && strcmp(tx_src, "autodetect") != 0) {
+                snprintf(out_raw, raw_cap,
+                         "<tool_call>\n{\"name\": \"translate\", \"arguments\": "
+                         "{\"text\": \"%s\", \"target_lang\": \"%s\", \"source_lang\": \"%s\"}}\n</tool_call>",
+                         esc_tx, esc_tl, esc_sl);
+            } else {
+                snprintf(out_raw, raw_cap,
+                         "<tool_call>\n{\"name\": \"translate\", \"arguments\": "
+                         "{\"text\": \"%s\", \"target_lang\": \"%s\"}}\n</tool_call>",
+                         esc_tx, esc_tl);
+            }
+        } else {
+            snprintf(out_raw, raw_cap,
+                     "<start_function_call>call:translate{source_lang:<escape>%s<escape>,target_lang:<escape>%s<escape>,text:<escape>%s<escape>}<end_function_call>",
+                     tx_src, tx_tgt, tx_text);
+        }
+    } else {
+        char fp_q[192];
+        if (fp_query && fp_query[0]) snprintf(fp_q, sizeof(fp_q), "%s", fp_query);
+        else if (tool_sanitize_search_query(prompt, fp_q, sizeof(fp_q)) != 0) snprintf(fp_q, sizeof(fp_q), "%s", prompt);
+        char esc_q[256];
+        biscuit_json_escape(fp_q, esc_q, sizeof(esc_q));
+        snprintf(out_json, json_cap,
+                 "{\"ok\":true,\"today\":\"%s\",\"source\":\"%s\",\"title\":\"%s\",\"snippet\":\"%s\"}",
+                 today_str, esc_src, esc_title, esc_snip);
+        if (is_qwen3_5) {
+            char xml_q[200];
+            sanitize_xml_value(fp_q, xml_q, sizeof(xml_q));
+            snprintf(out_raw, raw_cap,
+                     "<tool_call>\n<function=web_search>\n<parameter=query>\n%s\n</parameter>\n</function>\n</tool_call>",
+                     xml_q);
+        } else if (is_qwen_family) {
+            snprintf(out_raw, raw_cap,
+                     "<tool_call>\n{\"name\": \"web_search\", \"arguments\": {\"query\": \"%s\"}}\n</tool_call>",
+                     esc_q);
+        } else {
+            snprintf(out_raw, raw_cap,
+                     "<start_function_call>call:web_search{query:<escape>%s<escape>}<end_function_call>",
+                     fp_q);
+        }
+    }
+
+    int n = 0;
+    if (is_qwen_family) {
+        n = snprintf(out_suffix, suffix_cap,
+                     "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                     "%s<|im_end|>\n"
+                     "<|im_start|>user\n<tool_response>\n"
+                     "%s\n"
+                     "</tool_response><|im_end|>\n"
+                     "<|im_start|>assistant\n<think>\n\n</think>\n\n",
+                     out_raw, out_json);
+    } else {
+        const char *tname = (have_tx ? "translate" : "web_search");
+        n = snprintf(out_suffix, suffix_cap,
+                     "<start_of_turn>model\n%s"
+                     "<start_function_response>response:%s{ok:true,snippet:<escape>%s<escape>,source:<escape>%s<escape>,title:<escape>%s<escape>,today:<escape>%s<escape>}<end_function_response>",
+                     out_raw, tname, fp_snippet ? fp_snippet : "", src_name, fp_title ? fp_title : "", today_str);
+    }
+    return (n > 0 && (size_t)n < suffix_cap) ? 0 : -1;
 }
 
 static int feed_text_kv(biscuit_engine_t *e, const char *txt) {
@@ -494,6 +772,8 @@ static int run_turn_gen_timed(
     double last_ms,
     uint64_t last_cyc,
     uint64_t last_ins,
+    int allow_think,
+    int start_in_think,
     auto_rag_tracker_t *rag_tr,
     rag_cb_ctx_t *rag_ctx,
     rag_result_t *out_rag,
@@ -506,10 +786,12 @@ static int run_turn_gen_timed(
 ) {
     biscuit_engine_t *e = d->engine;
     const bsct_header_t *h = &e->model.header;
-    int is_qwen3 = (h->arch_type == BSCT_ARCH_QWEN3);
+    int is_qwen3_5 = (h->arch_type == BSCT_ARCH_QWEN3_5);
+    int is_qwen_family = (h->arch_type == BSCT_ARCH_QWEN3 || is_qwen3_5);
     size_t tpos = 0;
     int emitted = 0;
     int cancelled = 0;
+    int think_toks = 0;
     if (out_stop_id) *out_stop_id = UINT32_MAX;
     if (out_cancelled) *out_cancelled = 0;
     if (out_rag_restarted) *out_rag_restarted = 0;
@@ -517,6 +799,14 @@ static int run_turn_gen_timed(
     out_text[0] = '\0';
     tok_utf8_reset(&e->utf8_st);
     fsm_reset(&e->fsm);
+    if (is_qwen3_5 && allow_think) {
+        fsm_set_allow_think(&e->fsm, 1);
+        if (start_in_think && e->fsm.tool_format != FSM_FMT_GEMMA_FG) {
+            e->fsm.in_think = 1;
+        }
+    } else {
+        fsm_set_allow_think(&e->fsm, 0);
+    }
 
     pool_begin_burst(&e->pool);
     int led_step = 0;
@@ -527,6 +817,7 @@ static int run_turn_gen_timed(
         pthread_mutex_unlock(&d->lock);
         if (cancel) { cancelled = 1; break; }
 
+        int was_in_think = (is_qwen3_5 && e->fsm.allow_think && e->fsm.in_think);
         biscuit_token_event_t te;
         uint32_t next_id = engine_sample_next(e, gcfg, last_ms, last_cyc, last_ins, &te);
         emitted++;
@@ -537,10 +828,11 @@ static int run_turn_gen_timed(
             tpos += dl;
             out_text[tpos] = '\0';
         }
-        emit_token_event(d, &te);
+        emit_token_event_phase(d, &te, was_in_think ? "think" : NULL);
 
         /* Logit-Entropy Active RAG check during first 6..10 non-tool, non-think answer tokens. */
-        if (rag_tr && rag_ctx && auto_rag_observe(rag_tr, &te, gcfg->fsm_enabled && fsm_in_tool_call(&e->fsm))) {
+        if (rag_tr && rag_ctx && !was_in_think &&
+            auto_rag_observe(rag_tr, &te, gcfg->fsm_enabled && fsm_in_tool_call(&e->fsm))) {
             pool_end_burst(&e->pool);
             int found = on_rag_trigger_cb(rag_ctx, rag_tr->last_mean, out_rag);
             if (found) {
@@ -556,7 +848,7 @@ static int run_turn_gen_timed(
         set_mute_led(20 + (phase <= 160 ? phase : 320 - phase));
 
         int is_stop = (next_id == h->eos_id || next_id == h->eot_id || next_id == h->efc_id ||
-                       (is_qwen3 && (next_id == h->im_end_id || next_id == h->tc_end_id)) ||
+                       (is_qwen_family && (next_id == h->im_end_id || next_id == h->tc_end_id)) ||
                        (gcfg->fsm_enabled && fsm_should_stop(&e->fsm)));
         if (is_stop) {
             /* ALWAYS store the stop token in KV cache so turn boundaries stay aligned! */
@@ -569,6 +861,48 @@ static int run_turn_gen_timed(
             break;
         }
         if (e->cur_pos + 1 >= h->max_seq_len) break;
+
+        /* Micro-<think> lifecycle: forbid reopening after </think>, force-close after 36 tokens. */
+        if (was_in_think) {
+            if (next_id == h->think_end_id) {
+                fsm_set_allow_think(&e->fsm, 0);
+            } else {
+                think_toks++;
+                if (think_toks >= 36) {
+                    int want_logits = (step + 1 < gcfg->max_tokens) ? 1 : 0;
+                    if (engine_forward_token(e, next_id, e->cur_pos, 0, NULL, NULL, NULL) != 0) break;
+                    e->cur_pos++;
+
+                    static const char kCloseThink[] = "</think>\n\n";
+                    uint32_t close_u32[32];
+                    int close_ids[32];
+                    int cn = tok_encode(&e->tok, kCloseThink, sizeof(kCloseThink) - 1, close_u32, 32);
+                    if (cn > 0 && e->cur_pos + (uint32_t)cn <= h->max_seq_len) {
+                        for (int ci = 0; ci < cn; ci++) close_ids[ci] = (int)close_u32[ci];
+                        double cp0 = now_mono_ms_d();
+                        if (engine_forward_tokens(e, close_ids, cn, want_logits) != 0) break;
+                        last_ms = (now_mono_ms_d() - cp0) / (double)cn;
+                        last_cyc = 0; last_ins = 0;
+                    }
+                    e->fsm.in_think = 0;
+                    fsm_set_allow_think(&e->fsm, 0);
+                    size_t cl = sizeof(kCloseThink) - 1;
+                    if (tpos + cl + 1 < out_cap) {
+                        memcpy(out_text + tpos, kCloseThink, cl);
+                        tpos += cl;
+                        out_text[tpos] = '\0';
+                    }
+                    char tev[128];
+                    snprintf(tev, sizeof(tev),
+                             "\"type\":\"status\",\"status\":\"think_capped\",\"think_tokens\":%d",
+                             think_toks);
+                    pthread_mutex_lock(&d->lock);
+                    append_event_locked(d, tev);
+                    pthread_mutex_unlock(&d->lock);
+                    continue;
+                }
+            }
+        }
 
         double cpu_c = -1.0, soc_c = -1.0;
         engine_read_thermals(&cpu_c, &soc_c);
@@ -634,8 +968,12 @@ static void *gen_thread_entry(void *arg) {
 
         if (do_reset) {
             engine_reset_to_prefix(e);
+            maybe_repin_qwen35_date(d, e);
         }
         if (!do_prompt) continue;
+        if (e->cur_pos == e->prefix_len) {
+            maybe_repin_qwen35_date(d, e);
+        }
 
         double cpu_c = -1.0, soc_c = -1.0;
         engine_read_thermals(&cpu_c, &soc_c);
@@ -663,12 +1001,30 @@ static void *gen_thread_entry(void *arg) {
 
         int64_t t_start = now_mono_ms();
         const bsct_header_t *h = &e->model.header;
-        int is_qwen3 = (h->arch_type == BSCT_ARCH_QWEN3);
+        int is_qwen3_5 = (h->arch_type == BSCT_ARCH_QWEN3_5);
+        int is_qwen_family = (h->arch_type == BSCT_ARCH_QWEN3 || is_qwen3_5);
+
+        char fp_tool[24], fp_query[192], fp_source[32], fp_title[160], fp_snippet[512];
+        fp_tool[0] = fp_query[0] = fp_source[0] = fp_title[0] = fp_snippet[0] = '\0';
+        double fp_t0 = now_mono_ms_d();
+        int fp_matched = tool_try_fast_path(
+            prompt,
+            fp_tool, sizeof(fp_tool),
+            fp_query, sizeof(fp_query),
+            fp_source, sizeof(fp_source),
+            fp_title, sizeof(fp_title),
+            fp_snippet, sizeof(fp_snippet)
+        );
+        double fp_ms = now_mono_ms_d() - fp_t0;
+        int use_micro_think = (is_qwen3_5 && !fp_matched && biscuit_should_use_micro_think(prompt));
+
         char user_str[768];
         const char *asst_str;
-        if (is_qwen3) {
+        if (is_qwen_family) {
             snprintf(user_str, sizeof(user_str), "<|im_start|>user\n%s<|im_end|>\n", prompt);
-            asst_str = "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+            asst_str = use_micro_think
+                ? "<|im_start|>assistant\n<think>\n"
+                : "<|im_start|>assistant\n<think>\n\n</think>\n\n";
         } else {
             snprintf(user_str, sizeof(user_str), "<start_of_turn>user\n%s<end_of_turn>\n", prompt);
             asst_str = "<start_of_turn>model\n";
@@ -680,18 +1036,17 @@ static void *gen_thread_entry(void *arg) {
         if (asst_ntok < 0) asst_ntok = 0;
         int ntok = user_ntok + asst_ntok;
 
-        char uc_title[128], uc_snip[256];
-        uc_title[0] = uc_snip[0] = '\0';
-        int uc_matched = tool_try_unit_convert(prompt, uc_title, sizeof(uc_title), uc_snip, sizeof(uc_snip));
-        int arm_rag = !uc_matched && rag_on && biscuit_should_arm_auto_rag(prompt);
+        int arm_rag = !fp_matched && !use_micro_think && rag_on && biscuit_should_arm_auto_rag(prompt);
         uint32_t reserve = (uint32_t)d->cfg.max_tokens + 64u;
         /* Ensure room for prompt + reply without prematurely wiping multi-turn KV cache */
         if (e->cur_pos + (uint32_t)ntok + reserve >= e->model.header.max_seq_len) {
             engine_reset_to_prefix(e);
+            maybe_repin_qwen35_date(d, e);
         }
         uint32_t pre_turn_pos = e->cur_pos;
 
-        int itok_buf[1024];
+        int itok_buf[2048];
+        uint32_t aux_buf[1024];
         double pre_ms = 0.0;
         uint64_t pre_cyc = 0, pre_ins = 0;
         double p0 = now_mono_ms_d();
@@ -701,74 +1056,49 @@ static void *gen_thread_entry(void *arg) {
             engine_forward_tokens(e, itok_buf, user_ntok, asst_ntok == 0 ? 1 : 0);
         }
         uint32_t post_user_pos = e->cur_pos;
-        int uc_injected = 0;
-        char uc_cev[DAEMON_EVENT_JSON - 64], uc_rev[DAEMON_EVENT_JSON - 64];
-        uc_cev[0] = uc_rev[0] = '\0';
-        if (uc_matched) {
-            char uc_query[160], today_str[16];
-            if (tool_sanitize_search_query(prompt, uc_query, sizeof(uc_query)) != 0) {
-                snprintf(uc_query, sizeof(uc_query), "%s", prompt);
-            }
-            tool_format_today_utc(today_str);
-            char esc_q[256], esc_title[192], esc_snip[384];
-            biscuit_json_escape(uc_query, esc_q, sizeof(esc_q));
-            biscuit_json_escape(uc_title, esc_title, sizeof(esc_title));
-            biscuit_json_escape(uc_snip, esc_snip, sizeof(esc_snip));
-
-            char uc_raw[512], uc_json[768], uc_suffix[1536];
-            snprintf(uc_json, sizeof(uc_json),
-                     "{\"ok\":true,\"today\":\"%s\",\"source\":\"unit-convert\",\"title\":\"%s\",\"snippet\":\"%s\"}",
-                     today_str, esc_title, esc_snip);
-            if (is_qwen3) {
-                snprintf(uc_raw, sizeof(uc_raw),
-                         "<tool_call>\n{\"name\": \"web_search\", \"arguments\": {\"query\": \"%s\"}}\n</tool_call>",
-                         esc_q);
-                snprintf(uc_suffix, sizeof(uc_suffix),
-                         "<|im_start|>assistant\n<think>\n\n</think>\n\n"
-                         "%s<|im_end|>\n"
-                         "<|im_start|>user\n<tool_response>\n"
-                         "{\"ok\": true, \"today\": \"%s\", \"source\": \"unit-convert\", \"title\": \"%s\", \"snippet\": \"%s\"}\n"
-                         "</tool_response><|im_end|>\n"
-                         "<|im_start|>assistant\n<think>\n\n</think>\n\n",
-                         uc_raw, today_str, esc_title, esc_snip);
-            } else {
-                snprintf(uc_raw, sizeof(uc_raw),
-                         "<start_function_call>call:web_search{query:<escape>%s<escape>}<end_function_call>",
-                         uc_query);
-                snprintf(uc_suffix, sizeof(uc_suffix),
-                         "<start_of_turn>model\n%s"
-                         "<start_function_response>response:web_search{ok:true,snippet:<escape>%s<escape>,source:<escape>unit-convert<escape>,title:<escape>%s<escape>,today:<escape>%s<escape>}<end_function_response>",
-                         uc_raw, uc_snip, uc_title, today_str);
-            }
-            uint32_t uc_buf[1024];
-            int unt = tok_encode(&e->tok, uc_suffix, strlen(uc_suffix), uc_buf, 1024);
-            if (unt > 0) {
-                e->gen_hist_len = 0;
-                int fed_cnt = user_ntok;
-                if (post_user_pos + (uint32_t)unt + (uint32_t)d->cfg.max_tokens >= e->model.header.max_seq_len &&
-                    e->prefix_len + (uint32_t)user_ntok + (uint32_t)unt < e->model.header.max_seq_len) {
-                    engine_reset_to_prefix(e);
-                    if (user_ntok > 0) {
-                        for (int i = 0; i < user_ntok; i++) itok_buf[i] = (int)tok_buf[i];
-                        engine_forward_tokens(e, itok_buf, user_ntok, 0);
+        int fp_injected = 0;
+        char fp_cev[DAEMON_EVENT_JSON - 64], fp_rev[DAEMON_EVENT_JSON - 64];
+        fp_cev[0] = fp_rev[0] = '\0';
+        if (fp_matched) {
+            char fp_raw[640], fp_json[1280], fp_suffix[2048];
+            if (build_fast_path_payload(
+                    prompt, h->arch_type, fp_tool, fp_query, fp_source, fp_title, fp_snippet,
+                    fp_raw, sizeof(fp_raw), fp_json, sizeof(fp_json), fp_suffix, sizeof(fp_suffix)
+                ) == 0) {
+                int unt = tok_encode(&e->tok, fp_suffix, strlen(fp_suffix), aux_buf, 1024);
+                if (unt > 0) {
+                    e->gen_hist_len = 0;
+                    int fed_cnt = user_ntok;
+                    if (post_user_pos + (uint32_t)unt + (uint32_t)d->cfg.max_tokens >= e->model.header.max_seq_len &&
+                        e->prefix_len + (uint32_t)user_ntok + (uint32_t)unt < e->model.header.max_seq_len) {
+                        engine_reset_to_prefix(e);
+                        if (user_ntok > 0) {
+                            for (int i = 0; i < user_ntok; i++) itok_buf[i] = (int)tok_buf[i];
+                            engine_forward_tokens(e, itok_buf, user_ntok, 0);
+                        }
                     }
-                }
-                int max_fit = (int)(e->model.header.max_seq_len - e->cur_pos);
-                if (unt <= max_fit) {
-                    for (int i = 0; i < unt; i++) itok_buf[i] = (int)uc_buf[i];
-                    engine_forward_tokens(e, itok_buf, unt, 1);
-                    fed_cnt += unt;
-                    uc_injected = 1;
-                    if (fed_cnt > 0) pre_ms = (now_mono_ms_d() - p0) / (double)fed_cnt;
+                    int max_fit = (int)(e->model.header.max_seq_len - e->cur_pos);
+                    if (unt <= max_fit) {
+                        for (int i = 0; i < unt; i++) itok_buf[i] = (int)aux_buf[i];
+                        engine_forward_tokens(e, itok_buf, unt, 1);
+                        fed_cnt += unt;
+                        fp_injected = 1;
+                        if (fed_cnt > 0) pre_ms = (now_mono_ms_d() - p0) / (double)fed_cnt;
 
-                    char esc_call[640];
-                    biscuit_json_escape(uc_raw, esc_call, sizeof(esc_call));
-                    snprintf(uc_cev, sizeof(uc_cev), "\"type\":\"tool_call\",\"name\":\"web_search\",\"raw\":\"%s\"", esc_call);
-                    snprintf(uc_rev, sizeof(uc_rev), "\"type\":\"tool_response\",\"name\":\"web_search\",\"ok\":true,\"result\":%s", uc_json);
+                        char esc_call[640], esc_src[48];
+                        biscuit_json_escape(fp_raw, esc_call, sizeof(esc_call));
+                        biscuit_json_escape(fp_source[0] ? fp_source : "fast-path", esc_src, sizeof(esc_src));
+                        const char *ev_name = fp_tool[0] ? fp_tool : "web_search";
+                        snprintf(fp_cev, sizeof(fp_cev), "\"type\":\"tool_call\",\"name\":\"%s\",\"raw\":\"%s\"",
+                                 ev_name, esc_call);
+                        snprintf(fp_rev, sizeof(fp_rev),
+                                 "\"type\":\"tool_response\",\"name\":\"%s\",\"ok\":true,\"source\":\"%s\",\"ms\":%.1f,\"result\":%s",
+                                 ev_name, esc_src, fp_ms, fp_json);
+                    }
                 }
             }
         }
-        if (!uc_injected) {
+        if (!fp_injected) {
             if (asst_ntok > 0) {
                 for (int i = 0; i < asst_ntok; i++) itok_buf[i] = (int)asst_buf[i];
                 engine_forward_tokens(e, itok_buf, asst_ntok, 1);
@@ -776,10 +1106,10 @@ static void *gen_thread_entry(void *arg) {
             if (ntok > 0) pre_ms = (now_mono_ms_d() - p0) / (double)ntok;
         }
         pool_end_burst(&e->pool);
-        if (uc_injected) {
+        if (fp_injected) {
             pthread_mutex_lock(&d->lock);
-            append_event_locked(d, uc_cev);
-            append_event_locked(d, uc_rev);
+            append_event_locked(d, fp_cev);
+            append_event_locked(d, fp_rev);
             pthread_mutex_unlock(&d->lock);
         }
 
@@ -807,6 +1137,8 @@ static void *gen_thread_entry(void *arg) {
             int rag_restarted = 0;
             run_turn_gen_timed(
                 d, &gcfg, pre_ms, pre_cyc, pre_ins,
+                round == 0 && use_micro_think,
+                round == 0 && use_micro_think,
                 round == 0 ? &rag_tr : NULL,
                 round == 0 ? &rag_ctx : NULL,
                 &rag_res, &rag_restarted,
@@ -817,9 +1149,55 @@ static void *gen_thread_entry(void *arg) {
             if (g_stop || cancelled) break;
 
             if (rag_restarted && rag_res.snippet[0]) {
-                uint32_t rag_buf[1024];
                 int rnt = 0;
-                if (is_qwen3) {
+                if (is_qwen3_5) {
+                    char rag_suffix_str[2048];
+                    char today_str[16];
+                    tool_format_today_utc(today_str);
+                    char raw_q[192], esc_q[256], esc_src[48], esc_title[256], esc_snip[960];
+                    const char *qsrc = rag_res.query[0] ? rag_res.query : prompt;
+                    sanitize_xml_value(qsrc, raw_q, sizeof(raw_q));
+                    biscuit_json_escape(qsrc, esc_q, sizeof(esc_q));
+                    biscuit_json_escape(rag_res.source[0] ? rag_res.source : "wikipedia", esc_src, sizeof(esc_src));
+                    biscuit_json_escape(rag_res.title, esc_title, sizeof(esc_title));
+                    biscuit_json_escape(rag_res.snippet, esc_snip, sizeof(esc_snip));
+                    snprintf(
+                        rag_suffix_str, sizeof(rag_suffix_str),
+                        "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                        "<tool_call>\n<function=web_search>\n<parameter=query>\n%s\n</parameter>\n</function>\n</tool_call><|im_end|>\n"
+                        "<|im_start|>user\n<tool_response>\n"
+                        "{\"ok\":true,\"today\":\"%s\",\"query\":\"%s\",\"source\":\"%s\",\"title\":\"%s\",\"snippet\":\"%s\"}\n"
+                        "</tool_response><|im_end|>\n"
+                        "<|im_start|>assistant\n<think>\n\n</think>\n\n",
+                        raw_q, today_str, esc_q, esc_src, esc_title, esc_snip
+                    );
+                    rnt = tok_encode(&e->tok, rag_suffix_str, strlen(rag_suffix_str), aux_buf, 1024);
+                    if (rnt > 0) {
+                        double rp0 = now_mono_ms_d();
+                        e->gen_hist_len = 0;
+                        /* DeltaNet holds recurrent state that cannot rewind to post_user_pos;
+                         * reset to prefix and batch-prefill user + XML tool_call + tool_response in M=8. */
+                        engine_reset_to_prefix(e);
+                        int max_fit = (int)(e->model.header.max_seq_len - e->cur_pos);
+                        if (max_fit > 2048) max_fit = 2048;
+                        int u_fit = (user_ntok < max_fit) ? user_ntok : max_fit;
+                        for (int i = 0; i < u_fit; i++) itok_buf[i] = (int)tok_buf[i];
+                        int r_fit = rnt;
+                        if (u_fit + r_fit > max_fit) r_fit = max_fit - u_fit;
+                        if (r_fit < 0) r_fit = 0;
+                        for (int i = 0; i < r_fit; i++) itok_buf[u_fit + i] = (int)aux_buf[i];
+                        int total_fit = u_fit + r_fit;
+                        pool_begin_burst(&e->pool);
+                        if (total_fit > 0) {
+                            engine_forward_tokens(e, itok_buf, total_fit, 1);
+                        }
+                        pool_end_burst(&e->pool);
+                        if (total_fit > 0) pre_ms = (now_mono_ms_d() - rp0) / (double)total_fit;
+                        pre_cyc = 0; pre_ins = 0;
+                        rag_tr.armed = 0;
+                        continue;
+                    }
+                } else if (is_qwen_family) {
                     char rag_suffix_str[2048];
                     char today_str[16];
                     tool_format_today_utc(today_str);
@@ -838,7 +1216,7 @@ static void *gen_thread_entry(void *arg) {
                         "<|im_start|>assistant\n<think>\n\n</think>\n\n",
                         esc_q, today_str, esc_q, esc_src, esc_title, esc_snip
                     );
-                    rnt = tok_encode(&e->tok, rag_suffix_str, strlen(rag_suffix_str), rag_buf, 1024);
+                    rnt = tok_encode(&e->tok, rag_suffix_str, strlen(rag_suffix_str), aux_buf, 1024);
                     if (rnt > 0) {
                         double rp0 = now_mono_ms_d();
                         e->gen_hist_len = 0;
@@ -857,7 +1235,7 @@ static void *gen_thread_entry(void *arg) {
                         int max_fit = (int)(e->model.header.max_seq_len - e->cur_pos);
                         if (rnt > max_fit) rnt = max_fit;
                         if (rnt > 0) {
-                            for (int i = 0; i < rnt; i++) itok_buf[i] = (int)rag_buf[i];
+                            for (int i = 0; i < rnt; i++) itok_buf[i] = (int)aux_buf[i];
                             engine_forward_tokens(e, itok_buf, rnt, 1);
                             fed_cnt += rnt;
                         }
@@ -874,7 +1252,7 @@ static void *gen_thread_entry(void *arg) {
                         "<start_of_turn>user\n%s\n[Search: %s]<end_of_turn>\n<start_of_turn>model\n",
                         prompt, rag_res.snippet
                     );
-                    rnt = tok_encode(&e->tok, rag_turn_str, strlen(rag_turn_str), rag_buf, 1024);
+                    rnt = tok_encode(&e->tok, rag_turn_str, strlen(rag_turn_str), aux_buf, 1024);
                     if (rnt > 0) {
                         double rp0 = now_mono_ms_d();
                         e->cur_pos = pre_turn_pos;
@@ -885,7 +1263,7 @@ static void *gen_thread_entry(void *arg) {
                         int max_fit = (int)(e->model.header.max_seq_len - e->cur_pos);
                         if (rnt > max_fit) rnt = max_fit;
                         if (rnt > 0) {
-                            for (int i = 0; i < rnt; i++) itok_buf[i] = (int)rag_buf[i];
+                            for (int i = 0; i < rnt; i++) itok_buf[i] = (int)aux_buf[i];
                             engine_forward_tokens(e, itok_buf, rnt, 1);
                             pre_ms = (now_mono_ms_d() - rp0) / (double)rnt;
                         }
@@ -896,7 +1274,7 @@ static void *gen_thread_entry(void *arg) {
                 }
             }
 
-            int has_tool = is_qwen3
+            int has_tool = is_qwen_family
                 ? (strstr(gen_text, "<tool_call>") != NULL)
                 : (strstr(gen_text, "<start_function_call>") != NULL);
             if (!has_tool) {
@@ -947,8 +1325,8 @@ static void *gen_thread_entry(void *arg) {
             append_event_locked(d, rev);
             pthread_mutex_unlock(&d->lock);
 
-            /* For Qwen3 tool calls, feed <|im_end|>\n after </tool_call> before tool_response turn. */
-            if (is_qwen3) {
+            /* For Qwen3/Qwen3.5 tool calls, feed <|im_end|>\n after </tool_call> before tool_response turn. */
+            if (is_qwen_family) {
                 pool_begin_burst(&e->pool);
                 if (stop_id != h->im_end_id && e->cur_pos < h->max_seq_len) {
                     if (engine_forward_token(e, h->im_end_id, e->cur_pos, 0, NULL, NULL, NULL) == 0) {
@@ -1715,6 +2093,15 @@ int biscuit_daemon_run(biscuit_engine_t *engine, const biscuit_daemon_cfg_t *cfg
     d->auto_rag_enabled = 1;
     d->prompt_auto_rag = 1;
     d->auto_rag_threshold = AUTO_RAG_ENTROPY_THRESHOLD;
+    if (engine->model.header.arch_type == BSCT_ARCH_QWEN3_5) {
+        pthread_mutex_lock(&g_q35_pin_lock);
+        if (g_q35_default_pinned_date[0]) {
+            snprintf(d->pinned_date_ymd, sizeof(d->pinned_date_ymd), "%s", g_q35_default_pinned_date);
+            d->auto_repin_date = 1;
+            g_q35_default_pinned_date[0] = '\0';
+        }
+        pthread_mutex_unlock(&g_q35_pin_lock);
+    }
     const char *env_rag_th = getenv("BISCUIT_AUTO_RAG_THRESHOLD");
     if (env_rag_th && env_rag_th[0]) {
         double v = strtod(env_rag_th, NULL);

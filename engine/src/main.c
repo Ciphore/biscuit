@@ -9,6 +9,10 @@
 #include <string.h>
 #include <time.h>
 
+extern void biscuit_format_date_utc_ymd_day(time_t t, char ymd[16], char day_name[16]);
+extern int  biscuit_format_qwen35_system_prefix(char *buf, size_t cap, const char *date_iso, const char *day_name);
+extern void biscuit_daemon_set_pinned_qwen35_date(const char *ymd);
+
 static const char *DEFAULT_SYSTEM_PREFIX =
     "<bos><start_of_turn>developer\n"
     "You are Biscuit: a witty, deadpan buddy in a hacked 2016 Echo Dot "
@@ -405,7 +409,7 @@ static void print_usage(const char *argv0) {
         "  --top-p <float>            Nucleus sampling cutoff (default 0.95)\n"
         "  --rep-penalty <float>      Repetition penalty (default 1.0)\n"
         "  --pin-prefix-file <path>   Tokenize and KV-pin file contents at startup\n"
-        "  --prefix-cap <n>           Max pinned KV snapshot tokens (0 = auto: 512 Gemma3, 384 Qwen3)\n"
+        "  --prefix-cap <n>           Max pinned KV snapshot tokens (0 = auto: 512 Gemma3, 384 Qwen3/3.5)\n"
         "  --system-prefix            KV-pin built-in compact Biscuit system prefix (arch-aware)\n"
         "  --bench [n]                Run decode benchmark (default 32 tokens)\n"
         "  --bench-kernels            Run standalone kernel microbenchmark (no model needed)\n"
@@ -507,13 +511,29 @@ int main(int argc, char **argv) {
         }
         fprintf(stderr, "biscuit-llm: pinned %d prefix tokens from %s\n", pn, pin_file);
     } else if (use_sys_prefix) {
-        const char *sys_txt = (engine.model.header.arch_type == BSCT_ARCH_QWEN3)
-            ? DEFAULT_QWEN3_SYSTEM_PREFIX : DEFAULT_SYSTEM_PREFIX;
-        uint32_t pids[1024];
-        int pn = tok_encode(&engine.tok, sys_txt, strlen(sys_txt), pids, (int)engine.prefix_cap);
-        if (pn > 0 && engine_pin_prefix(&engine, pids, pn) == 0) {
-            fprintf(stderr, "biscuit-llm: pinned %d default %s system prefix tokens\n",
-                    pn, bsct_arch_name(engine.model.header.arch_type));
+        if (engine.model.header.arch_type == BSCT_ARCH_QWEN3_5) {
+            char ymd[16], day_name[16], sys_buf[1536];
+            biscuit_format_date_utc_ymd_day(0, ymd, day_name);
+            int slen = biscuit_format_qwen35_system_prefix(sys_buf, sizeof(sys_buf), ymd, day_name);
+            uint32_t pids[1024];
+            int pn = (slen > 0) ? tok_encode(&engine.tok, sys_buf, (size_t)slen, pids, (int)engine.prefix_cap) : -1;
+            if (pn > 0 && engine_pin_prefix(&engine, pids, pn) == 0) {
+                biscuit_daemon_set_pinned_qwen35_date(ymd);
+                fprintf(stderr, "biscuit-llm: pinned %d default %s system prefix tokens (%s %s)\n",
+                        pn, bsct_arch_name(engine.model.header.arch_type), ymd, day_name);
+            } else {
+                fprintf(stderr, "biscuit-llm: failed to pin default Qwen3.5 system prefix (slen=%d, pn=%d, cap=%u)\n",
+                        slen, pn, engine.prefix_cap);
+            }
+        } else {
+            const char *sys_txt = (engine.model.header.arch_type == BSCT_ARCH_QWEN3)
+                ? DEFAULT_QWEN3_SYSTEM_PREFIX : DEFAULT_SYSTEM_PREFIX;
+            uint32_t pids[1024];
+            int pn = tok_encode(&engine.tok, sys_txt, strlen(sys_txt), pids, (int)engine.prefix_cap);
+            if (pn > 0 && engine_pin_prefix(&engine, pids, pn) == 0) {
+                fprintf(stderr, "biscuit-llm: pinned %d default %s system prefix tokens\n",
+                        pn, bsct_arch_name(engine.model.header.arch_type));
+            }
         }
     }
 
@@ -538,8 +558,21 @@ int main(int argc, char **argv) {
         dcfg.act_mode = engine.act_mode;
         rc = biscuit_daemon_run(&engine, &dcfg);
     } else if (prompt) {
+        const bsct_header_t *h = &engine.model.header;
+        int is_qwen3_5 = (h->arch_type == BSCT_ARCH_QWEN3_5);
+        int cli_qwen35_chat = (is_qwen3_5 && use_sys_prefix);
         uint32_t ids[1024];
-        int n = tok_encode(&engine.tok, prompt, strlen(prompt), ids, 1024);
+        int itok[1024];
+        int n = 0;
+        char wrapped[2048];
+        if (cli_qwen35_chat) {
+            snprintf(wrapped, sizeof(wrapped),
+                     "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+                     prompt);
+            n = tok_encode(&engine.tok, wrapped, strlen(wrapped), ids, 1024);
+        } else {
+            n = tok_encode(&engine.tok, prompt, strlen(prompt), ids, 1024);
+        }
         if (n <= 0) {
             fprintf(stderr, "failed to encode prompt\n");
             rc = 1;
@@ -549,8 +582,13 @@ int main(int argc, char **argv) {
             uint64_t cyc = 0, ins = 0;
             engine_pmu_open(&engine);
             pool_begin_burst(&engine.pool);
-            for (int i = 0; i < n; i++) {
-                engine_forward_token(&engine, ids[i], engine.cur_pos++, i == n - 1, &ms, &cyc, &ins);
+            if (cli_qwen35_chat) {
+                for (int i = 0; i < n; i++) itok[i] = (int)ids[i];
+                if (engine_forward_tokens(&engine, itok, n, 1) != 0) rc = 1;
+            } else {
+                for (int i = 0; i < n; i++) {
+                    engine_forward_token(&engine, ids[i], engine.cur_pos++, i == n - 1, &ms, &cyc, &ins);
+                }
             }
             biscuit_gen_cfg_t gcfg = {
                 .act_mode = engine.act_mode,
@@ -560,17 +598,83 @@ int main(int argc, char **argv) {
                 .repetition_penalty = rep_penalty,
                 .max_tokens = max_tokens
             };
-            for (int s = 0; s < max_tokens; s++) {
-                biscuit_token_event_t te;
-                uint32_t nid = engine_sample_next(&engine, &gcfg, ms, cyc, ins, &te);
-                fputs(te.text, stdout);
-                fflush(stdout);
-                if (nid == engine.model.header.eos_id || nid == engine.model.header.eot_id ||
-                    (fsm_enabled && fsm_should_stop(&engine.fsm))) {
-                    break;
+            if (cli_qwen35_chat && rc == 0) {
+                char gen_text[2048];
+                for (int round = 0; round < 3; round++) {
+                    size_t tpos = 0;
+                    uint32_t stop_id = UINT32_MAX;
+                    gen_text[0] = '\0';
+                    tok_utf8_reset(&engine.utf8_st);
+                    fsm_reset(&engine.fsm);
+                    for (int s = 0; s < max_tokens; s++) {
+                        biscuit_token_event_t te;
+                        uint32_t nid = engine_sample_next(&engine, &gcfg, ms, cyc, ins, &te);
+                        fputs(te.text, stdout);
+                        fflush(stdout);
+                        size_t dl = strlen(te.text);
+                        if (tpos + dl + 1 < sizeof(gen_text)) {
+                            memcpy(gen_text + tpos, te.text, dl);
+                            tpos += dl;
+                            gen_text[tpos] = '\0';
+                        }
+                        int is_stop = (nid == h->eos_id || nid == h->eot_id ||
+                                       nid == h->im_end_id || nid == h->tc_end_id ||
+                                       (fsm_enabled && fsm_should_stop(&engine.fsm)));
+                        if (is_stop) {
+                            if (engine.cur_pos < h->max_seq_len) {
+                                if (engine_forward_token(&engine, nid, engine.cur_pos, 0, NULL, NULL, NULL) == 0) {
+                                    engine.cur_pos++;
+                                }
+                            }
+                            stop_id = nid;
+                            break;
+                        }
+                        if (engine.cur_pos + 1 >= h->max_seq_len) break;
+                        engine_forward_token(&engine, nid, engine.cur_pos++, 1, &ms, &cyc, &ins);
+                    }
+                    if (strstr(gen_text, "<tool_call>") == NULL) break;
+                    parsed_tool_call_t call;
+                    if (tool_parse_call(gen_text, &call) != 0) {
+                        fprintf(stderr, "\nbiscuit-llm: XML tool parse error: %s\n", call.error);
+                        break;
+                    }
+                    char tool_resp[2048], json_resp[1280];
+                    pool_end_burst(&engine.pool);
+                    int trc = tool_execute_for_arch(&call, blood_addr, h->arch_type,
+                                                    tool_resp, sizeof(tool_resp),
+                                                    json_resp, sizeof(json_resp));
+                    pool_begin_burst(&engine.pool);
+                    fprintf(stderr, "\n[tool:%s ok=%d] %s\n", call.name, trc == 0 ? 1 : 0, json_resp);
+                    if (stop_id != h->im_end_id && engine.cur_pos < h->max_seq_len) {
+                        if (engine_forward_token(&engine, h->im_end_id, engine.cur_pos, 0, NULL, NULL, NULL) == 0) {
+                            engine.cur_pos++;
+                        }
+                    }
+                    uint32_t nl_id[8];
+                    int nln = tok_encode(&engine.tok, "\n", 1, nl_id, 8);
+                    if (nln > 0 && engine.cur_pos + (uint32_t)nln < h->max_seq_len) {
+                        for (int i = 0; i < nln; i++) itok[i] = (int)nl_id[i];
+                        engine_forward_tokens(&engine, itok, nln, 0);
+                    }
+                    int rnt = tok_encode(&engine.tok, tool_resp, strlen(tool_resp), ids, 1024);
+                    if (rnt <= 0 || engine.cur_pos + (uint32_t)rnt + 8u >= h->max_seq_len) break;
+                    for (int i = 0; i < rnt; i++) itok[i] = (int)ids[i];
+                    if (engine_forward_tokens(&engine, itok, rnt, 1) != 0) break;
                 }
-                if (engine.cur_pos + 1 >= engine.model.header.max_seq_len) break;
-                engine_forward_token(&engine, nid, engine.cur_pos++, 1, &ms, &cyc, &ins);
+            } else {
+                for (int s = 0; s < max_tokens; s++) {
+                    biscuit_token_event_t te;
+                    uint32_t nid = engine_sample_next(&engine, &gcfg, ms, cyc, ins, &te);
+                    fputs(te.text, stdout);
+                    fflush(stdout);
+                    if (nid == h->eos_id || nid == h->eot_id ||
+                        (is_qwen3_5 && (nid == h->im_end_id || nid == h->tc_end_id)) ||
+                        (fsm_enabled && fsm_should_stop(&engine.fsm))) {
+                        break;
+                    }
+                    if (engine.cur_pos + 1 >= h->max_seq_len) break;
+                    engine_forward_token(&engine, nid, engine.cur_pos++, 1, &ms, &cyc, &ins);
+                }
             }
             putchar('\n');
             pool_end_burst(&engine.pool);

@@ -7,11 +7,15 @@
 #define BSCT_MAGIC "BSCT"
 #define BSCT_VERSION 1u
 #define BSCT_VERSION_V2 2u
+#define BSCT_VERSION_V3 3u
 #define BSCT_HEADER_SIZE 512u
 #define BSCT_ALIGN 64u
 
-#define BSCT_ARCH_GEMMA3 0u
-#define BSCT_ARCH_QWEN3  1u
+#define BSCT_ARCH_GEMMA3  0u
+#define BSCT_ARCH_QWEN3   1u
+#define BSCT_ARCH_QWEN3_5 2u
+
+#define BSCT_Q35_FLAG_DN_STATE_FP16 1u
 
 #define BSCT_KV_FP16 0u
 #define BSCT_KV_Q8_0 1u
@@ -86,7 +90,17 @@ typedef struct {
     uint64_t q8_o_mask;          /* bit l: layer l o_proj is Q8_0_ROW */
     uint64_t q8_gate_up_mask;    /* bit l: layer l gate_up_proj is Q8_0_ROW */
     uint64_t q8_down_mask;       /* bit l: layer l down_proj is Q8_0_ROW */
-    uint8_t  reserved_v2[216];
+    /* BSCT v3 fields (offset 0x128..0x14F) for Qwen3.5 Hybrid Gated DeltaNet */
+    uint32_t q35_flags;          /* bit 0: BSCT_Q35_FLAG_DN_STATE_FP16 */
+    uint32_t full_attn_interval; /* e.g. 4 => layers 3,7,11,... are full_attention */
+    uint64_t full_attn_mask;     /* bit l: 1 = full_attention, 0 = linear_attention */
+    uint32_t linear_num_k_heads;
+    uint32_t linear_num_v_heads;
+    uint32_t linear_key_head_dim;
+    uint32_t linear_val_head_dim;
+    uint32_t linear_conv_kernel;
+    uint32_t rotary_dim;         /* 0 => full head_dim */
+    uint8_t  reserved_v3[176];
 } bsct_header_t;
 
 #define BSCT_TQF_PER_TENSOR_Q8 1u
@@ -99,23 +113,36 @@ _Static_assert(offsetof(bsct_header_t, tok_type) == 0xE0, "tok_type offset must 
 _Static_assert(offsetof(bsct_header_t, tr_end_id) == 0x100, "tr_end_id offset must be 0x100");
 _Static_assert(offsetof(bsct_header_t, tensor_quant_flags) == 0x104, "tensor_quant_flags offset must be 0x104");
 _Static_assert(offsetof(bsct_header_t, q8_qkv_mask) == 0x108, "q8_qkv_mask offset must be 0x108");
-_Static_assert(offsetof(bsct_header_t, reserved_v2) == 0x128, "reserved_v2 offset must be 0x128");
+_Static_assert(offsetof(bsct_header_t, q35_flags) == 0x128, "q35_flags offset must be 0x128");
+_Static_assert(offsetof(bsct_header_t, full_attn_mask) == 0x130, "full_attn_mask offset must be 0x130");
+_Static_assert(offsetof(bsct_header_t, rotary_dim) == 0x14C, "rotary_dim offset must be 0x14C");
+_Static_assert(offsetof(bsct_header_t, reserved_v3) == 0x150, "reserved_v3 offset must be 0x150");
 
 typedef struct {
-    const float   *input_layernorm;
-    const float   *q_norm;
-    const float   *k_norm;
-    const float   *post_attention_layernorm;
-    const float   *pre_feedforward_layernorm;
-    const float   *post_feedforward_layernorm;
-    const uint8_t *qkv_proj;
-    const uint8_t *o_proj;
-    const uint8_t *gate_up_proj;
-    const uint8_t *down_proj;
-    uint8_t        qkv_quant;
-    uint8_t        o_quant;
-    uint8_t        gate_up_quant;
-    uint8_t        down_quant;
+    const float    *input_layernorm;
+    const float    *q_norm;
+    const float    *k_norm;
+    const float    *post_attention_layernorm;
+    const float    *pre_feedforward_layernorm;
+    const float    *post_feedforward_layernorm;
+    const uint8_t  *qkv_proj;      /* Qwen3.5 full: [2*q_dim+2*kv_dim,H]; linear: in_proj_qkv [conv_dim,H] */
+    const uint8_t  *o_proj;        /* Qwen3.5 linear: out_proj [H,val_dim] */
+    const uint8_t  *gate_up_proj;
+    const uint8_t  *down_proj;
+    /* BSCT v3 Qwen3.5 Gated DeltaNet fields (NULL on v1/v2 or full_attention layers) */
+    const uint8_t  *in_proj_z;     /* [val_dim, H] */
+    const uint16_t *in_proj_a;     /* [nv_heads, H], FP16 */
+    const uint16_t *in_proj_b;     /* [nv_heads, H], FP16 */
+    const float    *conv1d;        /* [conv_dim, conv_k], FP32 */
+    const float    *dt_bias;       /* [nv_heads], FP32 */
+    const float    *A_log;         /* [nv_heads], FP32 */
+    const float    *dn_norm;       /* [v_head_dim], FP32 (PLAIN weight, NOT 1+w) */
+    uint8_t         qkv_quant;
+    uint8_t         o_quant;
+    uint8_t         gate_up_quant;
+    uint8_t         down_quant;
+    uint8_t         z_quant;
+    uint8_t         is_full_attn;
 } bsct_layer_t;
 
 typedef struct {

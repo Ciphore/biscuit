@@ -30,12 +30,14 @@ typedef struct {
     char       error[160];
 } parsed_tool_call_t;
 
-/* Strict FunctionGemma or Qwen3 JSON call parser.
+/* Strict FunctionGemma, Qwen3 JSON, or Qwen3.5 XML call parser.
  * Accepts:
  *   FunctionGemma: "<start_function_call>call:NAME{...}<end_function_call>"
  *   Qwen3 JSON:    "<tool_call>\n{\"name\": \"NAME\", \"arguments\": {...}}\n</tool_call>"
+ *   Qwen3.5 XML:   "<tool_call>\n<function=NAME>\n<parameter=K>\nV\n</parameter>\n</function>\n</tool_call>"
  * Returns 0 on success, -1 on syntax error (message in out->error). */
 int tool_parse_call(const char *text, parsed_tool_call_t *out);
+int tool_parse_qwen35_xml(const char *text, parsed_tool_call_t *out);
 
 /* Color normalization helper (returns 0 on valid color, -1 otherwise). */
 int tool_normalize_color(const char *in, char out_hex[8]);
@@ -185,6 +187,62 @@ size_t tool_strip_markdown_links(const char *src, char *dst, size_t dst_cap);
 int tool_parse_grokipedia_search(
     const char *json,
     const char *query,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap
+);
+
+/* MyMemory zero-key live translation helpers & prompt router. */
+int tool_resolve_lang_code(const char *name_or_code, int allow_short_code, char out_code[12], char out_label[24]);
+int tool_try_parse_translate_prompt(
+    const char *prompt,
+    char *out_text,
+    size_t text_cap,
+    char *out_src,
+    size_t src_cap,
+    char *out_tgt,
+    size_t tgt_cap
+);
+int tool_parse_mymemory(
+    const char *json,
+    const char *orig_text,
+    const char *target_label,
+    char *out_title,
+    size_t title_cap,
+    char *out_translation,
+    size_t trans_cap,
+    char *out_snippet,
+    size_t snip_cap
+);
+int tool_translate(
+    const char *text,
+    const char *src_lang,
+    const char *tgt_lang,
+    int timeout_ms,
+    char *out_source,
+    size_t src_cap,
+    char *out_title,
+    size_t title_cap,
+    char *out_translation,
+    size_t trans_cap,
+    char *out_snippet,
+    size_t snip_cap,
+    char *err_buf,
+    size_t err_cap
+);
+
+/* Fast-path utility/API router for daemon.c (Stage 2C).
+ * Handles unit conversions, live crypto spot prices, live FX conversions,
+ * and explicit translation prompts. Returns 1 on match with outputs filled, 0 otherwise. */
+int tool_try_fast_path(
+    const char *prompt,
+    char *out_tool_name,
+    size_t name_cap,
+    char *out_query,
+    size_t q_cap,
+    char *out_source,
+    size_t src_cap,
     char *out_title,
     size_t title_cap,
     char *out_snippet,

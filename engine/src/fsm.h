@@ -5,6 +5,13 @@
 #include <stdint.h>
 
 #define FSM_CALL_BUF_CAP 512
+#define FSM_DEFAULT_MAX_CALL_TOKENS 128
+
+typedef enum {
+    FSM_FMT_GEMMA_FG    = 0,
+    FSM_FMT_QWEN3_JSON  = 1,
+    FSM_FMT_QWEN3_5_XML = 2
+} fsm_tool_format_t;
 
 typedef enum {
     FSM_FREE = 0,
@@ -19,7 +26,12 @@ typedef enum {
 
 typedef struct {
     const tokenizer_t *tok;
-    uint32_t arch_type; /* BSCT_ARCH_GEMMA3 or BSCT_ARCH_QWEN3 */
+    uint32_t arch_type;    /* BSCT_ARCH_GEMMA3, BSCT_ARCH_QWEN3, or Qwen3.5 (2) */
+    uint32_t tool_format;  /* FSM_FMT_GEMMA_FG, FSM_FMT_QWEN3_JSON, FSM_FMT_QWEN3_5_XML */
+    int      allow_think;  /* 0 = mask <think>/</think> in FREE; 1 = allow micro-<think>...</think> */
+    int      in_think;     /* 1 while inside <think>...</think> in FREE state */
+    int      max_call_tokens; /* hard cap on tokens emitted inside an active tool call */
+    int      call_tokens;  /* tokens emitted inside the current tool call */
     uint32_t vocab_size;
     uint32_t sfc_id;    /* <start_function_call> (48) */
     uint32_t efc_id;    /* <end_function_call> (49) */
@@ -61,7 +73,8 @@ typedef struct {
     uint8_t  *cand_bytes;
     size_t    cand_bytes_len;
 
-    /* Compact sorted list of Qwen3 non-atomic tokens containing '"' (for closing JSON strings). */
+    /* Compact sorted list of non-atomic closing-delimiter tokens:
+     * contains '"' for Qwen3 JSON, or '\n' for Qwen3.5 XML. */
     uint32_t *quote_ids;
     uint32_t  num_quote_ids;
 
@@ -71,7 +84,7 @@ typedef struct {
     uint8_t     q3_ws;
     char        call_buf[FSM_CALL_BUF_CAP];
     int         call_len;
-    int         tool_idx;     /* 0..5 or -1 */
+    int         tool_idx;     /* 0..6 or -1 */
     int         key_idx;      /* active key index or -1 */
     uint32_t    used_keys;    /* bitmask */
     int         in_escape;    /* 1 while between <escape> ... <escape> or "..." */
@@ -87,6 +100,15 @@ typedef struct {
 } biscuit_fsm_t;
 
 int  fsm_init(biscuit_fsm_t *f, const tokenizer_t *tok, const bsct_header_t *hdr);
+int  fsm_init_fmt(
+    biscuit_fsm_t *f,
+    const tokenizer_t *tok,
+    const bsct_header_t *hdr,
+    uint32_t tool_format,
+    int allow_think
+);
+void fsm_set_allow_think(biscuit_fsm_t *f, int allow_think);
+void fsm_set_max_call_tokens(biscuit_fsm_t *f, int max_call_tokens);
 void fsm_free(biscuit_fsm_t *f);
 void fsm_reset(biscuit_fsm_t *f);
 
