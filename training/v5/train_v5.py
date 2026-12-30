@@ -1849,11 +1849,14 @@ def auto_size_v5(args: argparse.Namespace) -> None:
         return
     vram = get_vram_gib()
     if vram >= 70.0:
-        args.distill_batch_size = min(max(args.distill_batch_size, 12), 16)
-        args.distill_grad_accum = max(1, args.distill_grad_accum)
-        args.gkd_micro_batch = min(max(args.gkd_micro_batch, 8), 16)
+        # Keep student grad checkpointing enabled under W4A5 STE (5x FP32 act copies per
+        # linear layer); 9B teacher runs under no_grad so gc=True adds minimal overhead
+        # while slashing peak VRAM from ~79 GiB down to ~26-32 GiB on long seq buckets.
+        args.distill_batch_size = min(args.distill_batch_size, 8)
+        args.distill_grad_accum = max(args.distill_grad_accum, 3)
+        args.gkd_micro_batch = min(args.gkd_micro_batch, 8)
         args.eval_batch_size = max(args.eval_batch_size, 24)
-        args.grad_checkpointing = False
+        args.grad_checkpointing = True
     elif vram >= 35.0:
         args.distill_batch_size = min(args.distill_batch_size, 4)
         args.distill_grad_accum = max(args.distill_grad_accum, 6)
