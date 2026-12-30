@@ -46,8 +46,15 @@ _WORD_COUNT_MAP = {
 
 
 def load_eval_poke_30(path: Path = DEFAULT_EVAL_POKE_PATH) -> List[Dict[str, Any]]:
+    p = Path(path)
+    if not p.exists():
+        if p.resolve() == DEFAULT_EVAL_POKE_PATH.resolve():
+            from training.v5_1.banks_persona_v5_1 import build_eval_poke_30
+
+            return build_eval_poke_30()
+        raise FileNotFoundError(f"eval_poke_30 file not found: {p}")
     rows: List[Dict[str, Any]] = []
-    for ln in Path(path).read_text(encoding="utf-8").splitlines():
+    for ln in p.read_text(encoding="utf-8").splitlines():
         s = ln.strip()
         if s:
             rows.append(json.loads(s))

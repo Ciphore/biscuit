@@ -72,6 +72,7 @@ from training.v5_1.train_v5_1 import (
     HEADQ8_BSCT_NAME,
     PRIMARY_BSCT_NAME,
     V3COMPAT_BSCT_NAME,
+    _generate_batch_preds_v5_1,
     build_arg_parser,
     estimate_v5_1_runtime_minutes,
     make_bsct_model_name_v5_1,
@@ -324,6 +325,85 @@ class TestExportConfigAndSyntax(unittest.TestCase):
             if fn != "test_v5_1.py":
                 src = (V5_1_DIR / fn).read_text(encoding="utf-8")
                 self.assertNotIn("torch.rint", src, f"forbidden torch.rint in {fn}")
+
+    def test_load_eval_poke_30_default_fallback(self) -> None:
+        from unittest.mock import patch
+        import training.v5_1.eval_poke as ep
+
+        with tempfile.TemporaryDirectory() as td:
+            missing_default = Path(td) / "eval_poke_30.jsonl"
+            with patch.object(ep, "DEFAULT_EVAL_POKE_PATH", missing_default):
+                rows = ep.load_eval_poke_30(missing_default)
+                self.assertEqual(len(rows), 30)
+            with self.assertRaises(FileNotFoundError):
+                ep.load_eval_poke_30(Path(td) / "custom_missing.jsonl")
+
+    def test_generate_batch_preds_disables_and_restores_gc_and_cache(self) -> None:
+        import types
+        from unittest.mock import patch
+        import contextlib
+        import numpy as np
+
+        seen = {}
+
+        class _FakeConfig:
+            use_cache = False
+
+        class _FakeModel:
+            def __init__(self) -> None:
+                self.is_gradient_checkpointing = True
+                self.config = _FakeConfig()
+                self.eval_called = False
+
+            def gradient_checkpointing_disable(self) -> None:
+                self.is_gradient_checkpointing = False
+
+            def gradient_checkpointing_enable(self) -> None:
+                self.is_gradient_checkpointing = True
+
+            def eval(self) -> None:
+                self.eval_called = True
+
+            def generate(self, **kw) -> np.ndarray:
+                seen["gc_during_gen"] = self.is_gradient_checkpointing
+                seen["use_cache_during_gen"] = self.config.use_cache
+                seen["kw_use_cache"] = kw["use_cache"]
+                return np.array([[1, 2, 10, 11, 99]], dtype=np.int64)
+
+        class _FakeEnc(dict):
+            def to(self, _dev):
+                return self
+
+        class _FakeTok:
+            padding_side = "right"
+            pad_token_id = 0
+
+            def convert_tokens_to_ids(self, sp: str) -> int:
+                return 99 if sp == "<|im_end|>" else 0
+
+            def __call__(self, prompts, **_kw):
+                return _FakeEnc(input_ids=np.array([[1, 2]], dtype=np.int64))
+
+            def decode(self, ids, skip_special_tokens=False) -> str:
+                return f"tok:{ids}"
+
+        fake_torch = types.SimpleNamespace(no_grad=contextlib.nullcontext)
+        fake_tf = types.SimpleNamespace(LogitsProcessor=object, LogitsProcessorList=list)
+        model = _FakeModel()
+        tok = _FakeTok()
+        rows = [{"date_iso": "2026-12-30", "day_of_week": "Wednesday", "messages": [{"role": "user", "content": "hi"}]}]
+
+        with patch.dict(sys.modules, {"torch": fake_torch, "transformers": fake_tf}):
+            preds = _generate_batch_preds_v5_1(model, tok, rows, use_fsm=False, batch_size=1, device="cpu")
+
+        self.assertEqual(preds, ["tok:[10, 11]"])
+        self.assertTrue(model.eval_called)
+        self.assertFalse(seen["gc_during_gen"])
+        self.assertTrue(seen["use_cache_during_gen"])
+        self.assertTrue(seen["kw_use_cache"])
+        self.assertTrue(model.is_gradient_checkpointing)
+        self.assertFalse(model.config.use_cache)
+        self.assertEqual(tok.padding_side, "right")
 
 
 if __name__ == "__main__":

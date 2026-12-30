@@ -251,6 +251,13 @@ def _generate_batch_preds_v5_1(
     import torch
     from transformers import LogitsProcessor, LogitsProcessorList
 
+    was_gc = bool(getattr(model, "is_gradient_checkpointing", False))
+    cfg_obj = getattr(model, "config", None)
+    prev_use_cache = getattr(cfg_obj, "use_cache", None) if cfg_obj is not None else None
+    if was_gc and hasattr(model, "gradient_checkpointing_disable"):
+        model.gradient_checkpointing_disable()
+    if cfg_obj is not None and hasattr(cfg_obj, "use_cache"):
+        cfg_obj.use_cache = True
     model.eval()
     prev_side = tok.padding_side
     tok.padding_side = "left"
@@ -311,6 +318,10 @@ def _generate_batch_preds_v5_1(
                 preds.append(tok.decode(clean, skip_special_tokens=False).strip())
     finally:
         tok.padding_side = prev_side
+        if cfg_obj is not None and prev_use_cache is not None and hasattr(cfg_obj, "use_cache"):
+            cfg_obj.use_cache = prev_use_cache
+        if was_gc and hasattr(model, "gradient_checkpointing_enable"):
+            model.gradient_checkpointing_enable()
     return preds
 
 
@@ -501,7 +512,7 @@ def run_stage5_0_warmup(
                 att[b, : len(seq)] = 1
 
             sel_h, post_h, embeds = _backbone_hiddens_no_lm_head(model, inp, att, hidden_source=mtp.hidden_source)
-            h_sl, tg_sl, r_lens = [], [], []
+            h_sl, tg_sl, r_lens, valid_bs = [], [], [], []
             for b, (p_ids, r_ids, _, _) in enumerate(batch):
                 pl, rl = len(p_ids), len(r_ids)
                 if pl < 1 or rl < 1:
@@ -509,6 +520,7 @@ def run_stage5_0_warmup(
                 h_sl.append(post_h[b, pl - 1 : pl - 1 + rl, :])
                 tg_sl.append(torch.tensor(r_ids, dtype=torch.long, device=args.device))
                 r_lens.append(rl)
+                valid_bs.append(b)
             if not h_sl:
                 continue
             s_cat = model.lm_head(torch.cat(h_sl, dim=0))
@@ -521,13 +533,14 @@ def run_stage5_0_warmup(
                 s_views = list(torch.split(s_cat.detach(), r_lens, dim=0))
                 m_h = mtp(sel_h[:, :-2, :], embeds[:, 1:-1, :], attention_mask=att[:, 1:-1], lm_head=None)["hidden_states"]
                 mh_sl, ms_sl, mtg_sl = [], [], []
-                for li, (p_ids, r_ids, _, _) in enumerate(batch):
+                for li, b in enumerate(valid_bs):
+                    p_ids, r_ids, _, _ = batch[b]
                     sl = _slice_mtp_indices(len(p_ids), len(r_ids), m_h.shape[1])
                     if sl is None:
                         continue
                     t0, t1, j0 = sl
                     n = t1 - t0
-                    mh_sl.append(m_h[li, t0:t1, :])
+                    mh_sl.append(m_h[b, t0:t1, :])
                     ms_sl.append(s_views[li][j0 : j0 + n])
                     mtg_sl.append(torch.tensor(r_ids[j0 : j0 + n], dtype=torch.long, device=args.device))
                 if mh_sl:
