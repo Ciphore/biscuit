@@ -278,7 +278,11 @@ def instantiate_pruned_qwen35_from_base(
         for name, param in model.named_parameters():
             if name in ("model.embed_tokens.weight", "lm_head.weight"):
                 continue
-            src_name = f"model.language_model.{name}"
+            src_name = (
+                f"model.language_model.{name[len('model.'):]}"
+                if name.startswith("model.")
+                else f"model.language_model.{name}"
+            )
             if src_name not in src_keys:
                 raise KeyError(f"Expected safetensors key {src_name!r} missing for {name!r}")
             arr = r.get_f32(src_name)
@@ -1165,7 +1169,7 @@ def run_stage4(args: argparse.Namespace, work_dir: Path, eval_rows: Sequence[Map
     artifacts: Dict[str, Any] = {}
     for fname, hq, fp16dn in specs:
         out_p = export_dir / fname
-        info = export_pruned_model_to_bsct_v3(sel_dir, out_p, head_quant=hq, dn_state_fp16=fp16dn, max_seq_len=args.max_seq_len)
+        info = export_pruned_model_to_bsct_v3(sel_dir, out_p, head_quant=hq, dn_state_fp16=fp16dn, max_seq_len=args.export_max_seq_len)
         artifacts[fname] = info
         print(f"  [export] {fname} -> {info['mib']:.2f} MiB", flush=True)
 
@@ -1205,6 +1209,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--vocab-size", type=int, default=32768)
     p.add_argument("--multilingual-reserve", type=int, default=4096)
     p.add_argument("--max-seq-len", type=int, default=1024)
+    p.add_argument("--export-max-seq-len", type=int, default=2048)
     p.add_argument("--device", default="cuda")
     p.add_argument("--seed", type=int, default=20261229)
     p.add_argument("--offline-data", action="store_true")
