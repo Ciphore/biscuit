@@ -303,6 +303,79 @@ static void test_wikidata_officeholder_filtering(void) {
     assert(strcmp(ctry, "Thailand") == 0 && qid[0] == '\0');
     assert(tool_match_officeholder_query("president of Apple company",
                                          ctry, sizeof(ctry), qid, sizeof(qid), &prop, &role) == 0);
+    assert(tool_match_officeholder_query("who is the king of pop",
+                                         ctry, sizeof(ctry), qid, sizeof(qid), &prop, &role) == 0);
+    assert(tool_match_officeholder_query("who is the king of the jungle",
+                                         ctry, sizeof(ctry), qid, sizeof(qid), &prop, &role) == 0);
+    assert(tool_match_officeholder_query("king of the north",
+                                         ctry, sizeof(ctry), qid, sizeof(qid), &prop, &role) == 0);
+    assert(tool_match_officeholder_query("queen of the south",
+                                         ctry, sizeof(ctry), qid, sizeof(qid), &prop, &role) == 0);
+    assert(tool_match_officeholder_query("who is the president of South Korea",
+                                         ctry, sizeof(ctry), qid, sizeof(qid), &prop, &role) == 1);
+    assert(strcmp(qid, "Q884") == 0);
+
+    /* Phase A regressions: entity 'the ' strip, sovereign scoring, stock share, weather, New Year's Eve */
+    char ent[96];
+    assert(tool_extract_entity_candidate("What is the capital of the United States?", ent, sizeof(ent)) == 0 &&
+           strcasecmp(ent, "United States") == 0);
+    assert(tool_extract_entity_candidate("What is the capital of the United Kingdom?", ent, sizeof(ent)) == 0 &&
+           strcasecmp(ent, "United Kingdom") == 0);
+    assert(tool_extract_entity_candidate("capital of the Czech Republic", ent, sizeof(ent)) == 0 &&
+           strcasecmp(ent, "Czech Republic") == 0);
+    assert(tool_extract_entity_candidate("capital of the Netherlands", ent, sizeof(ent)) == 0 &&
+           strcasecmp(ent, "Netherlands") == 0);
+    assert(tool_extract_entity_candidate("capital of the Philippines", ent, sizeof(ent)) == 0 &&
+           strcasecmp(ent, "Philippines") == 0);
+
+    const char *wd_us =
+        "{\"search\":["
+        "{\"id\":\"Q11703\",\"label\":\"United States Virgin Islands\",\"description\":\"unincorporated territory of the United States of America\"},"
+        "{\"id\":\"Q30\",\"label\":\"United States\",\"description\":\"country located primarily in North America\"}"
+        "]}";
+    char wlabel[96];
+    assert(tool_parse_wikidata_search(wd_us, "What is the capital of the United States?", 4,
+                                      qid, sizeof(qid), wlabel, sizeof(wlabel)) == 0);
+    assert(strcmp(qid, "Q30") == 0);
+
+    char ssym[16], sname[32];
+    assert(tool_match_stock_query("What is Apple's market share?", ssym, sname) == 0);
+    assert(tool_match_stock_query("How do I share photos on iPhone?", ssym, sname) == 0);
+    assert(tool_match_stock_query("How to share files with friends", ssym, sname) == 0);
+    assert(tool_match_stock_query("market share of AMD", ssym, sname) == 0);
+    assert(tool_match_stock_query("Apple share price", ssym, sname) == 1 && strcmp(ssym, "AAPL") == 0);
+
+    char wloc[96];
+    int waqi = 0;
+    assert(tool_match_weather_query("forecast for the economy in 2026", wloc, sizeof(wloc), &waqi) == 0);
+    assert(tool_match_weather_query("sales forecast for Q4", wloc, sizeof(wloc), &waqi) == 0);
+    assert(tool_match_weather_query("weather forecast for rain", wloc, sizeof(wloc), &waqi) == 0);
+    assert(tool_match_weather_query("air quality in 2026", wloc, sizeof(wloc), &waqi) == 0);
+    assert(tool_match_weather_query("weather forecast in Seattle", wloc, sizeof(wloc), &waqi) == 1);
+
+    char hn2[64], cc2[4];
+    int yr2 = 0;
+    assert(tool_match_holiday_query("When is New Year's Eve?", 2026, 12, 30, hn2, sizeof(hn2), &yr2, cc2) == 1);
+    assert(strcmp(hn2, "New Year's Eve") == 0);
+    assert(tool_match_holiday_query("When is New Years Eve?", 2026, 12, 30, hn2, sizeof(hn2), &yr2, cc2) == 1);
+    assert(strcmp(hn2, "New Year's Eve") == 0);
+
+    /* Grokipedia qualifier/superlative guard: Getty Building lacks 'tallest' and MUST NOT win. */
+    const char *grok_la =
+        "{\"results\":["
+        "{\"title\":\"List of tallest buildings in Los Angeles\",\"snippet\":\"The list of tallest buildings in Los Angeles ranks the high-rise structures within the City of Los Angeles.\"},"
+        "{\"title\":\"Getty Building (Los Angeles)\",\"snippet\":\"The Getty Building is a 22-story modernist office tower in Mid-Wilshire, Los Angeles.\"}"
+        "]}";
+    char gtitle[160], gsnip[512];
+    assert(tool_parse_grokipedia_search(grok_la, "tallest building in los angeles",
+                                        gtitle, sizeof(gtitle), gsnip, sizeof(gsnip)) == 0);
+    assert(strcmp(gtitle, "List of tallest buildings in Los Angeles") == 0);
+    const char *grok_getty_only =
+        "{\"results\":["
+        "{\"title\":\"Getty Building (Los Angeles)\",\"snippet\":\"The Getty Building is a 22-story modernist office tower in Mid-Wilshire, Los Angeles.\"}"
+        "]}";
+    assert(tool_parse_grokipedia_search(grok_getty_only, "tallest building in los angeles",
+                                        gtitle, sizeof(gtitle), gsnip, sizeof(gsnip)) != 0);
     printf("PASS: test_wikidata_officeholder_filtering\n");
 }
 
@@ -328,6 +401,10 @@ static void test_bill_split_and_dev_utils(void) {
 
     assert(tool_try_bill_split("split the firewood", title, sizeof(title), snip, sizeof(snip)) == 0);
     assert(tool_try_bill_split("tip of the iceberg", title, sizeof(title), snip, sizeof(snip)) == 0);
+    assert(tool_try_bill_split("How do I split a group of 4 people into teams?", title, sizeof(title), snip, sizeof(snip)) == 0);
+    assert(tool_try_bill_split("Split 2 chapters among 3 students", title, sizeof(title), snip, sizeof(snip)) == 0);
+    assert(tool_try_bill_split("Split $185 4 ways with 18% tip", title, sizeof(title), snip, sizeof(snip)) == 1);
+    assert(strstr(snip, "$54.58") != NULL);
 
     /* Dev utilities */
     assert(tool_try_dev_util("convert 255 to hex", title, sizeof(title), snip, sizeof(snip)) == 1);
@@ -352,6 +429,11 @@ static void test_bill_split_and_dev_utils(void) {
     assert(tool_try_dev_util("convert 5 miles to km", title, sizeof(title), snip, sizeof(snip)) == 0);
     assert(tool_try_dev_util("255 to decimal", title, sizeof(title), snip, sizeof(snip)) == 0);
     assert(tool_try_dev_util("how to decode json", title, sizeof(title), snip, sizeof(snip)) == 0);
+    assert(tool_try_dev_util("what is sha256 used for?", title, sizeof(title), snip, sizeof(snip)) == 0);
+    assert(tool_try_dev_util("explain sha256 hashing", title, sizeof(title), snip, sizeof(snip)) == 0);
+    assert(tool_try_dev_util("what is base64 encode used for?", title, sizeof(title), snip, sizeof(snip)) == 0);
+    assert(tool_try_dev_util("how does sha256 work?", title, sizeof(title), snip, sizeof(snip)) == 0);
+    assert(tool_try_dev_util("explain sha256 of \"abc\"", title, sizeof(title), snip, sizeof(snip)) == 1);
 
     /* Fast-path integration for 0ms local tools */
     char tool_n[32], q[160], src[32];
@@ -380,9 +462,18 @@ static void test_live_endpoints(void) {
         "when is sunset in NYC",
         "UV index in Miami",
         "when is Thanksgiving 2026",
+        "When is New Year's Eve?",
         "who is the current president of the United States",
         "who is the prime minister of the UK",
         "who is the prime minister of Canada",
+        "capital of Iran",
+        "capital of Chile",
+        "What is the capital of the United States?",
+        "What is the capital of the United Kingdom?",
+        "What is the capital of Poland?",
+        "What is the capital of the Czech Republic?",
+        "What is the population of Tokyo?",
+        "Who is the CEO of AMD?",
         NULL
     };
     for (int i = 0; kPrompts[i]; i++) {
@@ -392,6 +483,30 @@ static void test_live_endpoints(void) {
         printf("  LIVE [%s] -> ok=%d src=%s title=%s | %s\n",
                kPrompts[i], ok, src, title, snip);
         assert(ok == 1);
+        if (strcasecmp(kPrompts[i], "When is New Year's Eve?") == 0) assert(strstr(snip, "December 31") != NULL);
+        if (strcasecmp(kPrompts[i], "capital of Iran") == 0) assert(strstr(snip, "Tehran") != NULL);
+        if (strcasecmp(kPrompts[i], "capital of Chile") == 0) assert(strstr(snip, "Santiago") != NULL);
+        if (strcasecmp(kPrompts[i], "What is the capital of the United States?") == 0) assert(strstr(snip, "Washington") != NULL);
+        if (strcasecmp(kPrompts[i], "What is the capital of the United Kingdom?") == 0) assert(strstr(snip, "London") != NULL);
+        if (strcasecmp(kPrompts[i], "What is the capital of Poland?") == 0) assert(strstr(snip, "Warsaw") != NULL);
+        if (strcasecmp(kPrompts[i], "What is the capital of the Czech Republic?") == 0) assert(strstr(snip, "Prague") != NULL);
+    }
+    /* Live web_search checks for superlative ranking & qualifier guard */
+    {
+        char src[32], title[160], snip[512], err[128];
+        int wrc = tool_web_search("tallest building in los angeles", 3500,
+                                  src, sizeof(src), title, sizeof(title), snip, sizeof(snip), err, sizeof(err));
+        printf("  LIVE_SEARCH [tallest building in los angeles] -> rc=%d src=%s title=%s | %s\n",
+               wrc, src, title, snip);
+        assert(wrc == 0 && strstr(snip, "Wilshire Grand Center") != NULL);
+
+        src[0] = title[0] = snip[0] = err[0] = '\0';
+        wrc = tool_web_search("most popular newspaper in the world", 3500,
+                              src, sizeof(src), title, sizeof(title), snip, sizeof(snip), err, sizeof(err));
+        printf("  LIVE_SEARCH [most popular newspaper in the world] -> rc=%d src=%s title=%s | %s\n",
+               wrc, src, title, snip);
+        assert(strstr(title, "Newspaper Today") == NULL && strstr(snip, "Newspaper Today") == NULL);
+        assert(strstr(title, "Siti Nurhaliza") == NULL && strstr(title, "most-visited museums") == NULL);
     }
     printf("PASS: test_live_endpoints\n");
 }

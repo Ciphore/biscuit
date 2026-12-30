@@ -1779,6 +1779,10 @@ int tool_extract_entity_candidate(const char *query, char *out, size_t out_cap) 
         }
         if (!matched) break;
     }
+    if (strncasecmp(p, "the ", 4) == 0 && p[4] != '\0') {
+        p += 4;
+        while (*p == ' ') p++;
+    }
 
     static const char *kTrail[] = {
         " right now", " currently", " now", " today",
@@ -2399,18 +2403,30 @@ static int has_polity_office_intent(const char *query, const char **out_prop, co
     if (out_prop) *out_prop = "P35";
     if (out_role) *out_role = "President";
     if (!query || !query[0]) return 0;
-    /* Reject obvious corporate/non-country office titles */
-    if (ci_find_word(query, "company", 0) != NULL ||
-        ci_find_word(query, "corp", 0) != NULL ||
-        ci_find_word(query, "corporation", 0) != NULL ||
-        ci_find_word(query, "inc", 0) != NULL ||
-        ci_find_word(query, "university", 0) != NULL ||
-        ci_find_word(query, "college", 0) != NULL ||
-        ci_find_word(query, "club", 0) != NULL ||
-        ci_find_word(query, "band", 0) != NULL ||
-        ci_find_word(query, "chess", 0) != NULL ||
-        ci_find_word(query, "lion", 0) != NULL) {
-        return 0;
+    /* Reject obvious corporate/non-country/metaphor/pop-culture office titles */
+    static const char *kOfficeDeny[] = {
+        "company", "corp", "corporation", "inc", "university", "college",
+        "club", "band", "chess", "lion",
+        "pop", "rock", "rap", "jazz", "swing", "soul", "blues",
+        "jungle", "beasts", "comedy", "hill", "castle", "rings", "thrones",
+        "hearts", "clubs", "spades", "diamonds", NULL
+    };
+    for (int i = 0; kOfficeDeny[i]; i++) {
+        if (ci_find_word(query, kOfficeDeny[i], 0) != NULL) return 0;
+    }
+    /* Reject standalone directional metaphors ("king of the north", "queen of the south")
+     * while preserving real countries ("South Korea", "North Macedonia", "South Africa"). */
+    const char *of_dir = ci_strstr(query, " of ");
+    if (of_dir) {
+        const char *t = of_dir + 4;
+        while (*t == ' ' || *t == '\t') t++;
+        if (strncasecmp(t, "the ", 4) == 0) t += 4;
+        while (*t == ' ' || *t == '\t') t++;
+        if (strncasecmp(t, "north", 5) == 0 || strncasecmp(t, "south", 5) == 0) {
+            const char *e = t + 5;
+            while (*e == ' ' || *e == '\t') e++;
+            if (*e == '\0' || *e == '?' || *e == '!' || *e == '.') return 0;
+        }
     }
     if (ci_strstr(query, "prime minister") != NULL) {
         if (out_prop) *out_prop = "P6";
@@ -2466,7 +2482,13 @@ static wd_query_kind_t classify_wikidata_query(const char *query) {
     if (ci_find_word(query, "population", 0) != NULL || ci_strstr(query, "how many people live") != NULL) {
         return WD_KIND_POPULATION;
     }
-    if (ci_find_word(query, "capital", 0) != NULL) {
+    if (ci_find_word(query, "capital", 0) != NULL &&
+        ci_strstr(query, "capital punishment") == NULL &&
+        ci_strstr(query, "venture capital") == NULL &&
+        ci_strstr(query, "capital gain") == NULL &&
+        ci_strstr(query, "capital letter") == NULL &&
+        ci_strstr(query, "working capital") == NULL &&
+        ci_strstr(query, "seed capital") == NULL) {
         return WD_KIND_CAPITAL;
     }
     return WD_KIND_NONE;
@@ -2903,7 +2925,8 @@ static int wd_score_search_item(const char *entity, const char *label, const cha
             "book", "company", "corporation", "band", "singer", "actor",
             "surname", "given name", "disambiguation", "wikimedia", "station",
             "airport", "university", "river", "murder", "television", "tv series",
-            "currency", "language", "football", "club", "team", "newspaper", NULL
+            "currency", "language", "football", "club", "team", "newspaper",
+            "constituency", "under-21", "association", NULL
         };
         int pos = 0;
         for (int i = 0; kPos[i]; i++) {
@@ -2912,6 +2935,23 @@ static int wd_score_search_item(const char *entity, const char *label, const cha
                 pos++;
                 if (pos >= 3) break;
             }
+        }
+        /* Prefer sovereign states over territories, historical polities, and sub-national units. */
+        if (ci_strstr(desc, "sovereign") != NULL ||
+            ci_strstr(desc, "country in ") != NULL ||
+            ci_strstr(desc, "country located") != NULL ||
+            ci_strstr(desc, "island country") != NULL ||
+            ci_strstr(desc, "federal republic") != NULL ||
+            ci_strstr(desc, "nation in ") != NULL) {
+            score += 8;
+        }
+        if (ci_strstr(desc, "unincorporated territory") != NULL ||
+            ci_strstr(desc, "overseas territory") != NULL ||
+            ci_strstr(desc, "dependent territory") != NULL ||
+            ci_strstr(desc, "territory of the ") != NULL ||
+            ci_strstr(desc, "member state of the ") != NULL ||
+            ci_strstr(desc, "historical ") != NULL) {
+            score -= 10;
         }
         for (int i = 0; kNeg[i]; i++) {
             if (ci_strstr(desc, kNeg[i]) != NULL) { score -= 25; break; }
@@ -3345,6 +3385,137 @@ static int is_bibliography_snippet(const char *snip) {
     return 0;
 }
 
+static int is_superlative_query(const char *query) {
+    if (!query || !query[0]) return 0;
+    static const char *kSupWords[] = {
+        "tallest", "highest", "largest", "biggest", "longest",
+        "oldest", "deepest", "fastest", "richest", "youngest",
+        "widest", "smallest", "heaviest", "lowest", NULL
+    };
+    for (int i = 0; kSupWords[i]; i++) {
+        if (ci_find_word(query, kSupWords[i], 0) != NULL) return 1;
+    }
+    return (ci_strstr(query, "most popular") != NULL ||
+            ci_strstr(query, "most famous") != NULL ||
+            ci_strstr(query, "most common") != NULL ||
+            ci_strstr(query, "best selling") != NULL ||
+            ci_strstr(query, "best-selling") != NULL ||
+            ci_strstr(query, "bestselling") != NULL ||
+            ci_strstr(query, "highest grossing") != NULL);
+}
+
+static int match_query_qualifier(const char *query, const char *title, const char *snippet, int *out_has_qual) {
+    if (out_has_qual) *out_has_qual = 0;
+    if (!query || !query[0]) return 0;
+    static const char *kQualifiers[] = {
+        "tallest", "highest", "largest", "biggest", "longest", "oldest",
+        "deepest", "fastest", "richest", "smallest", "popular", "famous",
+        "capital", "population", "ceo", "founder", "president", "winner",
+        NULL
+    };
+    int q_has_qual = 0, matched = 0;
+    for (int i = 0; kQualifiers[i]; i++) {
+        if (ci_find_word(query, kQualifiers[i], 0) != NULL) {
+            q_has_qual = 1;
+            if ((title && ci_find_word(title, kQualifiers[i], 0) != NULL) ||
+                (snippet && ci_find_word(snippet, kQualifiers[i], 0) != NULL)) {
+                matched = 1;
+                break;
+            }
+        }
+    }
+    if (out_has_qual) *out_has_qual = q_has_qual;
+    return matched;
+}
+
+/* For superlative/ranking Wikipedia extracts (e.g. "List of tallest buildings in Los Angeles"),
+ * select the highest-scoring sentence(s) containing the superlative/measurement facts instead of
+ * blindly truncating after the generic intro sentence. */
+static int extract_relevant_superlative_excerpt(
+    const char *raw_ext,
+    const char *query,
+    char *out_buf,
+    size_t out_cap
+) {
+    if (!raw_ext || !raw_ext[0] || !query || !out_buf || out_cap < 32) return 0;
+    const size_t MAX_SENTS = 16;
+    char sents[16][512];
+    int scores[16];
+    size_t ns = 0;
+
+    const char *p = raw_ext;
+    while (*p && ns < MAX_SENTS) {
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (!*p) break;
+        const char *start = p;
+        const char *end = p;
+        while (*p) {
+            char c = *p++;
+            end = p;
+            if (c == '\n') { end = p - 1; break; }
+            if ((c == '.' || c == '!' || c == '?') &&
+                (*p == '\0' || isspace((unsigned char)*p))) {
+                /* Avoid splitting on abbreviations like "U.S." or "St." or single initials. */
+                size_t cur_len = (size_t)(p - start);
+                if (c == '.' && cur_len >= 2 && isupper((unsigned char)p[-2]) &&
+                    (cur_len == 2 || p[-3] == ' ' || p[-3] == '.')) {
+                    continue;
+                }
+                break;
+            }
+        }
+        size_t slen = (size_t)(end - start);
+        while (slen > 0 && isspace((unsigned char)start[slen - 1])) slen--;
+        if (slen >= 20) {
+            if (slen >= sizeof(sents[0])) slen = sizeof(sents[0]) - 1;
+            memcpy(sents[ns], start, slen);
+            sents[ns][slen] = '\0';
+            ns++;
+        }
+    }
+    if (ns < 2) return 0;
+
+    static const char *kSupTerms[] = {
+        "tallest", "highest", "largest", "biggest", "longest", "oldest",
+        "deepest", "fastest", "richest", "smallest", "supertall", "feet",
+        "meter", "meters", "population", "circulation", "copies", NULL
+    };
+    int best = -1, best_sc = 0;
+    for (size_t i = 0; i < ns; i++) {
+        int sc = 0;
+        for (int k = 0; kSupTerms[k]; k++) {
+            if (ci_find_word(sents[i], kSupTerms[k], 0) != NULL) {
+                sc += (ci_find_word(query, kSupTerms[k], 0) != NULL) ? 10 : 3;
+            }
+        }
+        int digits = 0;
+        for (const char *q = sents[i]; *q; q++) {
+            if (isdigit((unsigned char)*q)) digits++;
+        }
+        if (digits >= 3) sc += 5;
+        if (ci_strstr(sents[i], " m)") != NULL || ci_strstr(sents[i], " ft") != NULL ||
+            ci_find_word(sents[i], "feet", 0) != NULL || ci_find_word(sents[i], "meters", 0) != NULL) {
+            sc += 6;
+        }
+        scores[i] = sc;
+        if (sc > best_sc) { best_sc = sc; best = (int)i; }
+    }
+    if (best <= 0 || best_sc < 12) return 0;
+
+    char combined[1024];
+    combined[0] = '\0';
+    size_t max_lim = (out_cap - 1 < WEB_SEARCH_SNIPPET_MAX) ? (out_cap - 1) : WEB_SEARCH_SNIPPET_MAX;
+    size_t blen = strlen(sents[best]);
+    if (best > 0 && scores[best - 1] >= 3 && strlen(sents[best - 1]) + 1 + blen <= max_lim) {
+        snprintf(combined, sizeof(combined), "%s %s", sents[best - 1], sents[best]);
+    } else if (best + 1 < (int)ns && blen + 1 + strlen(sents[best + 1]) <= max_lim) {
+        snprintf(combined, sizeof(combined), "%s %s", sents[best], sents[best + 1]);
+    } else {
+        snprintf(combined, sizeof(combined), "%s", sents[best]);
+    }
+    return (tool_clean_and_truncate_snippet(combined, out_buf, out_cap, WEB_SEARCH_SNIPPET_MAX) >= 24);
+}
+
 static int score_wiki_search_hit(const char *query, const char *title, const char *snippet) {
     if (!query || !query[0]) return -1;
     char qbuf[160];
@@ -3422,6 +3593,11 @@ static int score_wiki_search_hit(const char *query, const char *title, const cha
         score -= 4;
     }
 
+    /* Enforce exact superlative/qualifier match: reject hits lacking ALL queried qualifier words. */
+    int q_has_qual = 0;
+    int q_matched_qual = match_query_qualifier(query, title, snippet, &q_has_qual);
+    if (q_has_qual && !q_matched_qual) return -1;
+
     /* Enforce exact year match: if query specifies a 4-digit year, hit title+snippet must contain it. */
     int qyears[4];
     int nyears = extract_query_years(query, qyears);
@@ -3433,7 +3609,7 @@ static int score_wiki_search_hit(const char *query, const char *title, const cha
 
     /* Enforce strict minimum relevance threshold */
     if (score <= 0) return -1;
-    if (title_hits == 0 && snip_hits < 2) return -1;
+    if (title_hits == 0 && snip_hits < 2 && !(q_matched_qual && any_hits >= 1)) return -1;
     if (nkw == 2 && any_hits < 2) return -1;
     if (nkw >= 3 && any_hits * 10 < nkw * 7) return -1;
     return score;
@@ -3501,9 +3677,41 @@ int tool_parse_wikipedia_search(
 
         int sc = score_wiki_search_hit(query, ctitle, csnip);
         if (sc > 0 && ctitle[0]) {
-            if (strncasecmp(ctitle, "List of ", 8) == 0 &&
-                (!query || (ci_strstr(query, "list of") == NULL && ci_find_word(query, "list", 0) == NULL))) {
-                sc -= 12;
+            if (strncasecmp(ctitle, "List of ", 8) == 0 && query) {
+                if (is_superlative_query(query)) {
+                    /* Require a non-superlative subject noun from the query in the "List of ..." title
+                     * (keeps "List of tallest buildings in Los Angeles", rejects "List of awards ..."). */
+                    char qtmp[160];
+                    snprintf(qtmp, sizeof(qtmp), "%s", query);
+                    int subj_hit = 0;
+                    for (char *qp = qtmp; *qp; ) {
+                        while (*qp && !isalnum((unsigned char)*qp)) qp++;
+                        if (!*qp) break;
+                        char *qs = qp;
+                        while (*qp && isalnum((unsigned char)*qp)) qp++;
+                        char sv = *qp;
+                        *qp = '\0';
+                        if (strlen(qs) >= 3 && !is_search_stopword(qs) &&
+                            strcasecmp(qs, "most") != 0 && strcasecmp(qs, "popular") != 0 &&
+                            strcasecmp(qs, "famous") != 0 && strcasecmp(qs, "common") != 0 &&
+                            strcasecmp(qs, "world") != 0 && strcasecmp(qs, "earth") != 0 &&
+                            strcasecmp(qs, "tallest") != 0 && strcasecmp(qs, "highest") != 0 &&
+                            strcasecmp(qs, "largest") != 0 && strcasecmp(qs, "biggest") != 0 &&
+                            strcasecmp(qs, "longest") != 0 && strcasecmp(qs, "oldest") != 0 &&
+                            strcasecmp(qs, "deepest") != 0 && strcasecmp(qs, "fastest") != 0 &&
+                            strcasecmp(qs, "richest") != 0 && strcasecmp(qs, "smallest") != 0 &&
+                            ci_find_word(ctitle, qs, 1) != NULL) {
+                            subj_hit = 1;
+                            *qp = sv;
+                            break;
+                        }
+                        *qp = sv;
+                    }
+                    if (!subj_hit) sc = -1;
+                } else if (ci_strstr(query, "list of") == NULL &&
+                           ci_find_word(query, "list", 0) == NULL) {
+                    sc -= 12;
+                }
             }
             static const char *kLowValue[] = {"murder", "book", "novel", NULL};
             for (int i = 0; kLowValue[i]; i++) {
@@ -4899,9 +5107,41 @@ int tool_parse_grokipedia_search(
 
         int sc = score_wiki_search_hit(query, ctitle, csnip);
         if (sc > 0 && ctitle[0]) {
-            if (strncasecmp(ctitle, "List of ", 8) == 0 &&
-                (!query || (ci_strstr(query, "list of") == NULL && ci_find_word(query, "list", 0) == NULL))) {
-                sc -= 12;
+            if (strncasecmp(ctitle, "List of ", 8) == 0 && query) {
+                if (is_superlative_query(query)) {
+                    /* Require a non-superlative subject noun from the query in the "List of ..." title
+                     * (keeps "List of tallest buildings in Los Angeles", rejects "List of awards ..."). */
+                    char qtmp[160];
+                    snprintf(qtmp, sizeof(qtmp), "%s", query);
+                    int subj_hit = 0;
+                    for (char *qp = qtmp; *qp; ) {
+                        while (*qp && !isalnum((unsigned char)*qp)) qp++;
+                        if (!*qp) break;
+                        char *qs = qp;
+                        while (*qp && isalnum((unsigned char)*qp)) qp++;
+                        char sv = *qp;
+                        *qp = '\0';
+                        if (strlen(qs) >= 3 && !is_search_stopword(qs) &&
+                            strcasecmp(qs, "most") != 0 && strcasecmp(qs, "popular") != 0 &&
+                            strcasecmp(qs, "famous") != 0 && strcasecmp(qs, "common") != 0 &&
+                            strcasecmp(qs, "world") != 0 && strcasecmp(qs, "earth") != 0 &&
+                            strcasecmp(qs, "tallest") != 0 && strcasecmp(qs, "highest") != 0 &&
+                            strcasecmp(qs, "largest") != 0 && strcasecmp(qs, "biggest") != 0 &&
+                            strcasecmp(qs, "longest") != 0 && strcasecmp(qs, "oldest") != 0 &&
+                            strcasecmp(qs, "deepest") != 0 && strcasecmp(qs, "fastest") != 0 &&
+                            strcasecmp(qs, "richest") != 0 && strcasecmp(qs, "smallest") != 0 &&
+                            ci_find_word(ctitle, qs, 1) != NULL) {
+                            subj_hit = 1;
+                            *qp = sv;
+                            break;
+                        }
+                        *qp = sv;
+                    }
+                    if (!subj_hit) sc = -1;
+                } else if (ci_strstr(query, "list of") == NULL &&
+                           ci_find_word(query, "list", 0) == NULL) {
+                    sc -= 12;
+                }
             }
             static const char *kLowValue[] = {"murder", "book", "novel", NULL};
             for (int i = 0; kLowValue[i]; i++) {
@@ -5255,7 +5495,9 @@ static int try_wikidata_lookup(
         if (kind == WD_KIND_CEO) {
             snprintf(out_snippet, snip_cap, "%s (%s): Current CEO is %s.", label, qid, names[0]);
         } else if (kind == WD_KIND_CAPITAL) {
-            snprintf(out_snippet, snip_cap, "%s (%s): Capital is %s.", label, qid, names[0]);
+            size_t nl = strlen(names[0]);
+            const char *endp = (nl > 0 && names[0][nl - 1] == '.') ? "" : ".";
+            snprintf(out_snippet, snip_cap, "%s (%s): Capital is %s%s", label, qid, names[0], endp);
         } else if (kind == WD_KIND_OFFICEHOLDER) {
             snprintf(out_snippet, snip_cap, "%s (%s): Current %s is %s (as of %s).",
                      label, qid, office_role, names[0], today);
@@ -5825,7 +6067,7 @@ static int is_stock_stopword(const char *w) {
         "ai", "us", "uk", "eu", "api", "for", "and", "or", "in", "on", "of",
         "to", "at", "by", "from", "with", "today", "now", "live", "price",
         "stock", "stocks", "share", "shares", "etf", "index", "fund",
-        "btc", "eth", "sol", "doge", "xrp", "ada", "ltc", "crypto",
+        "btc", "eth", "sol", "doge", "xrp", "ada", "ltc", "crypto", "market",
         NULL
     };
     for (int i = 0; kStop[i]; i++) {
@@ -5866,9 +6108,28 @@ int tool_match_stock_query(const char *query, char out_sym[16], char out_name[32
         }
     }
 
+    int share_non_stock = (
+        ci_strstr(query, "market share") != NULL ||
+        ci_strstr(query, "share photos") != NULL ||
+        ci_strstr(query, "share files") != NULL ||
+        ci_strstr(query, "share a ") != NULL ||
+        ci_strstr(query, "share my ") != NULL ||
+        ci_strstr(query, "share with ") != NULL ||
+        ci_strstr(query, "how to share") != NULL ||
+        ci_strstr(query, "how do i share") != NULL
+    );
+    int has_share_fin = (ci_find_word(query, "share", 1) != NULL) && !share_non_stock &&
+                        (ci_find_word(query, "price", 0) != NULL ||
+                         ci_find_word(query, "stock", 1) != NULL ||
+                         ci_find_word(query, "ticker", 0) != NULL ||
+                         ci_find_word(query, "quote", 0) != NULL ||
+                         ci_find_word(query, "trading", 0) != NULL ||
+                         ci_find_word(query, "worth", 0) != NULL ||
+                         ci_strstr(query, "per share") != NULL ||
+                         ci_find_word(query, "shares", 0) != NULL);
     int has_fin = (
         ci_find_word(query, "stock", 1) != NULL ||
-        ci_find_word(query, "share", 1) != NULL ||
+        has_share_fin ||
         ci_find_word(query, "price", 0) != NULL ||
         ci_find_word(query, "ticker", 0) != NULL ||
         ci_find_word(query, "quote", 0) != NULL ||
@@ -5884,7 +6145,7 @@ int tool_match_stock_query(const char *query, char out_sym[16], char out_name[32
     );
     int strong_fin = (
         ci_find_word(query, "stock", 1) != NULL ||
-        ci_find_word(query, "share", 1) != NULL ||
+        has_share_fin ||
         ci_find_word(query, "price", 0) != NULL ||
         ci_find_word(query, "ticker", 0) != NULL ||
         ci_find_word(query, "quote", 0) != NULL ||
@@ -5976,6 +6237,10 @@ int tool_match_stock_query(const char *query, char out_sym[16], char out_name[32
     /* 2. Generic "<TICKER> stock [price]" / "<TICKER> share price" / "<TICKER> etf". */
     const char *markers[] = {"stock", "share", "shares", "etf", NULL};
     for (int m = 0; markers[m]; m++) {
+        if ((strcmp(markers[m], "share") == 0 || strcmp(markers[m], "shares") == 0) &&
+            !has_share_fin) {
+            continue;
+        }
         const char *hit = ci_find_word(query, markers[m], 0);
         if (!hit) continue;
         /* Look at the token immediately before the marker. */
@@ -6424,17 +6689,44 @@ int tool_match_weather_query(const char *query, char *out_location, size_t loc_c
                   ci_strstr(query, "pm2.5") != NULL ||
                   ci_find_word(query, "pm25", 0) != NULL ||
                   ci_find_word(query, "pm10", 0) != NULL);
-    int is_ext = (ci_find_word(query, "forecast", 0) != NULL ||
-                  ci_strstr(query, "5 day") != NULL ||
+    int has_wkw = (ci_find_word(query, "weather", 0) != NULL ||
+                   ci_find_word(query, "temperature", 0) != NULL ||
+                   ci_find_word(query, "temp", 0) != NULL ||
+                   ci_find_word(query, "rain", 0) != NULL ||
+                   ci_find_word(query, "snow", 0) != NULL ||
+                   ci_find_word(query, "wind", 0) != NULL ||
+                   ci_find_word(query, "humid", 0) != NULL ||
+                   ci_find_word(query, "humidity", 0) != NULL ||
+                   ci_find_word(query, "uv", 0) != NULL ||
+                   ci_find_word(query, "sunny", 0) != NULL ||
+                   ci_find_word(query, "cloudy", 0) != NULL ||
+                   ci_find_word(query, "storm", 0) != NULL ||
+                   ci_find_word(query, "aqi", 0) != NULL ||
+                   ci_strstr(query, "air quality") != NULL ||
+                   ci_strstr(query, "5 day") != NULL ||
+                   ci_strstr(query, "5-day") != NULL ||
+                   ci_strstr(query, "five day") != NULL ||
+                   ci_strstr(query, "7 day") != NULL ||
+                   ci_strstr(query, "7-day") != NULL ||
+                   ci_strstr(query, "seven day") != NULL ||
+                   ci_find_word(query, "weekly", 0) != NULL ||
+                   ci_find_word(query, "tomorrow", 0) != NULL ||
+                   ci_find_word(query, "degrees", 0) != NULL);
+    int is_ext = (ci_strstr(query, "5 day") != NULL ||
                   ci_strstr(query, "5-day") != NULL ||
                   ci_strstr(query, "five day") != NULL ||
+                  ci_strstr(query, "7 day") != NULL ||
+                  ci_strstr(query, "7-day") != NULL ||
+                  ci_strstr(query, "seven day") != NULL ||
                   ci_find_word(query, "sunrise", 0) != NULL ||
                   ci_find_word(query, "sunset", 0) != NULL ||
                   ci_strstr(query, "uv index") != NULL ||
                   ci_strstr(query, "uv rating") != NULL ||
                   ci_strstr(query, "uv in ") != NULL ||
+                  (ci_find_word(query, "forecast", 0) != NULL && has_wkw) ||
                   (ci_find_word(query, "weather", 0) != NULL &&
                    (ci_find_word(query, "tomorrow", 0) != NULL ||
+                    ci_find_word(query, "weekly", 0) != NULL ||
                     ci_strstr(query, "this week") != NULL ||
                     ci_strstr(query, "next week") != NULL)));
     if (!is_aqi && !is_ext) return 0;
@@ -6460,6 +6752,15 @@ int tool_match_weather_query(const char *query, char *out_location, size_t loc_c
     }
     trim_place_inplace(tmp);
     if (!tmp[0]) return 0;
+
+    static const char *kBadLoc[] = {
+        "economy", "market", "sales", "revenue", "rain", "snow", "weather",
+        "2024", "2025", "2026", "2027", "2028",
+        "stock", "crypto", "election", "inflation", NULL
+    };
+    for (int i = 0; kBadLoc[i]; i++) {
+        if (ci_find_word(tmp, kBadLoc[i], 0) != NULL) return 0;
+    }
 
     char norm[128];
     normalize_place_abbrev(tmp, norm, sizeof(norm));
@@ -6944,6 +7245,8 @@ int tool_match_holiday_query(
         {"easter", "Easter", "US"},
         {"good friday", "Good Friday", "US"},
         {"christmas", "Christmas", "US"},
+        {"new year's eve", "New Year's Eve", "US"},
+        {"new years eve", "New Year's Eve", "US"},
         {"new year", "New Year", "US"},
         {"boxing day", "Boxing Day", "GB"},
         {"canada day", "Canada Day", "CA"},
@@ -7230,6 +7533,24 @@ int tool_try_bill_split(
     int is_tip = (ci_find_word(query, "tip", 0) != NULL);
     if (!is_split && !is_tip) return 0;
 
+    /* Require explicit currency/bill context so "split 4 people into teams" never triggers. */
+    int has_bill_ctx = (strchr(query, '$') != NULL ||
+                        strstr(query, "\xE2\x82\xAC") != NULL || /* € */
+                        strstr(query, "\xC2\xA3") != NULL ||     /* £ */
+                        ci_find_word(query, "tip", 0) != NULL ||
+                        ci_find_word(query, "gratuity", 0) != NULL ||
+                        ci_find_word(query, "bill", 0) != NULL ||
+                        ci_find_word(query, "tab", 0) != NULL ||
+                        ci_find_word(query, "check", 0) != NULL ||
+                        ci_find_word(query, "dinner", 0) != NULL ||
+                        ci_find_word(query, "meal", 0) != NULL ||
+                        ci_find_word(query, "lunch", 0) != NULL ||
+                        ci_find_word(query, "restaurant", 0) != NULL ||
+                        ci_find_word(query, "subtotal", 0) != NULL ||
+                        ci_find_word(query, "dollars", 0) != NULL ||
+                        ci_find_word(query, "usd", 0) != NULL);
+    if (!has_bill_ctx) return 0;
+
     double subtotal = 0.0, tip_pct = 0.0;
     int people = 1;
     int got_amt = 0, got_tip = 0, got_people = 0;
@@ -7448,6 +7769,26 @@ int tool_try_dev_util(
     if (out_title && title_cap > 0) out_title[0] = '\0';
     if (out_snippet && snip_cap > 0) out_snippet[0] = '\0';
     if (!query || !query[0]) return 0;
+
+    const char *trim_q = query;
+    while (*trim_q && isspace((unsigned char)*trim_q)) trim_q++;
+    int has_quote = (strchr(trim_q, '"') != NULL || strchr(trim_q, '\'') != NULL);
+    int has_explicit_pattern = (ci_strstr(trim_q, "hash of ") != NULL ||
+                                strncasecmp(trim_q, "encode ", 7) == 0 ||
+                                strncasecmp(trim_q, "base64 encode ", 14) == 0 ||
+                                strncasecmp(trim_q, "b64 encode ", 11) == 0 ||
+                                strncasecmp(trim_q, "base64 decode ", 14) == 0 ||
+                                strncasecmp(trim_q, "b64 decode ", 11) == 0);
+    if (!has_quote && !has_explicit_pattern &&
+        (ci_strstr(trim_q, "used for") != NULL ||
+         ci_find_word(trim_q, "explain", 0) != NULL ||
+         ci_strstr(trim_q, "how does") != NULL ||
+         ci_strstr(trim_q, "what does") != NULL ||
+         ci_strstr(trim_q, "why ") != NULL ||
+         ci_strstr(trim_q, "difference between") != NULL ||
+         ci_find_word(trim_q, "vs", 0) != NULL)) {
+        return 0;
+    }
 
     /* 1. Base64 encode/decode */
     if (ci_strstr(query, "base64 encode ") != NULL || ci_strstr(query, "b64 encode ") != NULL) {
@@ -7686,8 +8027,16 @@ int tool_try_fast_path(
                  tool_match_holiday_query(qclean, ty, tm, td, hol_name, sizeof(hol_name), &hol_yr, hol_cc);
     int is_oh = !is_crypto && !is_fx && !is_stock && !is_wext && !is_hol &&
                 tool_match_officeholder_query(qclean, oh_ctry, sizeof(oh_ctry), oh_qid, sizeof(oh_qid), &oh_prop, &oh_role);
+    wd_query_kind_t fp_wd_kind = (!is_crypto && !is_fx && !is_stock && !is_wext && !is_hol && !is_oh)
+        ? classify_wikidata_query(qclean) : WD_KIND_NONE;
+    int is_wd = (fp_wd_kind == WD_KIND_CAPITAL || fp_wd_kind == WD_KIND_POPULATION ||
+                 fp_wd_kind == WD_KIND_CEO || fp_wd_kind == WD_KIND_FOUNDER);
+    if (is_wd) {
+        char wd_ent[96];
+        if (tool_extract_entity_candidate(qclean, wd_ent, sizeof(wd_ent)) != 0) is_wd = 0;
+    }
 
-    if (!is_crypto && !is_fx && !is_stock && !is_wext && !is_hol && !is_oh) return 0;
+    if (!is_crypto && !is_fx && !is_stock && !is_wext && !is_hol && !is_oh && !is_wd) return 0;
 
     /* Heap-allocate reusable 64 KiB HTTP buffer so large Wikidata P6/P35 claim sets (e.g. Q16=30KB) fit safely. */
     const size_t resp_cap = 65536;
@@ -7741,6 +8090,13 @@ int tool_try_fast_path(
         }
     } else if (is_oh) {
         if (try_wikidata_lookup(qclean, WD_KIND_OFFICEHOLDER, today, dl, resp, resp_cap,
+                                out_source, src_cap, out_title, title_cap, out_snippet, snip_cap) == 1) {
+            if (out_tool_name && name_cap > 0) snprintf(out_tool_name, name_cap, "web_search");
+            if (out_query && q_cap > 0) snprintf(out_query, q_cap, "%s", qclean);
+            ok = 1;
+        }
+    } else if (is_wd) {
+        if (try_wikidata_lookup(qclean, fp_wd_kind, today, dl, resp, resp_cap,
                                 out_source, src_cap, out_title, title_cap, out_snippet, snip_cap) == 1) {
             if (out_tool_name && name_cap > 0) snprintf(out_tool_name, name_cap, "web_search");
             if (out_query && q_cap > 0) snprintf(out_query, q_cap, "%s", qclean);
@@ -8144,6 +8500,16 @@ int tool_web_search(
             if (rc == 0 && status == 200 &&
                 tool_parse_grokipedia_search(resp, gquery, out_title, title_cap, out_snippet, snip_cap) == 0) {
                 int reject_g = (corp_intent && looks_non_company_extract(out_snippet));
+                /* Reject non-answering "List of ..." stubs on superlative queries so Wikipedia
+                 * search + lead excerpt extraction can pull the actual winning item & figure. */
+                if (!reject_g && is_superlative_query(gquery) &&
+                    strncasecmp(out_title, "List of ", 8) == 0) {
+                    int has_num = 0;
+                    for (const char *sp = out_snippet; sp && *sp; sp++) {
+                        if (isdigit((unsigned char)*sp)) { has_num = 1; break; }
+                    }
+                    if (!has_num) reject_g = 1;
+                }
                 if (!reject_g && wd_kind == WD_KIND_DOB) {
                     maybe_prepend_computed_age(qclean, today, out_snippet, snip_cap);
                     if (!out_snippet || strncmp(out_snippet, "Age: ", 5) != 0) reject_g = 1;
@@ -8269,18 +8635,34 @@ int tool_web_search(
                 int hms = (int)(hrem < 1200 ? hrem : 1200);
                 char htitle[160], hsnip[768];
                 tool_wiki_slug_encode(out_title, slug, sizeof(slug));
+                int is_sup_q = is_superlative_query(qsearch);
                 snprintf(
                     url, sizeof(url),
-                    "https://en.wikipedia.org/w/api.php?action=query&prop=extracts&exintro=1&explaintext=1&exsentences=3&redirects=1&format=json&formatversion=2&titles=%s",
-                    slug
+                    "https://en.wikipedia.org/w/api.php?action=query&prop=extracts&exintro=1&explaintext=1&exsentences=%d&redirects=1&format=json&formatversion=2&titles=%s",
+                    is_sup_q ? 6 : 3, slug
                 );
                 int hstatus = 0;
                 if (https_get_curl(url, hms, &hstatus, resp, resp_cap) == 0 &&
-                    hstatus == 200 &&
-                    tool_parse_wikipedia_extract(resp, htitle, sizeof(htitle), hsnip, sizeof(hsnip)) == 0 &&
-                    !tool_should_keep_search_snippet(qsearch, out_snippet, hsnip)) {
-                    if (title_cap > 0) snprintf(out_title, title_cap, "%s", htitle);
-                    if (out_snippet && snip_cap > 0) snprintf(out_snippet, snip_cap, "%s", hsnip);
+                    hstatus == 200) {
+                    char raw_ext[4096];
+                    raw_ext[0] = '\0';
+                    int got_sup = 0;
+                    if (is_sup_q && biscuit_json_get_str(resp, "extract", raw_ext, sizeof(raw_ext)) == 0 &&
+                        !is_disambiguation_extract(raw_ext) &&
+                        extract_relevant_superlative_excerpt(raw_ext, qsearch, hsnip, sizeof(hsnip))) {
+                        htitle[0] = '\0';
+                        biscuit_json_get_str(resp, "title", htitle, sizeof(htitle));
+                        if (!htitle[0]) snprintf(htitle, sizeof(htitle), "%s", out_title);
+                        got_sup = 1;
+                    }
+                    if (got_sup) {
+                        if (title_cap > 0) snprintf(out_title, title_cap, "%s", htitle);
+                        if (out_snippet && snip_cap > 0) snprintf(out_snippet, snip_cap, "%s", hsnip);
+                    } else if (tool_parse_wikipedia_extract(resp, htitle, sizeof(htitle), hsnip, sizeof(hsnip)) == 0 &&
+                               !tool_should_keep_search_snippet(qsearch, out_snippet, hsnip)) {
+                        if (title_cap > 0) snprintf(out_title, title_cap, "%s", htitle);
+                        if (out_snippet && snip_cap > 0) snprintf(out_snippet, snip_cap, "%s", hsnip);
+                    }
                 }
             }
             maybe_prepend_computed_age(qclean, today, out_snippet, snip_cap);

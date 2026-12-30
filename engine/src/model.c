@@ -833,28 +833,17 @@ static void batch_linear_proj(
     int B
 ) {
     if (quant == BSCT_QUANT_Q4_0_TILE && out_stride == N) {
-        if (e->act_mode == BSCT_ACT_Q5 && B >= 2) {
+        if (e->act_mode == BSCT_ACT_Q5 && B >= 2 && B <= BISCUIT_TMAC_B) {
             int nb = K / 32;
-            int off = 0;
-            while (off < B) {
-                int chunk = B - off;
-                if (chunk > BISCUIT_TMAC_B) chunk = BISCUIT_TMAC_B;
-                for (int t = 0; t < chunk; t++) {
-                    act_q8_0_t *xt = e->xq_b + (size_t)t * (size_t)nb;
-                    lut8_t *lt = e->l8_b + (size_t)t * (size_t)(nb * 8);
-                    int32_t *bst = e->bsum_b + (size_t)t * (size_t)nb;
-                    quant_act_q5(x_in + (size_t)(off + t) * (size_t)in_stride, xt, K);
-                    build_lut8(xt, lt, bst, nb);
-                }
-                if (chunk == 1) {
-                    pool_dispatch(&e->pool, KERNEL_Q4_TBL_S8, w, e->xq_b, NULL, e->l8_b, e->bsum_b,
-                                  y_out + (size_t)off * (size_t)N, N, K);
-                } else {
-                    pool_dispatch_gemm_q4_tbl_s8(&e->pool, w, e->xq_b, e->l8_b, e->bsum_b,
-                                                 y_out + (size_t)off * (size_t)N, N, K, chunk);
-                }
-                off += chunk;
+            for (int t = 0; t < B; t++) {
+                act_q8_0_t *xt = e->xq_b + (size_t)t * (size_t)nb;
+                lut8_t *lt = e->l8_b + (size_t)t * (size_t)(nb * 8);
+                int32_t *bst = e->bsum_b + (size_t)t * (size_t)nb;
+                quant_act_q5(x_in + (size_t)t * (size_t)in_stride, xt, K);
+                build_lut8(xt, lt, bst, nb);
             }
+            pool_dispatch_gemm_q4_tbl_s8(&e->pool, w, e->xq_b, e->l8_b, e->bsum_b,
+                                         y_out, N, K, B);
             return;
         }
         quant_act_batch_transpose(x_in, B, K, in_stride, e->act_mode, e->xt_buf, e->xd_buf);
@@ -2017,6 +2006,11 @@ int biscuit_should_arm_auto_rag(const char *prompt) {
         "write a", "write me", "give me advice", "recommend", NULL
     };
     for (int i = 0; kNonFactual[i]; i++) {
+        if (strcmp(kNonFactual[i], "best") == 0 &&
+            (contains_ci(low, "best selling") || contains_ci(low, "best-selling") ||
+             contains_ci(low, "bestselling"))) {
+            continue;
+        }
         if (contains_wb_ci(low, kNonFactual[i])) return 0;
     }
 
@@ -2035,9 +2029,12 @@ int biscuit_should_arm_auto_rag(const char *prompt) {
         "what's the capital", "what's the population",
         "when ", "where ", "which ", "why ",
         "how did ", "how many ", "how tall ", "how far ", "how old ", "how long ",
+        "how much does",
         "explain ", "define ", "definition of ", "meaning of ", "convert ",
         "tell me about ", "capital of ", "president of ",
         "population of ", "invented ", "discovered ", "author of ", "history of ",
+        "most popular", "most famous", "most common", "in the world", "on earth",
+        "best selling", "best-selling", "bestselling", "highest grossing",
         "latest ", "current ", "newest ", "news about ",
         "search the web", "search for ", "look up ",
         "price of", "bitcoin", "ethereum", "solana", "dogecoin", "litecoin",
@@ -2056,9 +2053,11 @@ int biscuit_should_arm_auto_rag(const char *prompt) {
 
     static const char *kFactWords[] = {
         "tallest", "largest", "biggest", "highest", "oldest", "youngest",
-        "longest", "fastest", "population", "capital", "ceo", "president",
+        "longest", "fastest", "deepest", "richest", "widest",
+        "population", "capital", "ceo", "president",
         "founder", "distance", "height", "age", "born", "birthday",
         "net worth", "inventor", "author", "director",
+        "newspaper", "newpaper", "building", "country", "city",
         "btc", "eth", "sol", "doge", "xrp", "ada", "ltc",
         "score", "scores", "nba", "nfl", "mlb", "nhl", "hn",
         NULL
@@ -2106,13 +2105,24 @@ int auto_rag_observe(auto_rag_tracker_t *tr, const biscuit_token_event_t *ev, in
     tr->sum_entropy += (ev->entropy_bits > 0.0f && isfinite(ev->entropy_bits)) ? ev->entropy_bits : 0.0f;
     tr->last_mean = tr->sum_entropy / (float)tr->count;
 
-    if (tr->count >= AUTO_RAG_MIN_TOKENS && tr->last_mean > tr->threshold) {
+    if ((tr->count >= AUTO_RAG_MIN_TOKENS && tr->last_mean > tr->threshold) ||
+        (tr->count >= 3 && tr->last_mean > (tr->threshold + 0.6f))) {
         tr->triggered = 1;
         tr->disarmed = 1;
         return 1;
     }
     if (tr->count >= AUTO_RAG_MAX_TOKENS) {
         tr->disarmed = 1;
+    }
+    return 0;
+}
+
+int auto_rag_check_on_stop(auto_rag_tracker_t *tr, int in_tool_call) {
+    if (!tr || !tr->armed || tr->disarmed || tr->triggered || in_tool_call) return 0;
+    if (tr->count >= 1 && tr->last_mean > tr->threshold) {
+        tr->triggered = 1;
+        tr->disarmed = 1;
+        return 1;
     }
     return 0;
 }

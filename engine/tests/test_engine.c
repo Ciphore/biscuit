@@ -1900,7 +1900,7 @@ static void test_web_search_and_active_rag(void) {
         "Nvidia current CEO",
         title, sizeof(title), snip, sizeof(snip)
     ) == 0);
-    assert(strcmp(title, "Nvidia") == 0 && strstr(snip, "<span") == NULL);
+    assert(strcmp(title, "Jensen Huang profile") == 0 && strstr(snip, "<span") == NULL);
 
     /* Reject Trump-Musk feud vs canonical Elon Musk biography, and reject feud alone */
     assert(tool_parse_wikipedia_search(
@@ -2068,6 +2068,16 @@ static void test_web_search_and_active_rag(void) {
     assert(biscuit_should_arm_auto_rag("define ephemeral") == 1);
     assert(biscuit_should_arm_auto_rag("definition of ephemeral") == 1);
     assert(biscuit_should_arm_auto_rag("meaning of ephemeral") == 1);
+    assert(biscuit_should_arm_auto_rag("most popular newspaper in the world") == 1);
+    assert(biscuit_should_arm_auto_rag("most popular newpaper in the world") == 1);
+    assert(biscuit_should_arm_auto_rag("most famous painting on earth") == 1);
+    assert(biscuit_should_arm_auto_rag("best selling book in the world") == 1);
+    assert(biscuit_should_arm_auto_rag("deepest ocean in the world") == 1);
+    assert(biscuit_should_arm_auto_rag("richest country") == 1);
+    assert(biscuit_should_arm_auto_rag("widest river") == 1);
+    assert(biscuit_should_arm_auto_rag("how much does a tesla cost") == 1);
+    assert(biscuit_should_arm_auto_rag("most common language") == 1);
+    assert(biscuit_should_arm_auto_rag("highest grossing movie") == 1);
 
     /* 7. Rolling entropy tracker: ignores whitespace/<think>, triggers at >=6 tokens >2.2b, disarms on tool call */
     auto_rag_tracker_t tr;
@@ -2094,6 +2104,22 @@ static void test_web_search_and_active_rag(void) {
     strcpy(te.text, "Paris"); te.entropy_bits = 0.4f;
     for (int i = 0; i < 12; i++) assert(auto_rag_observe(&tr, &te, 0) == 0);
     assert(tr.disarmed == 1 && tr.triggered == 0);
+
+    /* Early high-entropy trigger at count >= 3 when last_mean > threshold + 0.6f */
+    auto_rag_init(&tr, 1, 2.2f);
+    strcpy(te.text, "Maybe"); te.entropy_bits = 3.0f;
+    assert(auto_rag_observe(&tr, &te, 0) == 0);
+    assert(auto_rag_observe(&tr, &te, 0) == 0);
+    assert(auto_rag_observe(&tr, &te, 0) == 1 && tr.triggered == 1 && tr.disarmed == 1);
+
+    /* Moderate entropy (2.5f) does NOT trigger at count == 3, DOES trigger on end-of-turn stop! */
+    auto_rag_init(&tr, 1, 2.2f);
+    strcpy(te.text, "Tehran"); te.entropy_bits = 2.5f;
+    assert(auto_rag_observe(&tr, &te, 0) == 0);
+    assert(auto_rag_observe(&tr, &te, 0) == 0);
+    assert(auto_rag_check_on_stop(&tr, 1) == 0); /* ignored in tool call */
+    assert(auto_rag_check_on_stop(&tr, 0) == 1 && tr.triggered == 1 && tr.disarmed == 1);
+    assert(auto_rag_check_on_stop(&tr, 0) == 0); /* never re-triggers */
 
     printf("PASS: test_web_search_and_active_rag (sanitization, wiki/ddg JSON, mock proxy, gating, entropy tracker OK)\n");
 }
@@ -3356,8 +3382,9 @@ static void test_daemon_qwen35_repin_fastpath_and_autorag(const char *tmp_q35) {
         uint32_t tmp_ids[1024];
         int u_n = tok_encode(&eng.tok, rag_user, strlen(rag_user), tmp_ids, 1024);
         int r_n = tok_encode(&eng.tok, rag_suf, strlen(rag_suf), tmp_ids, 1024);
-        /* round0 triggered after 6 tokens; round1 emitted 12 tokens + trailing '\n' (1 token) */
-        int expected_pos = (int)eng.prefix_len + u_n + r_n + ((int)done_toks - 6) + 1;
+        /* round0 triggered early (3 tokens at >thresh+0.6, or 6 at >thresh); round1 emitted 12 tokens + trailing '\n' (1 token) */
+        assert((int)done_toks == 3 + 12 || (int)done_toks == 6 + 12);
+        int expected_pos = (int)eng.prefix_len + u_n + r_n + 12 + 1;
         assert((int)done_pos == expected_pos);
     }
 

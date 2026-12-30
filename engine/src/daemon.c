@@ -37,7 +37,7 @@
 
 #define LEASE_MAX_MS        90000LL
 #define LEASE_IDLE_EVICT_MS 20000LL
-#define LEASE_MAX_PROMPTS   3
+#define LEASE_MAX_PROMPTS   10
 #define QUEUE_STALE_MS      15000LL
 #define SPEC_ACTIVE_MS      10000LL
 
@@ -654,6 +654,7 @@ static int build_fast_path_payload(
                      tx_src, tx_tgt, tx_text);
         }
     } else {
+        int is_calc = (fp_tool && strcmp(fp_tool, "calculate") == 0);
         char fp_q[192];
         if (fp_query && fp_query[0]) snprintf(fp_q, sizeof(fp_q), "%s", fp_query);
         else if (tool_sanitize_search_query(prompt, fp_q, sizeof(fp_q)) != 0) snprintf(fp_q, sizeof(fp_q), "%s", prompt);
@@ -665,17 +666,35 @@ static int build_fast_path_payload(
         if (is_qwen3_5) {
             char xml_q[200];
             sanitize_xml_value(fp_q, xml_q, sizeof(xml_q));
-            snprintf(out_raw, raw_cap,
-                     "<tool_call>\n<function=web_search>\n<parameter=query>\n%s\n</parameter>\n</function>\n</tool_call>",
-                     xml_q);
+            if (is_calc) {
+                snprintf(out_raw, raw_cap,
+                         "<tool_call>\n<function=calculate>\n<parameter=expression>\n%s\n</parameter>\n</function>\n</tool_call>",
+                         xml_q);
+            } else {
+                snprintf(out_raw, raw_cap,
+                         "<tool_call>\n<function=web_search>\n<parameter=query>\n%s\n</parameter>\n</function>\n</tool_call>",
+                         xml_q);
+            }
         } else if (is_qwen_family) {
-            snprintf(out_raw, raw_cap,
-                     "<tool_call>\n{\"name\": \"web_search\", \"arguments\": {\"query\": \"%s\"}}\n</tool_call>",
-                     esc_q);
+            if (is_calc) {
+                snprintf(out_raw, raw_cap,
+                         "<tool_call>\n{\"name\": \"calculate\", \"arguments\": {\"expression\": \"%s\"}}\n</tool_call>",
+                         esc_q);
+            } else {
+                snprintf(out_raw, raw_cap,
+                         "<tool_call>\n{\"name\": \"web_search\", \"arguments\": {\"query\": \"%s\"}}\n</tool_call>",
+                         esc_q);
+            }
         } else {
-            snprintf(out_raw, raw_cap,
-                     "<start_function_call>call:web_search{query:<escape>%s<escape>}<end_function_call>",
-                     fp_q);
+            if (is_calc) {
+                snprintf(out_raw, raw_cap,
+                         "<start_function_call>call:calculate{expression:<escape>%s<escape>}<end_function_call>",
+                         fp_q);
+            } else {
+                snprintf(out_raw, raw_cap,
+                         "<start_function_call>call:web_search{query:<escape>%s<escape>}<end_function_call>",
+                         fp_q);
+            }
         }
     }
 
@@ -690,7 +709,8 @@ static int build_fast_path_payload(
                      "<|im_start|>assistant\n<think>\n\n</think>\n\n",
                      out_raw, out_json);
     } else {
-        const char *tname = (have_tx ? "translate" : "web_search");
+        const char *tname = have_tx ? "translate" :
+                            ((fp_tool && strcmp(fp_tool, "calculate") == 0) ? "calculate" : "web_search");
         n = snprintf(out_suffix, suffix_cap,
                      "<start_of_turn>model\n%s"
                      "<start_function_response>response:%s{ok:true,snippet:<escape>%s<escape>,source:<escape>%s<escape>,title:<escape>%s<escape>,today:<escape>%s<escape>}<end_function_response>",
@@ -924,6 +944,25 @@ static int run_turn_gen_timed(
                        (is_qwen_family && (next_id == h->im_end_id || next_id == h->tc_end_id)) ||
                        (gcfg->fsm_enabled && fsm_should_stop(&e->fsm)));
         if (is_stop) {
+            /* End-of-turn Auto-RAG gate: catch short high-entropy drafts BEFORE flushing
+             * buffered SSE tokens or advancing KV cache with the stop token. */
+            if (rag_observing && !was_in_think) {
+                int in_tc = (gcfg->fsm_enabled && fsm_in_tool_call(&e->fsm));
+                if (auto_rag_check_on_stop(rag_tr, in_tc)) {
+                    pool_end_burst(&e->pool);
+                    int found = on_rag_trigger_cb(rag_ctx, rag_tr->last_mean, out_rag);
+                    if (found) {
+                        rag_hold_n = 0;
+                        if (out_rag_restarted) *out_rag_restarted = 1;
+                        if (out_tokens) *out_tokens = emitted;
+                        if (out_cancelled) *out_cancelled = 0;
+                        return (int)tpos;
+                    }
+                    flush_rag_hold(d, rag_hold, &rag_hold_n);
+                    pool_begin_burst(&e->pool);
+                }
+            }
+            if (rag_hold_n > 0) flush_rag_hold(d, rag_hold, &rag_hold_n);
             /* ALWAYS store the stop token in KV cache so turn boundaries stay aligned! */
             if (e->cur_pos < h->max_seq_len) {
                 if (engine_forward_token(e, next_id, e->cur_pos, 0, NULL, NULL, NULL) == 0) {

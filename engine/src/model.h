@@ -299,6 +299,8 @@ int  biscuit_should_arm_auto_rag(const char *prompt);
 void auto_rag_init(auto_rag_tracker_t *tr, int armed, float threshold);
 /* Observe one generated non-tool, non-think token; returns 1 on the exact step Active RAG triggers. */
 int  auto_rag_observe(auto_rag_tracker_t *tr, const biscuit_token_event_t *ev, int in_tool_call);
+/* Check at end-of-turn stop token whether short uncertain draft should trigger Active RAG. */
+int  auto_rag_check_on_stop(auto_rag_tracker_t *tr, int in_tool_call);
 
 /* Read Echo Dot thermal sensors in Celsius (-1.0 if unavailable). */
 void engine_read_thermals(double *cpu_c, double *soc_c);
