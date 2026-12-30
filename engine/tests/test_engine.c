@@ -1779,6 +1779,12 @@ static void test_web_search_and_active_rag(void) {
     assert(strcmp(qext, "quantum tunneling") == 0);
     assert(tool_extract_search_query("search the web for how old sabrina carpenter is", qext, sizeof(qext)) == 0);
     assert(strcmp(qext, "how old sabrina carpenter is") == 0);
+    assert(tool_extract_search_query("what does brainrot mean in slang?", qext, sizeof(qext)) == 0);
+    assert(strcmp(qext, "brainrot") == 0);
+    assert(tool_extract_search_query("what does rizz mean?", qext, sizeof(qext)) == 0);
+    assert(strcmp(qext, "rizz") == 0);
+    assert(tool_extract_search_query("what does CPU stand for?", qext, sizeof(qext)) == 0);
+    assert(strcmp(qext, "what does CPU stand for") == 0);
 
     /* 1b. Clean entity candidate extraction for direct Wikipedia REST summary */
     char ent[160];
@@ -2639,6 +2645,42 @@ static void test_zero_key_providers(void) {
            strcmp(rew, "define rizz") == 0);
     assert(tool_preserve_search_intent("what does brainrot mean in slang?", "brainrot", rew, sizeof(rew)) == 1 &&
            strcmp(rew, "slang brainrot") == 0);
+    assert(tool_preserve_search_intent("what does brainrot mean in slang?", "what does brainrot mean in slang", rew, sizeof(rew)) == 1 &&
+           strcmp(rew, "slang brainrot") == 0);
+    assert(tool_preserve_search_intent("what does brainrot mean in slang?", "what does brainrot mean in slang?", rew, sizeof(rew)) == 1 &&
+           strcmp(rew, "slang brainrot") == 0);
+    assert(tool_preserve_search_intent("what does brainrot mean in slang?", "brainrot in slang", rew, sizeof(rew)) == 1 &&
+           strcmp(rew, "slang brainrot") == 0);
+    assert(tool_preserve_search_intent("what does rizz mean?", "what does rizz mean?", rew, sizeof(rew)) == 1 &&
+           strcmp(rew, "define rizz") == 0);
+    /* End-to-end Auto-RAG pipeline: extract + preserve intent */
+    {
+        char exq[160];
+        assert(tool_extract_search_query("what does brainrot mean in slang?", exq, sizeof(exq)) == 0);
+        assert(strcmp(exq, "brainrot") == 0);
+        assert(tool_preserve_search_intent("what does brainrot mean in slang?", exq, rew, sizeof(rew)) == 1 &&
+               strcmp(rew, "slang brainrot") == 0);
+    }
+    /* 9. Unclimbed mountain penalty for generic tallest/highest mountain queries */
+    assert(tool_parse_wikipedia_search(
+        "{\"query\":{\"search\":["
+        "{\"title\":\"Gangkhar Puensum\",\"snippet\":\"Gangkhar Puensum is the highest unclimbed mountain in the world and the tallest mountain in Bhutan.\"},"
+        "{\"title\":\"Mount Everest\",\"snippet\":\"Mount Everest is the tallest mountain in the world above sea level, located in the Himalayas.\"}"
+        "]}}", "tallest mountain in the world", title, sizeof(title), snip, sizeof(snip)) == 0);
+    assert(strcmp(title, "Mount Everest") == 0);
+    assert(tool_parse_grokipedia_search(
+        "{\"results\":["
+        "{\"slug\":\"Gangkhar_Puensum\",\"title\":\"Gangkhar Puensum\",\"snippet\":\"Gangkhar Puensum is the highest unclimbed mountain in the world and tallest unclimbed mountain.\"},"
+        "{\"slug\":\"Mount_Everest\",\"title\":\"Mount Everest\",\"snippet\":\"Mount Everest is the highest mountain in the world above sea level in the Himalayas.\"}"
+        "]}}", "highest mountain in the world", title, sizeof(title), snip, sizeof(snip)) == 0);
+    assert(strcmp(title, "Mount Everest") == 0);
+    /* Explicit 'unclimbed' query must NOT penalize Gangkhar Puensum */
+    assert(tool_parse_wikipedia_search(
+        "{\"query\":{\"search\":["
+        "{\"title\":\"Gangkhar Puensum\",\"snippet\":\"Gangkhar Puensum is the highest unclimbed mountain in the world.\"},"
+        "{\"title\":\"Mount Everest\",\"snippet\":\"Mount Everest is the highest mountain in the world above sea level.\"}"
+        "]}}", "highest unclimbed mountain in the world", title, sizeof(title), snip, sizeof(snip)) == 0);
+    assert(strcmp(title, "Gangkhar Puensum") == 0);
     assert(tool_preserve_search_intent("urban definition of cap", "cap", rew, sizeof(rew)) == 1 &&
            strcmp(rew, "slang cap") == 0);
     assert(tool_preserve_search_intent("define ephemeral", "define ephemeral", rew, sizeof(rew)) == 0);
@@ -3150,8 +3192,9 @@ static void test_phase2c_qwen35_prefix_and_micro_think(void) {
     assert(biscuit_should_use_micro_think("Which is heavier, a pound of steel or a pound of feathers?") == 1);
     assert(biscuit_should_use_micro_think("Tell me a riddle") == 1);
     assert(biscuit_should_use_micro_think("The car wash is 5 minutes away, walk or drive?") == 1);
-    assert(biscuit_should_use_micro_think("Split $120 three ways") == 1);
-    assert(biscuit_should_use_micro_think("Dinner bill with 20% tip") == 1);
+    assert(biscuit_should_use_micro_think("Split $120 three ways") == 0);
+    assert(biscuit_should_use_micro_think("Split $185 four ways with 18% tip") == 0);
+    assert(biscuit_should_use_micro_think("Dinner bill with 20% tip") == 0);
     assert(biscuit_should_use_micro_think("If I have 5 apples and eat 2, how many left?") == 1);
     assert(biscuit_should_use_micro_think("How many seats remaining?") == 1);
     assert(biscuit_should_use_micro_think("hello") == 0);

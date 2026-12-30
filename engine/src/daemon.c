@@ -317,11 +317,9 @@ int biscuit_should_use_micro_think(const char *prompt) {
     if (ci_contains_sub(prompt, "heavier") ||
         ci_contains_sub(prompt, "pound of") ||
         ci_contains_sub(prompt, "riddle") ||
-        ci_contains_sub(prompt, "car wash") ||
-        ci_contains_sub(prompt, "split")) {
+        ci_contains_sub(prompt, "car wash")) {
         return 1;
     }
-    if (ci_contains_sub(prompt, "with ") && ci_contains_sub(prompt, "tip")) return 1;
     if (ci_contains_sub(prompt, "how many ") &&
         (ci_contains_sub(prompt, "left") || ci_contains_sub(prompt, "remaining"))) {
         return 1;

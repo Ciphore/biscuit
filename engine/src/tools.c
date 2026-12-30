@@ -1667,6 +1667,31 @@ int tool_extract_search_query(const char *prompt, char *out, size_t out_cap) {
     if (len >= out_cap) len = out_cap - 1;
     memcpy(out, p, len);
     out[len] = '\0';
+    if (strncasecmp(out, "what does ", 10) == 0 && out[10] != '\0' &&
+        (ci_strstr(out + 10, " mean") != NULL || ci_strstr(out + 10, " in slang") != NULL)) {
+        char tmp[160];
+        snprintf(tmp, sizeof(tmp), "%s", out + 10);
+        static const char *kTrail[] = { " mean in slang", " mean", " in slang", NULL };
+        for (int pass = 0; pass < 2; pass++) {
+            size_t tl = strlen(tmp);
+            for (int i = 0; kTrail[i]; i++) {
+                size_t kl = strlen(kTrail[i]);
+                if (tl > kl && strcasecmp(tmp + tl - kl, kTrail[i]) == 0) {
+                    size_t nl = tl - kl;
+                    while (nl > 0 && (tmp[nl - 1] == ' ' || tmp[nl - 1] == '\t')) nl--;
+                    tmp[nl] = '\0';
+                    break;
+                }
+            }
+        }
+        char *s = tmp;
+        while (*s == ' ' || *s == '\t' || *s == '"' || *s == '\'') s++;
+        size_t sl = strlen(s);
+        while (sl > 0 && (s[sl - 1] == ' ' || s[sl - 1] == '\t' || s[sl - 1] == '"' || s[sl - 1] == '\'')) {
+            s[--sl] = '\0';
+        }
+        if (*s) snprintf(out, out_cap, "%s", s);
+    }
     return 0;
 }
 
@@ -3228,6 +3253,15 @@ static int score_wiki_search_hit(const char *query, const char *title, const cha
         }
     }
 
+    /* Penalize unclimbed-peak articles when asking for the tallest/highest mountain generically */
+    if ((ci_strstr(query, "tallest mountain") != NULL || ci_strstr(query, "highest mountain") != NULL) &&
+        ci_find_word(query, "unclimbed", 0) == NULL) {
+        if ((title && ci_find_word(title, "unclimbed", 0) != NULL) ||
+            (snippet && ci_find_word(snippet, "unclimbed", 0) != NULL)) {
+            score -= 10;
+        }
+    }
+
     /* Reject or penalize bibliography / citation fragments without a strong title match */
     if (is_bibliography_snippet(snippet)) {
         int strong_title = exact_entity || title_hits >= 2 || (nkw == 1 && title_hits == 1);
@@ -4388,7 +4422,39 @@ int tool_preserve_search_intent(const char *prompt, const char *query, char *out
         ci_find_word(prompt, "urban", 0) != NULL
     );
     const char *prefix = is_slang ? "slang" : "define";
-    int n = snprintf(out, out_cap, "%s %s", prefix, p);
+    char term[160];
+    snprintf(term, sizeof(term), "%s", p);
+    size_t tl = strlen(term);
+    while (tl > 0 && (term[tl - 1] == '?' || term[tl - 1] == '!' || term[tl - 1] == '.' || term[tl - 1] == ' ' || term[tl - 1] == '\t')) {
+        term[--tl] = '\0';
+    }
+    const char *t = term;
+    if (strncasecmp(t, "what does ", 10) == 0 && t[10] != '\0') {
+        t += 10;
+    }
+    char cleaned[160];
+    snprintf(cleaned, sizeof(cleaned), "%s", t);
+    static const char *kTrail[] = { " mean in slang", " mean", " in slang", NULL };
+    for (int pass = 0; pass < 2; pass++) {
+        size_t cl = strlen(cleaned);
+        for (int i = 0; kTrail[i]; i++) {
+            size_t kl = strlen(kTrail[i]);
+            if (cl > kl && strcasecmp(cleaned + cl - kl, kTrail[i]) == 0) {
+                size_t nl = cl - kl;
+                while (nl > 0 && (cleaned[nl - 1] == ' ' || cleaned[nl - 1] == '\t')) nl--;
+                cleaned[nl] = '\0';
+                break;
+            }
+        }
+    }
+    char *s = cleaned;
+    while (*s == ' ' || *s == '\t' || *s == '"' || *s == '\'') s++;
+    size_t sl = strlen(s);
+    while (sl > 0 && (s[sl - 1] == ' ' || s[sl - 1] == '\t' || s[sl - 1] == '"' || s[sl - 1] == '\'')) {
+        s[--sl] = '\0';
+    }
+    const char *final_term = (*s != '\0') ? s : p;
+    int n = snprintf(out, out_cap, "%s %s", prefix, final_term);
     if (n <= 0 || (size_t)n >= out_cap) return 0;
     return 1;
 }

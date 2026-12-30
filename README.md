@@ -1,23 +1,23 @@
 # Project Biscuit
 
-**A 2016 Amazon Echo Dot (4× Cortex-A53, 512 MiB RAM, power brick only over 5 GHz Wi-Fi) serving live public traffic at [biscuit.ciphore.com](https://biscuit.ciphore.com/) and on-device `Qwen3-474M` AI at [/ai](https://biscuit.ciphore.com/ai).**
+**A 2016 Amazon Echo Dot (4× Cortex-A53, 512 MiB RAM, power brick only over 5 GHz Wi-Fi) serving live public traffic at [biscuit.ciphore.com](https://biscuit.ciphore.com/) and on-device `Qwen3.5-532M` hybrid AI at [/ai](https://biscuit.ciphore.com/ai).**
 
-Not a static demo proxied through a real server. The puck itself terminates the Cloudflare Tunnel TLS 1.3 + HTTP/2 connection, runs the HTTP application in zero-GC [Blood](https://github.com/anomalyco/blood) `v0.0.26`, tracks active visitors, streams hardware PMUv3 performance counters and calibrated room lux, lets strangers control its 12-LED ring, and runs a 474M-parameter tool-calling SLM 100% locally in pure C11/ARMv8.0-A NEON.
+Not a static demo proxied through a real server. The puck itself terminates the Cloudflare Tunnel TLS 1.3 + HTTP/2 connection, runs the HTTP application in zero-GC [Blood](https://github.com/anomalyco/blood) `v0.0.26`, tracks active visitors, streams hardware PMUv3 performance counters and calibrated room lux, lets strangers control its 12-LED ring, and runs a 532M-parameter hybrid Gated DeltaNet + GQA tool-calling SLM 100% locally in pure C11/ARMv8.0-A NEON.
 
 | | Headline Result |
 |---|---|
 | **Live Site** | [https://biscuit.ciphore.com/](https://biscuit.ciphore.com/) · AI demo: [https://biscuit.ciphore.com/ai](https://biscuit.ciphore.com/ai) |
-| **Model Weights** | [huggingface.co/Ciphore/biscuit-qwen3-474m](https://huggingface.co/Ciphore/biscuit-qwen3-474m) (`v2.1` `headq8` `271.17 MiB` & `q4_0` `255.17 MiB`, Apache-2.0) |
+| **Model Weights** | [huggingface.co/Ciphore/biscuit-qwen35-532m](https://huggingface.co/Ciphore/biscuit-qwen35-532m) (`v3` `288.3 MiB` `Q4_0_TILE` BSCT v3, Apache-2.0) · [v2.1 `Qwen3-474M`](https://huggingface.co/Ciphore/biscuit-qwen3-474m) |
 | **Blood v4.1 (18-run shootout)** | **`5,842 req/s`** peak (`5,669 avg`), `0.042 ms` CPU/req, `3.3 MiB` RSS, `0` errors |
 | **Blood v4.3 (Full-LTO + PGO)** | **`39.1 µs`** CPU/req, **`27.9k`** cyc/req, `3.58 MiB` RSS, **`7,176 req/s`** `cubic` peak |
-| **Biscuit AI v2.1 (`headq8` live)** | **`8.89 tok/s`** med (`8.59` avg / `13.59` `q4_0`), `web_search` + Active-RAG, GRPO **`+5.53%`** |
+| **Biscuit AI v3 (`Qwen3.5-532M` live)** | **18 DeltaNet + 6 GQA**, **`2,048` ctx** (`9.3×` smaller KV/tok), **`315/468 MiB` free**, **`77/100`** (`93.3%` Live, `100%` Tx/Util) |
 
 ### 3-Command Local Quickstart (`biscuit-llm`)
 
 ```bash
 make -C engine native && make -C engine test
-hf download Ciphore/biscuit-qwen3-474m biscuit-qwen3-474m-v2_1-headq8.bsct --local-dir .
-./engine/build/biscuit-llm --model biscuit-qwen3-474m-v2_1-headq8.bsct --system-prefix --prompt "Make the ring cyan aurora"
+hf download Ciphore/biscuit-qwen35-532m biscuit-qwen35-532m-v3-q4_0-fp16dn.bsct --local-dir .
+./engine/build/biscuit-llm --model biscuit-qwen35-532m-v3-q4_0-fp16dn.bsct --system-prefix --prompt "Make the ring cyan aurora"
 ```
 
 ---
@@ -169,9 +169,28 @@ Follow-up engineering on top of the 18-run shootout and v4.2 SSE reactor pushed 
 
 ---
 
-## Biscuit AI v2.1 — On-Device `Qwen3-474M` with `web_search` & Active-RAG ([`/ai`](https://biscuit.ciphore.com/ai))
+## Biscuit AI v3 — Hybrid `Qwen3.5-532M` (Gated DeltaNet + GQA, `2,048` ctx) ([`/ai`](https://biscuit.ciphore.com/ai))
 
-Live at **[https://biscuit.ciphore.com/ai](https://biscuit.ciphore.com/ai)**: **Biscuit v2.1** upgrades our **474M-parameter (`474,021,888`), 28-layer, `32,768`-vocab Qwen3-0.6B-derived** SLM to the **`headq8` mixed-precision export** (`biscuit-qwen3-474m-v2_1-headq8.bsct`, `271.17 MiB`: `Q4_0_TILE` body + **`Q8_0_ROW` tied embeddings / `lm_head`** + `Q8_0` KV cache), adds the live **`web_search` tool** (HTTPS Wikipedia REST Summary → Wikipedia MediaWiki `list=search` fallback → DuckDuckGo Instant Answer via static `aarch64-musl` `curl 8.24.0` + Mozilla `cacert.pem`), and enables **Logit-Entropy Active-RAG** (triggers `web_search` automatically when mean Shannon entropy hits `≥ 2.2` bits across the first `6–10` answer tokens on factual queries). Served 100% locally by `biscuit-llm-arm64` (`404 KiB`, `0` LSE / `0` DOT / `0` FP16-ALU) on CPU 1–3 behind Blood v4.3's zero-stack SSE reactor (`/api/ai/stream`) alongside the updated `/ai` UI (`Auto-RAG` toggle & entropy pill).
+Live at **[https://biscuit.ciphore.com/ai](https://biscuit.ciphore.com/ai)**: **Biscuit v3** upgrades the puck from `Qwen3-474M` (`768` ctx) to a vocab-pruned **`Qwen/Qwen3.5-0.8B` text-only hybrid backbone** (`248,320 → 32,768` w/ `4,096` multilingual tokens, `531.67M` params, Apache-2.0) exported as **`biscuit-qwen35-532m-v3-q4_0-fp16dn.bsct`** (`288.3 MiB`, `Q4_0_TILE`, FP16 DeltaNet state, BSCT v3).
+
+- **Architecture & memory win:** **18 Gated DeltaNet** (O(1) FP16 recurrent state) + **6 Gated GQA** layers (`nkv=2, hd=256`, **`9.3×` smaller KV/tok**) → **`2,048`-token context** (`2.67×` over `v2.1`'s `768`) while *increasing* free RAM (**`315 / 468 MiB` `MemAvailable`**, `329 MiB` `VmRSS`, `0` eMMC thrash) and flattening high-context decode drop from **`−24.6%` to `−3.1%`**.
+- **Runtime:** Pure C11 ARMv8.0-A NEON (`0` LSE / `0` DOT / `0` FP16-ALU) with **`M=8` batched prefill**, **`int8×int8` Q8 attention**, `305`-tok midnight auto-pinned UTC date prefix, and **7 native XML tools** (`web_search`, `translate`, `calculate`, `set_ring_light`, `get_device_telemetry`, `get_weather`, `get_time`) backed by a zero-key live stack: Wikidata (CEO/founder/capital/pop), Grokipedia + Wikipedia + DuckDuckGo, Coinbase spot crypto, Open ER-API FX, ESPN live scoreboards, Hacker News front page, Open-Meteo weather + Haversine distances, Free Dictionary + Urban Dictionary slang, MyMemory 23-language translation, and 0 ms C unit conversion.
+- **Training (`NVIDIA A100-SXM4-40GB`):** `11,271` SFT rows + `1,200` GRPO prompts → KL-anchored bf16 SFT (`22% → 77%`) → KL self-distilled QAT (`Q4_0` `76%` beat `HeadQ8` `75%`) → strict promotion gate (GRPO `76% ≤ 76%` cleanly rejected) → **`77/100` (`S4_Final_Q4_0_FSM`)**.
+
+| Stage | Overall | Live15 | Gen13 | Code12 | Math15 | NoHall15 | CS10 | Tx10 | Util10 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `S0_Pruned_Base` | 22.0% | 33.3% | 23.1% | 33.3% | 6.7% | 26.7% | 10.0% | 40.0% | 0.0% |
+| `S1_SFT_BF16_KL` | 77.0% | 93.3% | 69.2% | 58.3% | 66.7% | 86.7% | 40.0% | 100.0% | 100.0% |
+| `S2_QAT_Q4_0` | 76.0% | 93.3% | 53.8% | 58.3% | 66.7% | 86.7% | 50.0% | 100.0% | 100.0% |
+| `S2_QAT_HeadQ8` | 75.0% | 93.3% | 53.8% | 50.0% | 66.7% | 93.3% | 40.0% | 100.0% | 100.0% |
+| `S3_GRPO_Q4_0` | 76.0% | 93.3% | 23.1% | 58.3% | 86.7% | 86.7% | 60.0% | 100.0% | 100.0% |
+| **`S4_Final_Q4_0_FSM`** (live) | **77.0%** | **93.3%** | **61.5%** | **58.3%** | **66.7%** | **86.7%** | **50.0%** | **100.0%** | **100.0%** |
+
+---
+
+## Biscuit AI v2.1 (Prior) — `Qwen3-474M` with `web_search` & Active-RAG
+
+Prior live milestone: **Biscuit v2.1** upgraded our **474M-parameter (`474,021,888`), 28-layer, `32,768`-vocab Qwen3-0.6B-derived** SLM to the **`headq8` mixed-precision export** (`biscuit-qwen3-474m-v2_1-headq8.bsct`, `271.17 MiB`: `Q4_0_TILE` body + **`Q8_0_ROW` tied embeddings / `lm_head`** + `Q8_0` KV cache), added the live **`web_search` tool** (HTTPS Wikipedia REST Summary → Wikipedia MediaWiki `list=search` fallback → DuckDuckGo Instant Answer via static `aarch64-musl` `curl 8.24.0` + Mozilla `cacert.pem`), and enabled **Logit-Entropy Active-RAG** (triggers `web_search` automatically when mean Shannon entropy hits `≥ 2.2` bits across the first `6–10` answer tokens on factual queries). Served 100% locally by `biscuit-llm-arm64` (`404 KiB`, `0` LSE / `0` DOT / `0` FP16-ALU) on CPU 1–3 behind Blood v4.3's zero-stack SSE reactor (`/api/ai/stream`) alongside the `/ai` UI (`Auto-RAG` toggle & entropy pill).
 
 ### v2.1 Highlights
 
@@ -393,7 +412,7 @@ blood-biscuit/              Clean-room Blood v0.0.26 engine (static aarch64 musl
   src/site/                 HTTP/1.1 server, router, telemetry, assets
 myaku-arm64/                World-first Linux ARM64 port of NathanFlurry/myaku (soak leak fixed)
 engine/                     Pure C11 / ARMv8.0-A NEON runtime (biscuit-llm, 0 LSE/DOT/FP16-ALU)
-training/                   v1 (116M), v2 & v2.1 (Qwen3-474M) SFT/KL → QAT → GRPO pipelines, BSCT specs & evals
+training/                   v1 (116M), v2/v2.1 (Qwen3-474M), v3 (Qwen3.5-532M) SFT/KL → QAT → GRPO, BSCT & evals
 research/shootout-20261229-v43/ Blood v4.3 PGO, irq206/bbr-vs-cubic, Myaku soak fix, NEON kernel summary
 research/shootout-20261229-v3/ Final 18-run A-B-C-C-B-A shootout, 3-min 1,000 req/s soak, and ceiling runs
 research/shootout-20261229-myaku-arm64/ 5-way concurrency shootout (500c & 1,000c SSE + async waits)
@@ -407,7 +426,7 @@ research/shootout-20261229/    Earlier 15-run v1 shootout baseline archive
 make -C engine native && make -C engine test   # native build + C/parity tests
 make -C engine aarch64                        # static Cortex-A53 musl build + 0 LSE/DOT/FP16-ALU check
 ```
-*(Weights: [Ciphore/biscuit-qwen3-474m](https://huggingface.co/Ciphore/biscuit-qwen3-474m) — `biscuit-qwen3-474m-v2_1-headq8.bsct` (live), `biscuit-qwen3-474m-v2_1-q4_0.bsct`, plus v2 & v1 116M archives in `archive/`.)*
+*(Weights: [Ciphore/biscuit-qwen35-532m](https://huggingface.co/Ciphore/biscuit-qwen35-532m) — live `v3` `biscuit-qwen35-532m-v3-q4_0-fp16dn.bsct`; prior [Ciphore/biscuit-qwen3-474m](https://huggingface.co/Ciphore/biscuit-qwen3-474m) — `v2_1-headq8`, `v2_1-q4_0`, plus v2 & v1 116M archives.)*
 
 **Clean-room Blood v4.3 (`blood-biscuit/`):**
 ```bash
