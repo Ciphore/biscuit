@@ -92,7 +92,22 @@ int tool_extract_entity_candidate(const char *query, char *out, size_t out_cap);
 void tool_url_encode(const char *src, char *dst, size_t cap);
 void tool_wiki_slug_encode(const char *src, char *dst, size_t cap);
 size_t tool_clean_and_truncate_snippet(const char *src, char *dst, size_t dst_cap, size_t max_bytes);
-#define WEB_SEARCH_SNIPPET_MAX 360
+#define WEB_SEARCH_SNIPPET_MAX 240
+#define FLASH_EMMC_SNIPPET_MAX 200
+#define BISCUIT_WIDGET_JSON_MAX 4096
+
+typedef struct {
+    int  matched;
+    char tool[32];
+    char query[220];
+    char source[32];
+    char title[160];
+    char snippet[512];
+    int  has_widget;
+    char widget_json[BISCUIT_WIDGET_JSON_MAX];
+    int  is_direct_deterministic;
+    char direct_answer[512];
+} BiscuitFastPathResult;
 
 int tool_parse_wikipedia_summary(const char *json, char *out_title, size_t title_cap, char *out_snippet, size_t snip_cap);
 int tool_parse_wikipedia_extract(const char *json, char *out_title, size_t title_cap, char *out_snippet, size_t snip_cap);
@@ -158,6 +173,18 @@ int tool_parse_yahoo_chart(
     char *out_snippet,
     size_t snip_cap
 );
+int tool_parse_yahoo_chart_ex(
+    const char *json,
+    const char *fallback_sym,
+    const char *fallback_name,
+    const char *today,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap,
+    char *out_widget,
+    size_t widget_cap
+);
 int tool_classify_news_query(const char *query);
 int tool_parse_rss_headlines(
     const char *xml,
@@ -176,6 +203,16 @@ int tool_parse_open_meteo_aqi(
     char *out_snippet,
     size_t snip_cap
 );
+int tool_parse_open_meteo_aqi_ex(
+    const char *json,
+    const char *location,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap,
+    char *out_widget,
+    size_t widget_cap
+);
 int tool_parse_open_meteo_forecast_summary(
     const char *json,
     const char *location,
@@ -185,6 +222,18 @@ int tool_parse_open_meteo_forecast_summary(
     size_t title_cap,
     char *out_snippet,
     size_t snip_cap
+);
+int tool_parse_open_meteo_forecast_summary_ex(
+    const char *json,
+    const char *location,
+    int use_c,
+    const char *query,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap,
+    char *out_widget,
+    size_t widget_cap
 );
 int tool_try_calendar_query(
     const char *query,
@@ -226,6 +275,30 @@ int tool_try_bill_split(
     char *out_snippet,
     size_t snip_cap
 );
+int tool_try_bill_split_ex(
+    const char *query,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap,
+    char *out_direct,
+    size_t direct_cap,
+    char *out_widget,
+    size_t widget_cap
+);
+int tool_try_letter_count(
+    const char *query,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap,
+    char *out_direct,
+    size_t direct_cap,
+    char *out_widget,
+    size_t widget_cap
+);
+int tool_expand_place_abbrevs(const char *query, char *out, size_t out_cap);
+int tool_match_superlative_location_query(const char *query, char *out_expanded, size_t out_cap);
 int tool_try_dev_util(
     const char *query,
     char *out_title,
@@ -256,6 +329,18 @@ int tool_parse_coinbase_spot(
     size_t title_cap,
     char *out_snippet,
     size_t snip_cap
+);
+int tool_parse_coinbase_spot_ex(
+    const char *json,
+    const char *sym,
+    const char *name,
+    const char *today,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap,
+    char *out_widget,
+    size_t widget_cap
 );
 int tool_parse_fx_query(const char *query, double *out_amount, char out_base[4], char out_target[4]);
 int tool_parse_erapi_rate(
@@ -332,11 +417,69 @@ int tool_translate(
     size_t err_cap
 );
 
+/* Rich media & recipe fast-path matchers & parsers (zero-key APIs). */
+int tool_match_music_query(const char *query, char *out_term, size_t term_cap);
+int tool_parse_itunes_music(
+    const char *json,
+    const char *query,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap,
+    char *out_widget,
+    size_t widget_cap
+);
+int tool_match_youtube_query(const char *query, char *out_term, size_t term_cap);
+int tool_parse_youtube_html(
+    const char *html,
+    const char *query,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap,
+    char *out_widget,
+    size_t widget_cap
+);
+int tool_match_recipe_query(const char *query, char *out_dish, size_t dish_cap);
+int tool_parse_mealdb_recipe(
+    const char *json,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap,
+    char *out_widget,
+    size_t widget_cap
+);
+int tool_match_image_query(const char *query, char *out_term, size_t term_cap);
+int tool_parse_wikimedia_images(
+    const char *json,
+    const char *query,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap,
+    char *out_widget,
+    size_t widget_cap
+);
+int tool_parse_wikipedia_pageimages(
+    const char *json,
+    const char *query,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap,
+    char *out_widget,
+    size_t widget_cap
+);
+
 /* Fast-path utility/API router for daemon.c (Stage 2C).
- * Handles unit conversions, live crypto spot prices, live FX conversions,
- * release-date queries, and explicit translation prompts.
+ * Handles unit conversions, bill split, letter count, dev utils, calendar,
+ * translation, live news/crypto/FX/stocks/weather/holidays/officeholders,
+ * superlative location expansion, music (iTunes), YouTube, recipes (TheMealDB),
+ * images (Wikimedia), and flash_emmc static reference facts.
  * Returns 1 on match with outputs filled, 0 otherwise. */
 int tool_is_release_date_fast_path(const char *query, int today_y);
+int tool_try_fast_path_ex(const char *prompt, BiscuitFastPathResult *out);
 int tool_try_fast_path(
     const char *prompt,
     char *out_tool_name,

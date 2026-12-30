@@ -74,7 +74,10 @@ typedef struct {
     uint32_t      kv_cap;
     uint32_t      prefix_cap;
     int           prefix_snap_on_disk;
+    int           prefix_snap_direct;
     int           prefix_snap_fd;
+    uint8_t      *prefix_snap_bounce;
+    size_t        prefix_snap_bounce_cap;
     char          prefix_snap_path[512];
 
     /* BSCT v3 Qwen3.5 Gated DeltaNet live state (FP32 or FP16) + FP16 prefix snapshot */
@@ -140,7 +143,7 @@ typedef struct {
     float        *dn_replay_decay[BSCT_MAX_LAYERS];
     float        *dn_replay_beta[BSCT_MAX_LAYERS];
 
-    /* Batched prefill scratch (B up to BISCUIT_PREFILL_BATCH=8, ~0.36 MiB total) */
+    /* Batched prefill scratch (B up to BISCUIT_PREFILL_BATCH=32) */
     float  *xb;
     float  *hb;
     float  *qkv_gu_b;
@@ -216,7 +219,7 @@ int  engine_forward_token(
     uint64_t *out_instrs
 );
 
-/* Batched prefill forward pass starting at e->cur_pos (processes chunks of up to B=8). */
+/* Batched prefill forward pass starting at e->cur_pos (processes chunks of up to B=32). */
 int  engine_forward_tokens(biscuit_engine_t *e, const int *tokens, int n_tokens, int compute_last_logits);
 
 /* Prefill a sequence of tokens starting at e->cur_pos. */

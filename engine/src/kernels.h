@@ -16,7 +16,8 @@
 
 #define Q4_TILE_B 288
 #define I2_TILE_B 544
-#define BISCUIT_PREFILL_BATCH 8
+#define BISCUIT_PREFILL_BATCH 32
+#define BISCUIT_DELTA_CHUNK 8
 #define BISCUIT_TMAC_B 4
 #define BISCUIT_SPEC_MAX_B 4
 
@@ -159,6 +160,7 @@ int biscuit_pin_cpu(int cpu);
 #define POOL_JOB_DELTA_STEP    4
 #define POOL_JOB_DELTA_CHUNK   5
 #define POOL_JOB_GEMM_Q4_TBL_S8 6
+#define POOL_JOB_CONV1D_BATCH  7
 
 struct biscuit_pool;
 typedef struct {
@@ -233,6 +235,15 @@ typedef struct biscuit_pool {
     int          dn_k_stride;
     int          dn_v_stride;
     int          dn_batch;
+
+    /* Parallel causal conv1d batch job descriptor */
+    float       *conv_out;
+    const float *conv_in;
+    float       *conv_state;
+    const float *conv_w;
+    int          conv_dim;
+    int          conv_k;
+    int          conv_batch;
 } biscuit_pool_t;
 
 int  pool_init(biscuit_pool_t *p, int num_threads);
@@ -332,6 +343,16 @@ void pool_dispatch_delta_chunk(
     int nv_heads,
     int k_dim,
     int v_dim,
+    int B
+);
+void pool_dispatch_conv1d_batch(
+    biscuit_pool_t *p,
+    float *out_b,
+    const float *in_b,
+    float *conv_state,
+    const float *weight,
+    int conv_dim,
+    int conv_k,
     int B
 );
 

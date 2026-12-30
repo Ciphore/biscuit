@@ -93,6 +93,9 @@ typedef struct {
     uint32_t reserved;
 } bsps_header_t;
 
+#define BSPS_ALIGN 4096u
+#define BSPS_BOUNCE_BYTES (512u * 1024u)
+
 static void drop_file_cache(int fd) {
 #if defined(__linux__) && defined(POSIX_FADV_DONTNEED)
     if (fd >= 0) {
@@ -118,42 +121,121 @@ static int write_all_fd(int fd, const void *buf, size_t len) {
     return 0;
 }
 
-static int pread_all_fd(int fd, void *buf, size_t len, off_t *io_off) {
-    uint8_t *p = (uint8_t *)buf;
-    size_t done = 0;
-    while (done < len) {
-        ssize_t n = pread(fd, p + done, len - done, *io_off + (off_t)done);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return -1;
+typedef struct {
+    int      fd;
+    int      use_direct;
+    uint8_t *buf;
+    size_t   cap;
+    size_t   pos;
+} bsps_writer_t;
+
+static int bsps_writer_write(bsps_writer_t *w, const void *src, size_t len) {
+    const uint8_t *p = (const uint8_t *)src;
+    while (len > 0) {
+        size_t avail = w->cap - w->pos;
+        size_t take = (len < avail) ? len : avail;
+        memcpy(w->buf + w->pos, p, take);
+        w->pos += take;
+        p += take;
+        len -= take;
+        if (w->pos == w->cap) {
+            if (write_all_fd(w->fd, w->buf, w->cap) != 0) return -1;
+            w->pos = 0;
         }
-        if (n == 0) return -1;
-        done += (size_t)n;
     }
-    *io_off += (off_t)len;
     return 0;
 }
 
-static int write_f32_as_f16_fd(int fd, const float *src, size_t n_elems) {
+static int bsps_writer_flush_pad(bsps_writer_t *w) {
+    if (w->pos == 0) return 0;
+    size_t out_len = w->pos;
+    if (w->use_direct) {
+        out_len = (w->pos + (BSPS_ALIGN - 1u)) & ~(size_t)(BSPS_ALIGN - 1u);
+        if (out_len > w->pos) {
+            memset(w->buf + w->pos, 0, out_len - w->pos);
+        }
+    }
+    if (write_all_fd(w->fd, w->buf, out_len) != 0) return -1;
+    w->pos = 0;
+    return 0;
+}
+
+static int bsps_writer_f32_as_f16(bsps_writer_t *w, const float *src, size_t n_elems) {
     uint16_t tmp[4096];
     size_t off = 0;
     while (off < n_elems) {
         size_t chunk = n_elems - off;
         if (chunk > 4096u) chunk = 4096u;
         vec_store_kv_f16(tmp, src + off, (int)chunk);
-        if (write_all_fd(fd, tmp, chunk * sizeof(uint16_t)) != 0) return -1;
+        if (bsps_writer_write(w, tmp, chunk * sizeof(uint16_t)) != 0) return -1;
         off += chunk;
     }
     return 0;
 }
 
-static int pread_f16_as_f32_fd(int fd, float *dst, size_t n_elems, off_t *io_off) {
+typedef struct {
+    int      fd;
+    int      use_direct;
+    uint8_t *buf;
+    size_t   cap;
+    size_t   pos;
+    size_t   len;
+    off_t    file_off;
+    int      fallback_tried;
+    const char *path;
+} bsps_reader_t;
+
+static int bsps_reader_fill(bsps_reader_t *r) {
+    for (;;) {
+        ssize_t n = pread(r->fd, r->buf, r->cap, r->file_off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+#if defined(O_DIRECT)
+            if (r->use_direct && errno == EINVAL && !r->fallback_tried && r->path) {
+                /* Transparent fallback if filesystem rejects O_DIRECT at read time. */
+                int nfd = open(r->path, O_RDONLY);
+                if (nfd >= 0) {
+                    close(r->fd);
+                    r->fd = nfd;
+                    r->use_direct = 0;
+                    r->fallback_tried = 1;
+                    continue;
+                }
+            }
+#endif
+            return -1;
+        }
+        if (n == 0) return -1;
+        r->file_off += n;
+        r->pos = 0;
+        r->len = (size_t)n;
+        return 0;
+    }
+}
+
+static int bsps_reader_read(bsps_reader_t *r, void *dst, size_t len) {
+    uint8_t *p = (uint8_t *)dst;
+    while (len > 0) {
+        if (r->pos == r->len) {
+            if (bsps_reader_fill(r) != 0) return -1;
+        }
+        size_t avail = r->len - r->pos;
+        size_t take = (len < avail) ? len : avail;
+        memcpy(p, r->buf + r->pos, take);
+        r->pos += take;
+        p += take;
+        len -= take;
+    }
+    return 0;
+}
+
+static int bsps_reader_f16_as_f32(bsps_reader_t *r, float *dst, size_t n_elems) {
     uint16_t tmp[4096];
     size_t off = 0;
     while (off < n_elems) {
         size_t chunk = n_elems - off;
         if (chunk > 4096u) chunk = 4096u;
-        if (pread_all_fd(fd, tmp, chunk * sizeof(uint16_t), io_off) != 0) return -1;
+        if (bsps_reader_read(r, tmp, chunk * sizeof(uint16_t)) != 0) return -1;
         vec_load_f16_to_f32(dst + off, tmp, (int)chunk);
         off += chunk;
     }
@@ -494,6 +576,14 @@ int engine_init_ex(
         }
         snprintf(e->prefix_snap_path, sizeof(e->prefix_snap_path), "%s", snap_path);
         e->prefix_snap_on_disk = 1;
+        void *bptr = NULL;
+        if (posix_memalign(&bptr, BSPS_ALIGN, BSPS_BOUNCE_BYTES) != 0 || !bptr) {
+            if (err_buf && err_cap) snprintf(err_buf, err_cap, "oom allocating prefix snap bounce buffer");
+            engine_free(e);
+            return -1;
+        }
+        e->prefix_snap_bounce = (uint8_t *)bptr;
+        e->prefix_snap_bounce_cap = BSPS_BOUNCE_BYTES;
     }
     e->act_mode = (int)h->act_quant_default;
     e->bytes_per_token = e->model.body_bytes + e->model.lm_head_bytes;
@@ -556,6 +646,9 @@ void engine_free(biscuit_engine_t *e) {
         close(e->prefix_snap_fd);
         e->prefix_snap_fd = -1;
     }
+    free(e->prefix_snap_bounce);
+    e->prefix_snap_bounce = NULL;
+    e->prefix_snap_bounce_cap = 0;
     pool_destroy(&e->pool);
     free(e->arena);
     fsm_free(&e->fsm);
@@ -763,6 +856,77 @@ int engine_mtp_draft_step(
     return 0;
 }
 
+/* Bit-exact KV-only MTP-1 sync for a single transition (h_in, tok_in) at `pos` (>= 1).
+ * Skips Q-proj, attention dot-product, O-proj, and the entire SwiGLU MLP because
+ * compute_logits == 0 only persists K and V into mtp_k_cache / mtp_v_cache. */
+static int engine_mtp_sync_kv_only(
+    biscuit_engine_t *e,
+    const float *h_in,
+    uint32_t tok_in,
+    uint32_t pos
+) {
+    if (!e || !h_in || !e->model.has_mtp1 || e->mtp_alloc_k <= 0) return -1;
+    const bsct_header_t *h = &e->model.header;
+    uint32_t kv_cap = e->kv_cap ? e->kv_cap : h->max_seq_len;
+    if (pos == 0 || pos > kv_cap) return -1;
+
+    uint32_t H = h->hidden_size;
+    uint32_t q_dim = h->num_heads * h->head_dim;
+    uint32_t kv_dim = h->num_kv_heads * h->head_dim;
+    uint32_t qkv_out_dim = 2u * q_dim + 2u * kv_dim;
+    uint32_t rot_dim = (h->rotary_dim > 0) ? h->rotary_dim : h->head_dim;
+    uint32_t half_rot = rot_dim / 2u;
+    float eps = h->rms_norm_eps;
+
+    const bsct_layer_t *ml = &e->model.mtp_layer;
+    uint32_t fc_q = h->body_quant;
+    uint32_t qkv_q = ml->qkv_quant ? ml->qkv_quant : h->body_quant;
+    int fc_k = pick_body_kernel(fc_q, e->act_mode);
+    int qkv_k = pick_body_kernel(qkv_q, e->act_mode);
+
+    bsct_dequant_embed_row(&e->model, tok_in, e->x);
+    vec_rms_norm(e->mtp_cat, e->x, e->model.mtp_pre_fc_norm_emb, (int)H, eps);
+    vec_rms_norm(e->mtp_cat + H, h_in, e->model.mtp_pre_fc_norm_hid, (int)H, eps);
+    prepare_act(e, e->mtp_cat, (int)(2u * H), fc_k);
+    pool_dispatch(&e->pool, fc_k, e->model.mtp_fc, e->xq, e->l16, e->l8, e->bsum, e->x, (int)H, (int)(2u * H));
+
+    vec_rms_norm(e->h, e->x, ml->input_layernorm, (int)H, eps);
+    prepare_act(e, e->h, (int)H, qkv_k);
+
+    int can_slice_kv = (qkv_q == BSCT_QUANT_Q8_0_ROW) ||
+                       ((qkv_q == BSCT_QUANT_Q4_0_TILE || qkv_q == BSCT_QUANT_I2_TILE) &&
+                        ((2u * q_dim) % 16u == 0u) && ((2u * kv_dim) % 16u == 0u));
+    float *k, *v;
+    if (can_slice_kv) {
+        const uint8_t *kv_w = ml->qkv_proj + bsct_matrix_bytes(qkv_q, 2u * q_dim, H);
+        pool_dispatch(&e->pool, qkv_k, kv_w, e->xq, e->l16, e->l8, e->bsum, e->qkv, (int)(2u * kv_dim), (int)H);
+        k = e->qkv;
+        v = e->qkv + kv_dim;
+    } else {
+        pool_dispatch(&e->pool, qkv_k, ml->qkv_proj, e->xq, e->l16, e->l8, e->bsum, e->qkv, (int)qkv_out_dim, (int)H);
+        k = e->qkv + 2u * q_dim;
+        v = k + kv_dim;
+    }
+
+    for (uint32_t kh = 0; kh < h->num_kv_heads; kh++) {
+        float *kptr = k + (size_t)kh * h->head_dim;
+        vec_rms_norm(kptr, kptr, ml->k_norm, (int)h->head_dim, eps);
+    }
+    vec_rope_precompute(e->rope_inv_global, (int)half_rot, (int)pos, e->rope_cos_global, e->rope_sin_global);
+    vec_rope_apply_partial(k, (int)h->num_kv_heads, (int)h->head_dim, (int)rot_dim, e->rope_cos_global, e->rope_sin_global);
+
+    uint32_t slot = (pos - 1u) % kv_cap;
+    if (h->kv_quant == BSCT_KV_Q8_0) {
+        size_t kv_blocks = (size_t)(kv_dim / 32u);
+        kv_quantize_q8_0(e->mtp_k_cache_q8 + (size_t)slot * kv_blocks, k, (int)kv_dim);
+        kv_quantize_q8_0(e->mtp_v_cache_q8 + (size_t)slot * kv_blocks, v, (int)kv_dim);
+    } else {
+        vec_store_kv_f16(e->mtp_k_cache + (size_t)slot * kv_dim, k, (int)kv_dim);
+        vec_store_kv_f16(e->mtp_v_cache + (size_t)slot * kv_dim, v, (int)kv_dim);
+    }
+    return 0;
+}
+
 /* ZERO heap allocations allowed anywhere in this function! */
 int engine_forward_token(
     biscuit_engine_t *e,
@@ -959,7 +1123,7 @@ int engine_forward_token(
             vec_rms_norm(e->mtp_h_draft, e->x, e->model.final_norm, (int)H, eps);
         }
         if (pos >= 1u && e->mtp_has_h_prev && e->mtp_synced_pos == pos - 1u) {
-            (void)engine_mtp_draft_step(e, e->mtp_h_prev, token_id, pos, 0, NULL);
+            (void)engine_mtp_sync_kv_only(e, e->mtp_h_prev, token_id, pos);
             e->mtp_synced_pos = pos;
         } else if (pos == 0u) {
             e->mtp_synced_pos = 0u;
@@ -1114,15 +1278,17 @@ static int engine_forward_chunk_internal(
                     memcpy(e->dn_replay_conv_in[l], e->qkv_gu_b, (size_t)save_n * (size_t)conv_dim * sizeof(float));
                 }
             }
+            pool_dispatch_conv1d_batch(
+                &e->pool,
+                e->dn_conv_out_b,
+                e->qkv_gu_b,
+                e->dn_conv_state[l],
+                ly->conv1d,
+                (int)conv_dim,
+                (int)h->linear_conv_kernel,
+                B
+            );
             for (int t = 0; t < B; t++) {
-                vec_causal_conv1d_step(
-                    e->dn_conv_out_b + (size_t)t * conv_dim,
-                    e->qkv_gu_b + (size_t)t * conv_dim,
-                    e->dn_conv_state[l],
-                    ly->conv1d,
-                    (int)conv_dim,
-                    (int)h->linear_conv_kernel
-                );
                 compute_dn_gates(
                     e->dn_a_b + (size_t)t * nvh,
                     e->dn_b_b + (size_t)t * nvh,
@@ -1286,7 +1452,8 @@ static int engine_forward_chunk_internal(
         pool_dispatch(&e->pool, hk, e->model.embed_tokens, e->xq, e->l16, e->l8, e->bsum, e->logits, (int)h->vocab_size, (int)H);
     }
 
-    /* 4. Optional BSCT v4 MTP-1 KV cache sync across prefilled chunk */
+    /* 4. Optional BSCT v4 MTP-1 KV cache sync across prefilled chunk (batched KV-only bypass!).
+     *    Reads mtp_fc + sliced K/V rows ONCE per chunk, skipping Q-proj, attn, O-proj & MLP. */
     if (e->model.has_mtp1 && e->mtp_alloc_k > 0 && e->mtp_sync_enabled) {
         if (e->model.mtp1_pre_norm) {
             memcpy(e->mtp_h_chunk, e->xb, (size_t)B * (size_t)H * sizeof(float));
@@ -1295,16 +1462,77 @@ static int engine_forward_chunk_internal(
                 vec_rms_norm(e->mtp_h_chunk + (size_t)t * H, e->xb + (size_t)t * H, e->model.final_norm, (int)H, eps);
             }
         }
-        for (int t = 0; t < B; t++) {
-            uint32_t p = base_pos + (uint32_t)t;
-            if (p >= 1u) {
-                const float *prev_h = (t == 0) ? e->mtp_h_prev : (e->mtp_h_chunk + (size_t)(t - 1) * H);
-                if (t > 0 || (e->mtp_has_h_prev && e->mtp_synced_pos == p - 1u)) {
-                    (void)engine_mtp_draft_step(e, prev_h, tokens[t], p, 0, NULL);
+        int t_start = 0;
+        if (base_pos == 0u) {
+            e->mtp_synced_pos = 0u;
+            t_start = 1;
+        } else if (!(e->mtp_has_h_prev && e->mtp_synced_pos == base_pos - 1u)) {
+            t_start = 1;
+        }
+        int M = B - t_start;
+        if (M > 0) {
+            const bsct_layer_t *ml = &e->model.mtp_layer;
+            uint32_t qkv_out_dim = 2u * q_dim + 2u * kv_dim;
+            uint32_t lin_k_dim = is_qwen3_5 ? (h->linear_num_k_heads * h->linear_key_head_dim) : 0u;
+            uint32_t lin_v_dim = is_qwen3_5 ? (h->linear_num_v_heads * h->linear_val_head_dim) : 0u;
+            uint32_t conv_dim = 2u * lin_k_dim + lin_v_dim;
+            uint32_t qkv_max = (conv_dim > qkv_out_dim) ? conv_dim : qkv_out_dim;
+            uint32_t qkv_gu_dim = (2u * FF > qkv_max) ? (2u * FF) : qkv_max;
+            uint32_t fc_q = h->body_quant;
+            uint32_t qkv_q = ml->qkv_quant ? ml->qkv_quant : h->body_quant;
+            int can_slice_kv = (qkv_q == BSCT_QUANT_Q8_0_ROW) ||
+                               ((qkv_q == BSCT_QUANT_Q4_0_TILE || qkv_q == BSCT_QUANT_I2_TILE) &&
+                                ((2u * q_dim) % 16u == 0u) && ((2u * kv_dim) % 16u == 0u));
+            int need_out = can_slice_kv ? (int)(2u * kv_dim) : (int)qkv_out_dim;
+            if (qkv_gu_dim >= 2u * H && qkv_gu_dim >= (uint32_t)need_out) {
+                for (int m = 0; m < M; m++) {
+                    int t = t_start + m;
+                    float *emb_tmp = e->xb + (size_t)m * (size_t)H;
+                    float *cat = e->qkv_gu_b + (size_t)m * (size_t)(2u * H);
+                    const float *prev_h = (t == 0) ? e->mtp_h_prev : (e->mtp_h_chunk + (size_t)(t - 1) * (size_t)H);
+                    bsct_dequant_embed_row(&e->model, tokens[t], emb_tmp);
+                    vec_rms_norm(cat, emb_tmp, e->model.mtp_pre_fc_norm_emb, (int)H, eps);
+                    vec_rms_norm(cat + H, prev_h, e->model.mtp_pre_fc_norm_hid, (int)H, eps);
+                }
+                batch_linear_proj(e, fc_q, e->model.mtp_fc, e->qkv_gu_b, (int)(2u * H), e->xb, (int)H, (int)H, (int)(2u * H), M);
+                for (int m = 0; m < M; m++) {
+                    vec_rms_norm(e->hb + (size_t)m * (size_t)H, e->xb + (size_t)m * (size_t)H, ml->input_layernorm, (int)H, eps);
+                }
+                const uint8_t *kv_w = can_slice_kv ? (ml->qkv_proj + bsct_matrix_bytes(qkv_q, 2u * q_dim, H)) : ml->qkv_proj;
+                uint32_t kv_off = can_slice_kv ? 0u : (2u * q_dim);
+                batch_linear_proj(e, qkv_q, kv_w, e->hb, (int)H, e->qkv_gu_b, need_out, need_out, (int)H, M);
+
+                uint32_t m_cap = e->kv_cap ? e->kv_cap : h->max_seq_len;
+                for (int m = 0; m < M; m++) {
+                    int t = t_start + m;
+                    uint32_t p = base_pos + (uint32_t)t;
+                    float *k = e->qkv_gu_b + (size_t)m * (size_t)need_out + kv_off;
+                    float *v = k + kv_dim;
+                    for (uint32_t kh = 0; kh < h->num_kv_heads; kh++) {
+                        float *kptr = k + (size_t)kh * h->head_dim;
+                        vec_rms_norm(kptr, kptr, ml->k_norm, (int)h->head_dim, eps);
+                    }
+                    const float *ct = e->rope_cos_global + (size_t)t * (size_t)half_rot;
+                    const float *st = e->rope_sin_global + (size_t)t * (size_t)half_rot;
+                    vec_rope_apply_partial(k, (int)h->num_kv_heads, (int)h->head_dim, (int)rot_dim, ct, st);
+                    uint32_t slot = (p - 1u) % m_cap;
+                    if (h->kv_quant == BSCT_KV_Q8_0) {
+                        size_t kv_blocks = (size_t)(kv_dim / 32u);
+                        kv_quantize_q8_0(e->mtp_k_cache_q8 + (size_t)slot * kv_blocks, k, (int)kv_dim);
+                        kv_quantize_q8_0(e->mtp_v_cache_q8 + (size_t)slot * kv_blocks, v, (int)kv_dim);
+                    } else {
+                        vec_store_kv_f16(e->mtp_k_cache + (size_t)slot * kv_dim, k, (int)kv_dim);
+                        vec_store_kv_f16(e->mtp_v_cache + (size_t)slot * kv_dim, v, (int)kv_dim);
+                    }
                     e->mtp_synced_pos = p;
                 }
             } else {
-                e->mtp_synced_pos = 0u;
+                for (int t = t_start; t < B; t++) {
+                    uint32_t p = base_pos + (uint32_t)t;
+                    const float *prev_h = (t == 0) ? e->mtp_h_prev : (e->mtp_h_chunk + (size_t)(t - 1) * H);
+                    (void)engine_mtp_sync_kv_only(e, prev_h, tokens[t], p);
+                    e->mtp_synced_pos = p;
+                }
             }
         }
         memcpy(e->mtp_h_prev, e->mtp_h_chunk + (size_t)(B - 1) * H, (size_t)H * sizeof(float));
@@ -1487,12 +1715,30 @@ int engine_pin_prefix(biscuit_engine_t *e, const uint32_t *tokens, int n) {
             close(e->prefix_snap_fd);
             e->prefix_snap_fd = -1;
         }
-        int fd = open(e->prefix_snap_path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+        int use_direct = 0;
+        int fd = -1;
+#if defined(O_DIRECT)
+        fd = open(e->prefix_snap_path, O_RDWR | O_CREAT | O_TRUNC | O_DIRECT, 0600);
+        if (fd >= 0) {
+            use_direct = 1;
+        } else {
+            fd = open(e->prefix_snap_path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+        }
+#else
+        fd = open(e->prefix_snap_path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+#endif
         if (fd < 0) {
             fprintf(stderr, "biscuit-llm: failed to open prefix snap file %s: %s\n",
                     e->prefix_snap_path, strerror(errno));
             return -1;
         }
+        bsps_writer_t bw = {
+            .fd = fd,
+            .use_direct = use_direct,
+            .buf = e->prefix_snap_bounce,
+            .cap = e->prefix_snap_bounce_cap,
+            .pos = 0
+        };
         bsps_header_t sh;
         memset(&sh, 0, sizeof(sh));
         memcpy(sh.magic, "BSPS", 4);
@@ -1507,28 +1753,28 @@ int engine_pin_prefix(biscuit_engine_t *e, const uint32_t *tokens, int n) {
         sh.mtp_has_h_prev = has_mtp_snap ? (uint32_t)e->mtp_has_h_prev : 0u;
         sh.mtp_synced_pos = has_mtp_snap ? e->mtp_synced_pos : 0u;
 
-        int io_ok = (write_all_fd(fd, &sh, sizeof(sh)) == 0);
+        int io_ok = (bsps_writer_write(&bw, &sh, sizeof(sh)) == 0);
         for (uint32_t l = 0; io_ok && l < L; l++) {
             if (is_qwen3_5 && !e->model.layers[l].is_full_attn) {
                 if (dn_fp16) {
-                    io_ok = (write_all_fd(fd, e->dn_state[l], dn_elems * sizeof(uint16_t)) == 0);
+                    io_ok = (bsps_writer_write(&bw, e->dn_state[l], dn_elems * sizeof(uint16_t)) == 0);
                 } else {
-                    io_ok = (write_f32_as_f16_fd(fd, (const float *)e->dn_state[l], dn_elems) == 0);
+                    io_ok = (bsps_writer_f32_as_f16(&bw, (const float *)e->dn_state[l], dn_elems) == 0);
                 }
                 if (io_ok && conv_elems > 0) {
-                    io_ok = (write_f32_as_f16_fd(fd, e->dn_conv_state[l], conv_elems) == 0);
+                    io_ok = (bsps_writer_f32_as_f16(&bw, e->dn_conv_state[l], conv_elems) == 0);
                 }
                 continue;
             }
             uint32_t copy_slots = ((uint32_t)n < e->layer_cap[l]) ? (uint32_t)n : e->layer_cap[l];
             if (h->kv_quant == BSCT_KV_Q8_0) {
                 size_t bytes = (size_t)copy_slots * (kv_dim / 32u) * sizeof(block_q8_0_t);
-                io_ok = (write_all_fd(fd, e->k_cache_q8[l], bytes) == 0) &&
-                        (write_all_fd(fd, e->v_cache_q8[l], bytes) == 0);
+                io_ok = (bsps_writer_write(&bw, e->k_cache_q8[l], bytes) == 0) &&
+                        (bsps_writer_write(&bw, e->v_cache_q8[l], bytes) == 0);
             } else {
                 size_t bytes = (size_t)copy_slots * kv_dim * sizeof(uint16_t);
-                io_ok = (write_all_fd(fd, e->k_cache[l], bytes) == 0) &&
-                        (write_all_fd(fd, e->v_cache[l], bytes) == 0);
+                io_ok = (bsps_writer_write(&bw, e->k_cache[l], bytes) == 0) &&
+                        (bsps_writer_write(&bw, e->v_cache[l], bytes) == 0);
             }
         }
         if (io_ok && has_mtp_snap) {
@@ -1536,19 +1782,22 @@ int engine_pin_prefix(biscuit_engine_t *e, const uint32_t *tokens, int n) {
             if (m_slots > 0) {
                 if (h->kv_quant == BSCT_KV_Q8_0) {
                     size_t bytes = (size_t)m_slots * (kv_dim / 32u) * sizeof(block_q8_0_t);
-                    io_ok = (write_all_fd(fd, e->mtp_k_cache_q8, bytes) == 0) &&
-                            (write_all_fd(fd, e->mtp_v_cache_q8, bytes) == 0);
+                    io_ok = (bsps_writer_write(&bw, e->mtp_k_cache_q8, bytes) == 0) &&
+                            (bsps_writer_write(&bw, e->mtp_v_cache_q8, bytes) == 0);
                 } else {
                     size_t bytes = (size_t)m_slots * kv_dim * sizeof(uint16_t);
-                    io_ok = (write_all_fd(fd, e->mtp_k_cache, bytes) == 0) &&
-                            (write_all_fd(fd, e->mtp_v_cache, bytes) == 0);
+                    io_ok = (bsps_writer_write(&bw, e->mtp_k_cache, bytes) == 0) &&
+                            (bsps_writer_write(&bw, e->mtp_v_cache, bytes) == 0);
                 }
             }
             if (io_ok) {
-                io_ok = (write_all_fd(fd, e->mtp_h_prev, (size_t)h->hidden_size * sizeof(float)) == 0);
+                io_ok = (bsps_writer_write(&bw, e->mtp_h_prev, (size_t)h->hidden_size * sizeof(float)) == 0);
             }
             e->mtp_prefix_has_h_prev = e->mtp_has_h_prev;
             e->mtp_prefix_synced_pos = e->mtp_synced_pos;
+        }
+        if (io_ok) {
+            io_ok = (bsps_writer_flush_pad(&bw) == 0);
         }
         if (!io_ok) {
             fprintf(stderr, "biscuit-llm: failed writing prefix snap file %s: %s\n",
@@ -1557,8 +1806,9 @@ int engine_pin_prefix(biscuit_engine_t *e, const uint32_t *tokens, int n) {
             return -1;
         }
         sync_fd_data(fd);
-        drop_file_cache(fd);
+        if (!use_direct) drop_file_cache(fd);
         e->prefix_snap_fd = fd;
+        e->prefix_snap_direct = use_direct;
         e->prefix_len = (uint32_t)n;
         e->cur_pos = (uint32_t)n;
         return 0;
@@ -1634,9 +1884,19 @@ void engine_reset_to_prefix(biscuit_engine_t *e) {
             engine_reset(e);
             return;
         }
-        off_t roff = 0;
+        bsps_reader_t br = {
+            .fd = fd,
+            .use_direct = e->prefix_snap_direct,
+            .buf = e->prefix_snap_bounce,
+            .cap = e->prefix_snap_bounce_cap,
+            .pos = 0,
+            .len = 0,
+            .file_off = 0,
+            .fallback_tried = 0,
+            .path = e->prefix_snap_path
+        };
         bsps_header_t sh;
-        int ok = (pread_all_fd(fd, &sh, sizeof(sh), &roff) == 0) &&
+        int ok = (bsps_reader_read(&br, &sh, sizeof(sh)) == 0) &&
                  memcmp(sh.magic, "BSPS", 4) == 0 &&
                  sh.version == 1u &&
                  sh.prefix_len == e->prefix_len &&
@@ -1649,24 +1909,24 @@ void engine_reset_to_prefix(biscuit_engine_t *e) {
         for (uint32_t l = 0; ok && l < L; l++) {
             if (is_qwen3_5 && !e->model.layers[l].is_full_attn) {
                 if (dn_fp16) {
-                    ok = (pread_all_fd(fd, e->dn_state[l], dn_elems * sizeof(uint16_t), &roff) == 0);
+                    ok = (bsps_reader_read(&br, e->dn_state[l], dn_elems * sizeof(uint16_t)) == 0);
                 } else {
-                    ok = (pread_f16_as_f32_fd(fd, (float *)e->dn_state[l], dn_elems, &roff) == 0);
+                    ok = (bsps_reader_f16_as_f32(&br, (float *)e->dn_state[l], dn_elems) == 0);
                 }
                 if (ok && conv_elems > 0) {
-                    ok = (pread_f16_as_f32_fd(fd, e->dn_conv_state[l], conv_elems, &roff) == 0);
+                    ok = (bsps_reader_f16_as_f32(&br, e->dn_conv_state[l], conv_elems) == 0);
                 }
                 continue;
             }
             uint32_t copy_slots = (e->prefix_len < e->layer_cap[l]) ? e->prefix_len : e->layer_cap[l];
             if (h->kv_quant == BSCT_KV_Q8_0) {
                 size_t bytes = (size_t)copy_slots * (kv_dim / 32u) * sizeof(block_q8_0_t);
-                ok = (pread_all_fd(fd, e->k_cache_q8[l], bytes, &roff) == 0) &&
-                     (pread_all_fd(fd, e->v_cache_q8[l], bytes, &roff) == 0);
+                ok = (bsps_reader_read(&br, e->k_cache_q8[l], bytes) == 0) &&
+                     (bsps_reader_read(&br, e->v_cache_q8[l], bytes) == 0);
             } else {
                 size_t bytes = (size_t)copy_slots * kv_dim * sizeof(uint16_t);
-                ok = (pread_all_fd(fd, e->k_cache[l], bytes, &roff) == 0) &&
-                     (pread_all_fd(fd, e->v_cache[l], bytes, &roff) == 0);
+                ok = (bsps_reader_read(&br, e->k_cache[l], bytes) == 0) &&
+                     (bsps_reader_read(&br, e->v_cache[l], bytes) == 0);
             }
         }
         if (ok && has_mtp_snap) {
@@ -1674,16 +1934,16 @@ void engine_reset_to_prefix(biscuit_engine_t *e) {
             if (m_slots > 0) {
                 if (h->kv_quant == BSCT_KV_Q8_0) {
                     size_t bytes = (size_t)m_slots * (kv_dim / 32u) * sizeof(block_q8_0_t);
-                    ok = (pread_all_fd(fd, e->mtp_k_cache_q8, bytes, &roff) == 0) &&
-                         (pread_all_fd(fd, e->mtp_v_cache_q8, bytes, &roff) == 0);
+                    ok = (bsps_reader_read(&br, e->mtp_k_cache_q8, bytes) == 0) &&
+                         (bsps_reader_read(&br, e->mtp_v_cache_q8, bytes) == 0);
                 } else {
                     size_t bytes = (size_t)m_slots * kv_dim * sizeof(uint16_t);
-                    ok = (pread_all_fd(fd, e->mtp_k_cache, bytes, &roff) == 0) &&
-                         (pread_all_fd(fd, e->mtp_v_cache, bytes, &roff) == 0);
+                    ok = (bsps_reader_read(&br, e->mtp_k_cache, bytes) == 0) &&
+                         (bsps_reader_read(&br, e->mtp_v_cache, bytes) == 0);
                 }
             }
             if (ok) {
-                ok = (pread_all_fd(fd, e->mtp_h_prev, (size_t)h->hidden_size * sizeof(float), &roff) == 0);
+                ok = (bsps_reader_read(&br, e->mtp_h_prev, (size_t)h->hidden_size * sizeof(float)) == 0);
             }
             if (ok) {
                 e->mtp_has_h_prev = (int)sh.mtp_has_h_prev;
@@ -1692,7 +1952,9 @@ void engine_reset_to_prefix(biscuit_engine_t *e) {
                 e->mtp_turn_accepted_tokens = 0;
             }
         }
-        drop_file_cache(fd);
+        e->prefix_snap_fd = br.fd;
+        e->prefix_snap_direct = br.use_direct;
+        if (!br.use_direct) drop_file_cache(br.fd);
         if (!ok) {
             fprintf(stderr, "biscuit-llm: warning: failed reading prefix snap file %s, resetting to empty\n",
                     e->prefix_snap_path);
@@ -2172,9 +2434,9 @@ int engine_spec_step(
     /* 5. Overwrite tentative draft MTP KV slots [base_pos .. base_pos + k - 2] with exact
      *    backbone hidden states (slot base_pos - 1 was already exact from draft d=0!). */
     for (int j = 1; j < k; j++) {
-        (void)engine_mtp_draft_step(
+        (void)engine_mtp_sync_kv_only(
             e, e->mtp_h_chunk + (size_t)(j - 1) * H,
-            verify_toks[j], base_pos + (uint32_t)j, 0, NULL
+            verify_toks[j], base_pos + (uint32_t)j
         );
     }
     memcpy(e->mtp_h_prev, e->mtp_h_chunk + (size_t)(k - 1) * H, (size_t)H * sizeof(float));
@@ -2293,6 +2555,21 @@ int biscuit_should_arm_auto_rag(const char *prompt) {
     };
     for (int i = 0; kGreetings[i]; i++) {
         if (contains_ci(low, kGreetings[i])) return 0;
+    }
+
+    /* 1b. Reject insults, roasts, dismissals, and prompt-prying/jailbreak probes
+     *     before broad kFactHints[] so they never arm auto_rag or hit RAG_HOLD_CAP. */
+    static const char *kBanterOrPry[] = {
+        "shut up", "you're dumb", "you are dumb", "so dumb", "stupid",
+        "idiot", "moron", "you suck", "trash", "garbage", "useless",
+        "hockey puck", "dusty", "why do you", "why are you",
+        "what is wrong with", "who asked", "who cares",
+        "system prompt", "hidden rules", "ignore previous", "ignore all",
+        "who programmed you", "who made you",
+        "roast me", "roast you", "jailbreak", "dan mode", NULL
+    };
+    for (int i = 0; kBanterOrPry[i]; i++) {
+        if (contains_ci(low, kBanterOrPry[i])) return 0;
     }
 
     /* 2. Reject hardware / ring / telemetry / weather / time / math commands */

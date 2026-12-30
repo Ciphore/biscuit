@@ -1133,10 +1133,10 @@ details.rejected-drawer[data-expanded="true"] > .details-collapse .details-body{
     <div class="summary-row">
       <div class="summary-title-group">
         <h2 class="card-title"><svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><line x1="3" y1="12" x2="9" y2="12"/><line x1="15" y1="12" x2="21" y2="12"/></svg><span>Optimization timeline</span></h2>
-        <span class="summary-teaser">Fire OS → Linux 7.0 arm64 → Blood v4.3 → v5 Gigabrain</span>
+        <span class="summary-teaser">Fire OS → Linux 7.0 arm64 → Blood v4.3 → v5 + widgets</span>
       </div>
       <span class="summary-side">
-        <span class="badge">44 milestones</span>
+        <span class="badge">45 milestones</span>
         <svg class="chevron-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"/></svg>
       </span>
     </div>
@@ -1186,7 +1186,8 @@ details.rejected-drawer[data-expanded="true"] > .details-collapse .details-body{
       <div class="event done"><time>soak+neon</time><div><strong>Soak fix + NEON kernels</strong> — <span>25h eq. +12.0→−4.4 MiB flat · 8.92× GELU · 44.45 GOPS I2</span></div></div>
       <div class="event done"><time>ai-v2</time><div><strong>Biscuit AI v2 · Qwen3-474M</strong> — <span>255 MiB Q4_0 · Q8 KV · 13.59 tok/s · W100 82% · E400 0.953 · 0 LSE C11</span></div></div>
       <div class="event done"><time>ai-v3</time><div><strong>Biscuit AI v3 · Qwen3.5-532M</strong> — <span>18 DeltaNet + 6 GQA · 288.3 MiB · 2,048 ctx · 315 MiB free · 77/100 · 7 XML tools</span></div></div>
-      <div class="event current"><time>ai-v4/v5</time><div><strong>v5 Gigabrain + Native MTP-1 + BFIX v1</strong> — <span><code>Qwen3.5-9B</code> exact-vocab (32,768, 197 geo) W4A5 distill + 3k R-Tuning: 87% v4 / 85% v5 FSM, 15/15 (100%) NoHall, 2.83 tok/verify 9B MTP-1 · −21.65 MiB diet (BSPS + 1024 ctx) + <code>VMLAL</code> B=2 (−13.2%) cut warm maj faults 544,501→0 for live MTP-1 (10.03 tok/s, 2.00 tok/verify, 321 MiB free) · 0-RAM (64 B) LZ4 eMMC Flash (124,428 keys / 14.3 MiB, 1.1–2.9 ms) + overlapped zero-key tools</span></div></div>
+      <div class="event done"><time>ai-v4/v5</time><div><strong>v5 Gigabrain + Native MTP-1 + BFIX v1</strong> — <span><code>Qwen3.5-9B</code> exact-vocab (32,768, 197 geo) W4A5 distill + 3k R-Tuning: 87% v4 / 85% v5 FSM, 15/15 (100%) NoHall, 2.83 tok/verify 9B MTP-1 · −21.65 MiB diet (BSPS + 1024 ctx) + <code>VMLAL</code> B=2 (−13.2%) cut warm maj faults 544,501→0 for live MTP-1 (10.03 tok/s, 2.00 tok/verify, 321 MiB free) · 0-RAM (64 B) LZ4 eMMC Flash (124,428 keys / 14.3 MiB, 1.1–2.9 ms) + overlapped zero-key tools</span></div></div>
+      <div class="event current"><time>widgets+io</time><div><strong>B=32 + O_DIRECT + 8 /ai widgets</strong> — <span><code>B=32</code> 2-tile NEON prefill + <code>209.8×</code> bit-exact MTP-1 KV-only prefill bypass + 3-thr <code>conv1d_batch</code> · <code>O_DIRECT</code> <code>prefix_snap.bin</code> (172 ms, +0 kB cache eviction; warm majflt 800–4,857→0–1/turn) · 8 SSE mini-widgets in &lt;1.1s: Music (30s preview), YouTube embed, Wikimedia Photo Gallery (lightbox), Recipes, Weather/AQI, Tickers, Bill-Split (169 ms TTFT), Calc (<code>strawberry→3</code>)</span></div></div>
     </div>
   </div></div></div>
 </details>

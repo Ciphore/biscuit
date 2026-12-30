@@ -31,6 +31,7 @@ __pycache__/
 *.pyc
 training/**/training_*_bundle.tar.gz
 training/v3/data/
+training/v5_1/data/
 *.bsct
 !training/tests_fixture_tiny.bsct
 server/dist/techo5-echo-site-rootfs.tar.gz
