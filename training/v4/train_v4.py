@@ -1,16 +1,16 @@
-"""Project Biscuit v4 — A100 5-Stage (+ S3b) W4A5 QAT, Anchored GRPO & Native MTP-1 Pipeline.
+"""Project Biscuit v4 — A100/H100 5-Stage (+ S3b) W4A5 QAT, Anchored GRPO & Native MTP-1 Pipeline.
 
 Stages (``--stage all|0|1|2|3|3b|4``):
-  0   Vocab surgery ``Qwen/Qwen3.5-0.8B`` (248,320 -> 32,768), RETAIN all 15 ``mtp.*``
-      tensors, empirically probe ``(hidden_source, concat_order)``, baseline eval_v3_100.
+  0   Vocab surgery ``Qwen/Qwen3.5-0.8B`` (248,320 -> 32,768) with geo/proper-noun rescue,
+      RETAIN all 15 ``mtp.*`` tensors, empirically probe ``(hidden_source, concat_order)``, baseline eval_v3_100.
   1   Full-param bf16 SFT + frozen pruned teacher KL (lambda=0.12) + MTP-1 aux loss (lambda=0.25).
-  2   True W4A5 KL self-distilled QAT (0.3 CE + 0.7 KL T=1.5 + 0.25 MTP-1):
+  2   True W4A5 KL self-distilled QAT (0.3 CE + 0.7 KL T=1.5 + 0.25 MTP-1, default 2 epochs):
         - Weights: exact group-32 Q4_0 STE (in_proj_a/b kept FP16, conv1d FP32)
         - Activations: exact group-32 symmetric A5 [-31, 31] STE matching ``quant_act_q5()``
       Evaluates BOTH A5 (q5) and A8 (q8) side-by-side on locked eval_v3_100!
-  3   Anchored Mixed-Domain Verifiable GRPO (1,600 balanced prompts: 30% GeneralQA/Code
-      direct-answer anchors w/ -0.8 spurious-tool penalty, 35% Math/Bill-Split,
-      20% Live-Fact/Officeholder web_search, 15% Riddles/AH) + 10% SFT NLL anchor batch
+  3   Anchored Mixed-Domain Verifiable GRPO (2,000 balanced prompts: 32% direct-answer anchors
+      w/ -0.8 spurious-tool penalty, 34% Math/Bill-Split, 20% Live-Fact/Officeholder/Superlatives
+      web_search, 14% Riddles/AH; default 300 steps) + 10% SFT NLL anchor batch
       + kl_coef=0.05 + strict promotion gate (overall > S2, GeneralQA >= S2 - 5pp, AH >= S2).
   3b  Frozen-backbone MTP-1 W4A5 alignment pass (backbone strictly untouched!) maximizing
       1-step & 3-step speculative draft acceptance.
@@ -90,6 +90,7 @@ from training.v4.mtp_qwen35 import (
     measure_mtp_acceptance,
     probe_mtp_input_convention,
 )
+from training.v4.vocab_v4 import prune_qwen35_vocab_v4
 
 # ---------------------------------------------------------------------------
 # Pure-Python Anchored GRPO Reward & Promotion Gate (unit-testable zero-GPU)
@@ -149,7 +150,7 @@ def should_promote_v4_grpo(
 
 
 def assert_a100_gpu(device: str, *, allow_non_a100: bool = False) -> str:
-    """Refuse to run training on L4/T4/CPU unless ``--allow-non-a100`` is explicitly set."""
+    """Refuse to run training on L4/T4/G4/V100/CPU unless ``--allow-non-a100`` is explicitly set."""
     if allow_non_a100:
         return "override"
     if not str(device).startswith("cuda"):
@@ -159,9 +160,10 @@ def assert_a100_gpu(device: str, *, allow_non_a100: bool = False) -> str:
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA not available; pass --allow-non-a100 to override.")
     gpu_name = torch.cuda.get_device_name(0)
-    if "A100" not in gpu_name.upper():
+    up = gpu_name.upper()
+    if "A100" not in up and "H100" not in up:
         raise RuntimeError(
-            f"Detected non-A100 GPU ({gpu_name!r}). Biscuit v4 requires an A100 unless --allow-non-a100 is set."
+            f"Detected non-A100/H100 GPU ({gpu_name!r}). Biscuit v4 requires an A100 or H100 unless --allow-non-a100 is set."
         )
     return gpu_name
 
@@ -647,8 +649,15 @@ def run_stage0(args: argparse.Namespace, work_dir: Path, eval_rows: Sequence[Map
     cfg_raw = json.loads((raw_dir / "config.json").read_text(encoding="utf-8"))
     tcfg = dict(cfg_raw["text_config"])
     tok_json = json.loads((raw_dir / "tokenizer.json").read_text(encoding="utf-8"))
-    keep_ids, vocab_stats = prune_qwen35_vocab(
+    keep_ids, vocab_stats = prune_qwen35_vocab_v4(
         tok_json, target_vocab_size=args.vocab_size, multilingual_reserve=args.multilingual_reserve,
+    )
+    geo_rescue = vocab_stats.get("v4_geo_rescue") or {}
+    print(
+        f"  [vocab-v4] kept={len(keep_ids)} | rescued_geo_proper={geo_rescue.get('rescued_count', 0)} "
+        f"(ancestors={geo_rescue.get('ancestors_added', 0)}, evicted={geo_rescue.get('evicted_count', 0)}, "
+        f"missing_after={geo_rescue.get('missing_after_count', 0)})",
+        flush=True,
     )
     pruned_tok_json, sp_map = build_pruned_tokenizer_json(tok_json, keep_ids)
     (out_dir / "tokenizer.json").write_text(json.dumps(pruned_tok_json, ensure_ascii=False), encoding="utf-8")
@@ -723,6 +732,7 @@ def run_stage0(args: argparse.Namespace, work_dir: Path, eval_rows: Sequence[Map
         "tensors_loaded_backbone": loaded_backbone,
         "tensors_loaded_mtp1": loaded_mtp,
         "vocab_size": len(keep_ids),
+        "vocab_geo_rescued_count": int(geo_rescue.get("rescued_count", 0)),
         "special_token_map": sp_map,
         "mtp_probe": probe_res,
     }
@@ -1507,9 +1517,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--sft-lr", type=float, default=2e-5)
     p.add_argument("--sft-kl-lambda", type=float, default=0.12)
     p.add_argument("--lambda-mtp", type=float, default=0.25)
-    p.add_argument("--qat-epochs", type=int, default=1)
+    p.add_argument("--qat-epochs", type=int, default=2)
     p.add_argument("--qat-lr", type=float, default=1.5e-5)
-    p.add_argument("--grpo-steps", type=int, default=200)
+    p.add_argument("--grpo-steps", type=int, default=300)
     p.add_argument("--grpo-group-size", type=int, default=8)
     p.add_argument("--grpo-prompts-per-step", type=int, default=4)
     p.add_argument("--grpo-micro-batch", type=int, default=8)

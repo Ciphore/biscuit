@@ -6,15 +6,18 @@ Covers:
      and exact PyTorch parity if torch is installed).
   2. Exact ``W4A5`` activation quant parity vs ``quant_act_q5()`` in ``engine/src/kernels.c``
      (``[-31, 31]``, ``scale = amax / 31.0``).
-  3. ``build_dataset_v4`` offline build: exact 1,600 RL pool (30/35/20/15), valid XML,
+  3. ``build_dataset_v4`` offline build: exact 2,000 RL pool (32/34/20/14), valid XML,
+     bare-fragment capitals, superlative ``web_search`` routing, contextless follow-ups,
      strict ZERO overlap with locked ``training/v3/data/eval_v3_100.jsonl``, and
      SFT anchor file creation.
   4. Anchored GRPO reward function (including ``-0.8`` spurious tool-call penalty on
-     GeneralQA anchors!) + strict v4 promotion gate (overall > S2, GQ <= 5pp drop, AH >= S2).
+     GeneralQA, bare-fragment capitals, and contextless follow-ups!) + strict v4
+     promotion gate (overall > S2, GQ <= 5pp drop, AH >= S2).
   5. ``export_qwen35_bsct_v4.py`` synthetic round-trip (BOTH BSCT v4 w/ MTP-1 AND
      BSCT v3-compat w/o MTP-1), exact 64B alignment, AND exact projected Qwen3.5-532M
      BSCT v4 byte sizes (313,852,224 B = 299.31 MiB).
-  6. Notebook JSON validity + A100 assertion check + syntax compilation of all v4 scripts.
+  6. Notebook JSON validity + A100/H100 GPU gate check + ``prune_qwen35_vocab_v4``
+     rescue check + syntax compilation of all v4 scripts.
 """
 
 from __future__ import annotations
@@ -23,8 +26,10 @@ import json
 import py_compile
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
@@ -32,13 +37,16 @@ if str(_REPO_ROOT) not in sys.path:
 
 import numpy as np
 
+from training.v3.eval_v3 import RESERVED_HOLDOUT_ENTITIES
 from training.v3.export_qwen35_bsct import (
     BSCT_ACT_Q5,
     BSCT_KV_Q8_0,
     BSCT_QUANT_Q4_0_TILE,
     BSCT_QUANT_Q8_0_ROW,
+    QWEN35_SPECIAL_TOKENS,
     SafetensorsReader,
     build_vocab_table_from_keep,
+    bytes_to_unicode,
     prune_qwen35_vocab,
 )
 from training.v3.qwen35_format_v3 import format_xml_tool_call
@@ -69,8 +77,10 @@ from training.v4.train_v4 import (
     SPURIOUS_TOOL_PENALTY,
     assert_a100_gpu,
     grade_grpo_v4_row,
+    prune_qwen35_vocab_v4,
     should_promote_v4_grpo,
 )
+from training.v4.vocab_v4 import PRIORITY_GEO_PROPER_NOUNS
 
 RAW_QWEN_DIR = _REPO_ROOT / "scratch" / "qwen3_5_0_8b"
 V4_DIR = Path(__file__).resolve().parent
@@ -200,7 +210,7 @@ class TestW4A5QuantParity(unittest.TestCase):
 
 
 class TestDatasetV4Offline(unittest.TestCase):
-    def test_zero_overlap_and_exact_1600_rl_pool(self) -> None:
+    def test_zero_overlap_and_exact_2000_rl_pool(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             stats = build_dataset_v4(Path(td), offline_only=True, seed=20261230)
             self.assertEqual(stats["eval_overlap_train"], 0)
@@ -208,17 +218,22 @@ class TestDatasetV4Offline(unittest.TestCase):
             self.assertEqual(stats["eval_overlap_anchor"], 0)
             self.assertEqual(stats["dropped_invalid"], 0)
             self.assertEqual(stats["eval_count"], 100)
+            self.assertEqual(RL_V4_TOTAL, 2000)
             self.assertEqual(stats["total_rl"], RL_V4_TOTAL)
             self.assertEqual(stats["rl_buckets"], RL_V4_QUOTAS)
-            self.assertGreaterEqual(stats["total_train"], 9000)
+            self.assertGreaterEqual(stats["total_train"], 10000)
             self.assertGreaterEqual(stats["total_sft_anchor"], 500)
             self.assertEqual(stats["xml_checked"], stats["xml_valid"])
+
+            train_rows = [json.loads(ln) for ln in (Path(td) / "train_v4_offline.jsonl").read_text(encoding="utf-8").splitlines()]
+            rl_rows = [json.loads(ln) for ln in (Path(td) / "rl_prompts_v4.jsonl").read_text(encoding="utf-8").splitlines()]
+
             # Regression: anchor_direct RL rows must not match trivial stopwords or empty groups
             # (except explicit bullet-count or forbidden-word rewrite checks).
-            rl_rows = [json.loads(ln) for ln in (Path(td) / "rl_prompts_v4.jsonl").read_text(encoding="utf-8").splitlines()]
             bad_stopwords = {r"\bthe\b", r"\bwhen\b", r"\bthey\b", r"\babout\b", r"\badding\b", "the", "when", "they", "about", "adding"}
             for rr in rl_rows:
                 if rr["rl_bucket"] == "anchor_direct":
+                    self.assertTrue(rr.get("forbid_tool_calls"), f"missing forbid_tool_calls on {rr['id']}")
                     exp = rr["expected"]
                     if not exp.get("any_groups"):
                         self.assertTrue(exp.get("min_bullets") or exp.get("forbidden"), f"weak empty anchor_direct: {rr['id']}")
@@ -228,14 +243,76 @@ class TestDatasetV4Offline(unittest.TestCase):
                 if rr["id"].startswith("rl_v4_live_"):
                     qa = rr["expected"].get("query_any") or []
                     self.assertNotIn("current", qa, f"generic 'current' in query_any: {rr['id']}")
-            # Ensure GeneralQA / WritingCode / Riddles / Bill-Split all massively upgraded vs v3!
+
+            # Verify new v4 banks: bare-fragment capitals, superlatives -> web_search, contextless follow-ups
             pillars = stats["pillars"]
-            self.assertGreater(pillars.get("general_qa_v4", 0), 80)
+            self.assertGreater(pillars.get("general_qa_v4", 0), 160)
             self.assertGreater(pillars.get("writing_code_v4", 0), 40)
             self.assertGreater(pillars.get("math_v4", 0), 800)
             self.assertGreater(pillars.get("riddles_v4", 0), 250)
             self.assertGreater(pillars.get("temporal_v4", 0), 50)
             self.assertGreater(pillars.get("multitool_chain_v4", 0), 150)
+            self.assertGreater(pillars.get("geography_v4", 0), 250)
+            self.assertGreater(pillars.get("grounded_readout_v4", 0), 55)
+            self.assertGreater(pillars.get("contextless_v4", 0), 90)
+
+            bare_iran = [r for r in train_rows if r["messages"][-1]["content"] == "capital of Iran"]
+            self.assertEqual(len(bare_iran), 1)
+            self.assertEqual(bare_iran[0]["reference_response"], "Tehran.")
+
+            sup_chicago = [r for r in train_rows if r["messages"][-1]["content"] == "tallest building in Chicago"]
+            self.assertEqual(len(sup_chicago), 1)
+            self.assertEqual(sup_chicago[0]["target_tool_calls"][0]["name"], "web_search")
+
+            ctx_rows = [r for r in train_rows if r["pillar"] == "contextless_v4"]
+            self.assertGreaterEqual(len(ctx_rows), 90)
+            for cr in ctx_rows:
+                self.assertFalse(cr.get("target_tool_calls"))
+                self.assertNotIn("2016", cr["reference_response"])
+                self.assertNotIn("512", cr["reference_response"])
+
+
+class TestVocabV4Rescue(unittest.TestCase):
+    def test_geo_and_proper_noun_rescue_preserves_32768_and_invariants(self) -> None:
+        if not RAW_QWEN_DIR.exists():
+            self.skipTest(f"Missing {RAW_QWEN_DIR}")
+        tok_json = json.loads((RAW_QWEN_DIR / "tokenizer.json").read_text(encoding="utf-8"))
+        vocab = tok_json["model"]["vocab"]
+        b2u = bytes_to_unicode()
+        keep_ids, stats = prune_qwen35_vocab_v4(tok_json, target_vocab_size=32768, multilingual_reserve=4096)
+
+        self.assertEqual(len(keep_ids), 32768)
+        self.assertEqual(len(set(keep_ids)), 32768)
+        self.assertEqual(keep_ids, sorted(keep_ids))
+
+        rescue = stats["v4_geo_rescue"]
+        self.assertTrue(rescue["enabled"])
+        self.assertGreaterEqual(rescue["rescued_count"], 100)
+        self.assertEqual(rescue["missing_after_count"], 0)
+
+        keep_set = set(keep_ids)
+        # All 256 byte tokens (incl. all 128 ASCII single bytes) & all 9 special tokens intact
+        for b in range(256):
+            self.assertIn(vocab[b2u[b]], keep_set)
+        added_map = {a["content"]: int(a["id"]) for a in tok_json.get("added_tokens") or []}
+        for sp in QWEN35_SPECIAL_TOKENS:
+            self.assertIn(added_map.get(sp, vocab.get(sp)), keep_set)
+
+        # Priority single tokens rescued from the 248k vocab
+        for word in (" Tehran", " Santiago", " Warsaw", " Nairobi", " Chile", " Norway", " Shakespeare", " Everest", " Sahara", " Nile", " Orwell"):
+            piece = "".join(b2u[b] for b in word.encode("utf-8"))
+            self.assertIn(piece, vocab)
+            self.assertIn(vocab[piece], keep_set, f"expected rescued token {word!r}")
+
+        # No reserved holdout entity in rescue word list
+        lower_p = {w.lower() for w in PRIORITY_GEO_PROPER_NOUNS}
+        for ent in RESERVED_HOLDOUT_ENTITIES:
+            self.assertNotIn(ent.lower(), lower_p, f"reserved holdout word in PRIORITY_GEO_PROPER_NOUNS: {ent!r}")
+
+        # Compatible with build_vocab_table_from_keep
+        vtable, sp_map = build_vocab_table_from_keep(tok_json, keep_ids)
+        self.assertGreater(len(vtable), 0)
+        self.assertEqual(set(sp_map.keys()), set(QWEN35_SPECIAL_TOKENS))
 
 
 class TestAnchoredGRPOAndPromotion(unittest.TestCase):
@@ -259,6 +336,39 @@ class TestAnchoredGRPOAndPromotion(unittest.TestCase):
         self.assertFalse(bad_tool["passed"])
         self.assertEqual(bad_tool["reward"], SPURIOUS_TOOL_PENALTY)
         self.assertEqual(bad_tool["reason"], "spurious_tool_call_on_anchor")
+
+        # Bare-fragment capital anchor penalizes spurious web_search with -0.8
+        cap_anchor = {
+            "id": "rl_v4_cap_bare_0",
+            "category": "anchor_direct",
+            "rl_bucket": "anchor_direct",
+            "forbid_tool_calls": True,
+            "mode": "text_match",
+            "expected": {"any_groups": [[r"\btehran\b"]], "max_words": 28},
+        }
+        self.assertTrue(grade_grpo_v4_row("Tehran.", cap_anchor)["passed"])
+        cap_bad = grade_grpo_v4_row(format_xml_tool_call("web_search", {"query": "capital of Iran"}), cap_anchor)
+        self.assertEqual(cap_bad["reward"], SPURIOUS_TOOL_PENALTY)
+        self.assertEqual(cap_bad["reason"], "spurious_tool_call_on_anchor")
+
+        # Contextless follow-up penalizes spurious calculate with -0.8 and rejects 2016/512
+        ctx_anchor = {
+            "id": "rl_v4_ctxless_0",
+            "category": "anchor_direct",
+            "rl_bucket": "anchor_direct",
+            "forbid_tool_calls": True,
+            "mode": "text_match",
+            "expected": {
+                "any_groups": [[r"\b(?:topic|claim|refer|referring|clarify|context|earlier|previous|specific|mean)\b"]],
+                "forbidden": [r"\b2016\b", r"\b512\b", r"echo dot"],
+                "max_words": 40,
+            },
+        }
+        self.assertTrue(grade_grpo_v4_row("Which topic or claim are you referring to?", ctx_anchor)["passed"])
+        ctx_bad_tool = grade_grpo_v4_row(format_xml_tool_call("calculate", {"expression": "2016 - 512"}), ctx_anchor)
+        self.assertEqual(ctx_bad_tool["reward"], SPURIOUS_TOOL_PENALTY)
+        ctx_bad_sys = grade_grpo_v4_row("My Echo Dot has 512 MiB RAM from 2016.", ctx_anchor)
+        self.assertFalse(ctx_bad_sys["passed"])
 
         # Math row still rewards calculate tool!
         math_row = {
@@ -303,10 +413,28 @@ class TestAnchoredGRPOAndPromotion(unittest.TestCase):
         bad_flat, _ = should_promote_v4_grpo(s2, s2)
         self.assertFalse(bad_flat)
 
-    def test_a100_gpu_gate_refuses_cpu(self) -> None:
+    def test_a100_h100_gpu_gate_accepts_and_refuses_correctly(self) -> None:
         with self.assertRaises(RuntimeError):
             assert_a100_gpu("cpu", allow_non_a100=False)
         self.assertEqual(assert_a100_gpu("cpu", allow_non_a100=True), "override")
+
+        def _fake_torch(gpu_name: str) -> types.ModuleType:
+            m = types.ModuleType("torch")
+            cuda = types.SimpleNamespace(
+                is_available=lambda: True,
+                get_device_name=lambda _idx: gpu_name,
+            )
+            m.cuda = cuda  # type: ignore[attr-defined]
+            return m
+
+        for ok_name in ("NVIDIA A100-SXM4-80GB", "NVIDIA A100-PCIE-40GB", "NVIDIA H100 80GB HBM3"):
+            with mock.patch.dict(sys.modules, {"torch": _fake_torch(ok_name)}):
+                self.assertEqual(assert_a100_gpu("cuda", allow_non_a100=False), ok_name)
+        for bad_name in ("NVIDIA L4", "Tesla T4", "NVIDIA G4", "Tesla V100-SXM2-16GB"):
+            with mock.patch.dict(sys.modules, {"torch": _fake_torch(bad_name)}):
+                with self.assertRaises(RuntimeError):
+                    assert_a100_gpu("cuda", allow_non_a100=False)
+                self.assertEqual(assert_a100_gpu("cuda", allow_non_a100=True), "override")
 
 
 class TestBSCTv4RoundTripAndSizes(unittest.TestCase):
@@ -443,20 +571,25 @@ class TestBSCTv4RoundTripAndSizes(unittest.TestCase):
 
 class TestSyntaxAndNotebook(unittest.TestCase):
     def test_all_v4_python_compile_and_notebook_valid(self) -> None:
-        for fn in ("__init__.py", "mtp_qwen35.py", "export_qwen35_bsct_v4.py", "build_dataset_v4.py", "train_v4.py", "test_v4.py"):
+        for fn in ("__init__.py", "vocab_v4.py", "mtp_qwen35.py", "export_qwen35_bsct_v4.py", "build_dataset_v4.py", "train_v4.py", "test_v4.py"):
             py_compile.compile(str(V4_DIR / fn), doraise=True)
         nb = json.loads((V4_DIR / "biscuit_v4_colab.ipynb").read_text(encoding="utf-8"))
         self.assertEqual(nb["nbformat"], 4)
         src_all = "\n".join("".join(c.get("source", [])) for c in nb["cells"])
         self.assertIn("A100", src_all)
+        self.assertIn("H100", src_all)
         self.assertIn("train_v4", src_all)
         self.assertIn("build_dataset_v4", src_all)
         self.assertIn("python3 -u -m training.v4.train_v4", src_all)
         self.assertIn("git+https://github.com/huggingface/transformers.git", src_all)
-        self.assertIn("Qwen/Qwen3-4B", src_all)
+        self.assertIn("Qwen/Qwen3-8B", src_all)
+        self.assertIn("--target-hf-rows 18000", src_all)
+        self.assertIn("--teacher-prompts 8000", src_all)
+        self.assertIn("--qat-epochs 2", src_all)
+        self.assertIn("--grpo-steps 300", src_all)
 
     def test_no_torch_rint_and_resume_sentinels(self) -> None:
-        for fn in ("mtp_qwen35.py", "export_qwen35_bsct_v4.py", "build_dataset_v4.py", "train_v4.py"):
+        for fn in ("vocab_v4.py", "mtp_qwen35.py", "export_qwen35_bsct_v4.py", "build_dataset_v4.py", "train_v4.py"):
             src = (V4_DIR / fn).read_text(encoding="utf-8")
             self.assertNotIn("torch.rint", src, f"forbidden BF16-crashing torch.rint in {fn}")
         train_src = (V4_DIR / "train_v4.py").read_text(encoding="utf-8")

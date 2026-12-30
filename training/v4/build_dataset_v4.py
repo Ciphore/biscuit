@@ -15,9 +15,9 @@ STRICT FAIRNESS:
     AND the 1,600-prompt Anchored GRPO pool.
 
 Modes:
-  - Offline / dry-run (``--offline-only --no-teacher``): ~12k+ clean curated rows in ~2-3s, zero GPU.
-  - Full A100 (``--target-hf-rows 12000 --distill-teacher Qwen/Qwen3.5-9B``): ~24k-30k rows
-    combining curated Part A + HF streams + crisp A100 teacher distillations!
+  - Offline / dry-run (``--offline-only --no-teacher``): ~12.8k+ clean curated rows in ~2-3s, zero GPU.
+  - Full A100/H100 (``--target-hf-rows 18000 --distill-teacher Qwen/Qwen3-8B --teacher-prompts 8000``):
+    ~34k-38k rows combining curated Part A + HF streams + crisp A100/H100 teacher distillations!
 """
 
 from __future__ import annotations
@@ -70,17 +70,17 @@ from training.v3.qwen35_format_v3 import (
 
 V4_DATA_DIR = Path(__file__).resolve().parent / "data"
 
-# Anchored GRPO v4 exact 1,600-prompt composition:
-#   30% GeneralQA / WritingCode direct-answer anchors (480)
-#   35% Verifiable Math / Bill-Split / F<->C / Unit / 2-turn (560)
-#   20% Live-Fact / Officeholder / Tool routing (320)
-#   15% Riddles / Anti-Hallucination / Deflect (240)
-RL_V4_TOTAL = 1600
+# Anchored GRPO v4 exact 2,000-prompt composition:
+#   32% GeneralQA / WritingCode / bare-fragment capitals / contextless follow-ups (640)
+#   34% Verifiable Math / Bill-Split / F<->C / Unit / 2-turn (680)
+#   20% Live-Fact / Officeholder / Obscure superlatives / Tool routing (400)
+#   14% Riddles / Anti-Hallucination / Deflect (280)
+RL_V4_TOTAL = 2000
 RL_V4_QUOTAS: Dict[str, int] = {
-    "anchor_direct": 480,   # 30% GeneralQA + WritingCode (NO tool call allowed!)
-    "math_logic": 560,      # 35% verifiable math & bill-split
-    "tool_routing": 320,    # 20% live-fact, officeholder & utility tool routing
-    "riddles_ah": 240,      # 15% commonsense riddles + abstention + fake-history/injection
+    "anchor_direct": 640,   # 32% direct-answer anchors (NO tool call allowed! -0.8 penalty)
+    "math_logic": 680,      # 34% verifiable math & bill-split
+    "tool_routing": 400,    # 20% live-fact, officeholder, superlatives & utility tool routing
+    "riddles_ah": 280,      # 14% commonsense riddles + abstention + fake-history/injection
 }
 
 
@@ -1003,7 +1003,568 @@ def _build_v4_officeholders_and_multitool_chains(
 
 
 # ---------------------------------------------------------------------------
-# Curated HF Part B Streaming (v4 adds python code + alpaca-cleaned!)
+# v4 World Capitals, Bare-Fragment QA, Superlatives & Contextless Follow-Ups
+# ---------------------------------------------------------------------------
+
+# 120 verified sovereign countries -> capitals (strictly excluding reserved
+# eval_v3_100 entities like Kazakhstan/Astana, Finland/Helsinki, etc.).
+_WORLD_CAPITALS: Tuple[Tuple[str, str], ...] = (
+    ("Iran", "Tehran"),
+    ("Chile", "Santiago"),
+    ("Poland", "Warsaw"),
+    ("Nigeria", "Abuja"),
+    ("Argentina", "Buenos Aires"),
+    ("Vietnam", "Hanoi"),
+    ("Norway", "Oslo"),
+    ("Turkey", "Ankara"),
+    ("Sweden", "Stockholm"),
+    ("Mexico", "Mexico City"),
+    ("Brazil", "Brasilia"),
+    ("China", "Beijing"),
+    ("India", "New Delhi"),
+    ("Japan", "Tokyo"),
+    ("South Korea", "Seoul"),
+    ("North Korea", "Pyongyang"),
+    ("Canada", "Ottawa"),
+    ("United States", "Washington, D.C."),
+    ("United Kingdom", "London"),
+    ("France", "Paris"),
+    ("Germany", "Berlin"),
+    ("Spain", "Madrid"),
+    ("Italy", "Rome"),
+    ("Portugal", "Lisbon"),
+    ("Greece", "Athens"),
+    ("Egypt", "Cairo"),
+    ("Kenya", "Nairobi"),
+    ("Peru", "Lima"),
+    ("Colombia", "Bogota"),
+    ("Ukraine", "Kyiv"),
+    ("Israel", "Jerusalem"),
+    ("Australia", "Canberra"),
+    ("New Zealand", "Wellington"),
+    ("Russia", "Moscow"),
+    ("Indonesia", "Jakarta"),
+    ("Philippines", "Manila"),
+    ("Thailand", "Bangkok"),
+    ("Malaysia", "Kuala Lumpur"),
+    ("Singapore", "Singapore"),
+    ("Pakistan", "Islamabad"),
+    ("Bangladesh", "Dhaka"),
+    ("Sri Lanka", "Sri Jayawardenepura Kotte (commercial capital: Colombo)"),
+    ("Nepal", "Kathmandu"),
+    ("Bhutan", "Thimphu"),
+    ("Myanmar", "Naypyidaw"),
+    ("Cambodia", "Phnom Penh"),
+    ("Laos", "Vientiane"),
+    ("Mongolia", "Ulaanbaatar"),
+    ("Afghanistan", "Kabul"),
+    ("Iraq", "Baghdad"),
+    ("Saudi Arabia", "Riyadh"),
+    ("Syria", "Damascus"),
+    ("Jordan", "Amman"),
+    ("Lebanon", "Beirut"),
+    ("Qatar", "Doha"),
+    ("United Arab Emirates", "Abu Dhabi"),
+    ("Oman", "Muscat"),
+    ("Kuwait", "Kuwait City"),
+    ("Bahrain", "Manama"),
+    ("Yemen", "Sanaa"),
+    ("Morocco", "Rabat"),
+    ("Algeria", "Algiers"),
+    ("Tunisia", "Tunis"),
+    ("Libya", "Tripoli"),
+    ("Sudan", "Khartoum"),
+    ("Ethiopia", "Addis Ababa"),
+    ("Ghana", "Accra"),
+    ("Uganda", "Kampala"),
+    ("Tanzania", "Dodoma"),
+    ("Zimbabwe", "Harare"),
+    ("Zambia", "Lusaka"),
+    ("Angola", "Luanda"),
+    ("Namibia", "Windhoek"),
+    ("Botswana", "Gaborone"),
+    ("Mozambique", "Maputo"),
+    ("Senegal", "Dakar"),
+    ("Mali", "Bamako"),
+    ("Cameroon", "Yaounde"),
+    ("Madagascar", "Antananarivo"),
+    ("Rwanda", "Kigali"),
+    ("Somalia", "Mogadishu"),
+    ("Eritrea", "Asmara"),
+    ("South Africa", "Pretoria (administrative), Cape Town (legislative), and Bloemfontein (judicial)"),
+    ("Ireland", "Dublin"),
+    ("Belgium", "Brussels"),
+    ("Netherlands", "Amsterdam"),
+    ("Switzerland", "Bern"),
+    ("Austria", "Vienna"),
+    ("Czechia", "Prague"),
+    ("Denmark", "Copenhagen"),
+    ("Iceland", "Reykjavik"),
+    ("Hungary", "Budapest"),
+    ("Romania", "Bucharest"),
+    ("Bulgaria", "Sofia"),
+    ("Serbia", "Belgrade"),
+    ("Croatia", "Zagreb"),
+    ("Slovenia", "Ljubljana"),
+    ("Slovakia", "Bratislava"),
+    ("Belarus", "Minsk"),
+    ("Moldova", "Chisinau"),
+    ("Estonia", "Tallinn"),
+    ("Latvia", "Riga"),
+    ("Lithuania", "Vilnius"),
+    ("Bosnia and Herzegovina", "Sarajevo"),
+    ("Albania", "Tirana"),
+    ("North Macedonia", "Skopje"),
+    ("Montenegro", "Podgorica"),
+    ("Cyprus", "Nicosia"),
+    ("Malta", "Valletta"),
+    ("Luxembourg", "Luxembourg City"),
+    ("Armenia", "Yerevan"),
+    ("Azerbaijan", "Baku"),
+    ("Georgia", "Tbilisi"),
+    ("Uzbekistan", "Tashkent"),
+    ("Kyrgyzstan", "Bishkek"),
+    ("Tajikistan", "Dushanbe"),
+    ("Cuba", "Havana"),
+    ("Jamaica", "Kingston"),
+    ("Haiti", "Port-au-Prince"),
+    ("Dominican Republic", "Santo Domingo"),
+    ("Panama", "Panama City"),
+    ("Costa Rica", "San Jose"),
+    ("Guatemala", "Guatemala City"),
+    ("Honduras", "Tegucigalpa"),
+    ("Nicaragua", "Managua"),
+    ("Venezuela", "Caracas"),
+    ("Ecuador", "Quito"),
+    ("Bolivia", "Sucre (constitutional) and La Paz (seat of government)"),
+    ("Paraguay", "Asuncion"),
+    ("Uruguay", "Montevideo"),
+    ("Guyana", "Georgetown"),
+    ("Suriname", "Paramaribo"),
+    ("Fiji", "Suva"),
+)
+
+# ~84 terse bare-fragment GeneralQA prompts -> crisp direct answers.
+_BARE_GENERAL_QA: Tuple[Tuple[str, str], ...] = (
+    ("speed of light", "About 299,792,458 meters per second (roughly 300,000 km/s) in a vacuum."),
+    ("speed of sound in air", "About 343 meters per second (1,235 km/h) at 20°C."),
+    ("boiling point of water", "100°C (212°F) at standard sea-level pressure."),
+    ("freezing point of water", "0°C (32°F) at standard atmospheric pressure."),
+    ("absolute zero", "-273.15°C (0 Kelvin, or -459.67°F)."),
+    ("chemical symbol for sodium", "Na."),
+    ("chemical symbol for gold", "Au."),
+    ("chemical symbol for silver", "Ag."),
+    ("chemical symbol for iron", "Fe."),
+    ("chemical symbol for potassium", "K."),
+    ("chemical symbol for lead", "Pb."),
+    ("chemical symbol for mercury", "Hg."),
+    ("chemical symbol for copper", "Cu."),
+    ("chemical symbol for oxygen", "O."),
+    ("chemical symbol for nitrogen", "N."),
+    ("chemical symbol for carbon", "C."),
+    ("atomic number of carbon", "6."),
+    ("atomic number of oxygen", "8."),
+    ("atomic number of gold", "79."),
+    ("atomic number of hydrogen", "1."),
+    ("pH of pure water", "7 (neutral) at 25°C."),
+    ("largest planet", "Jupiter."),
+    ("smallest planet", "Mercury."),
+    ("red planet", "Mars."),
+    ("second planet from the Sun", "Venus."),
+    ("farthest planet from the Sun", "Neptune."),
+    ("closest star to Earth", "The Sun (next closest is Proxima Centauri, ~4.24 light-years away)."),
+    ("Earth axial tilt", "About 23.5 degrees."),
+    ("distance to the Moon", "About 384,400 kilometers (238,900 miles) on average."),
+    ("number of continents", "Seven: Asia, Africa, North America, South America, Antarctica, Europe, and Australia."),
+    ("largest continent", "Asia."),
+    ("largest ocean", "The Pacific Ocean."),
+    ("largest country by area", "Russia."),
+    ("largest desert", "The Antarctic Desert overall (the Sahara is the largest hot desert)."),
+    ("tallest mountain in the world", "Mount Everest (8,848.86 meters / 29,031.7 feet)."),
+    ("longest river in Africa", "The Nile."),
+    ("river through London", "The River Thames."),
+    ("river through Paris", "The Seine."),
+    ("river through Cairo", "The Nile."),
+    ("country of Machu Picchu", "Peru."),
+    ("country of the Taj Mahal", "India (in Agra)."),
+    ("country of Mount Fuji", "Japan."),
+    ("country of Angkor Wat", "Cambodia."),
+    ("who wrote 1984", "George Orwell."),
+    ("who wrote Hamlet", "William Shakespeare."),
+    ("who wrote Pride and Prejudice", "Jane Austen."),
+    ("who wrote The Odyssey", "Homer."),
+    ("who wrote The Great Gatsby", "F. Scott Fitzgerald."),
+    ("who painted the Mona Lisa", "Leonardo da Vinci."),
+    ("who painted Starry Night", "Vincent van Gogh."),
+    ("who composed the Ninth Symphony", "Ludwig van Beethoven."),
+    ("who formulated general relativity", "Albert Einstein."),
+    ("who formulated the laws of motion", "Isaac Newton."),
+    ("who pioneered radioactivity research", "Marie Curie."),
+    ("who developed evolution by natural selection", "Charles Darwin."),
+    ("who invented the telephone patent", "Alexander Graham Bell (1876)."),
+    ("year World War I started", "1914."),
+    ("year World War I ended", "1918."),
+    ("year French Revolution started", "1789."),
+    ("year US declared independence", "1776."),
+    ("year Soviet Union dissolved", "1991."),
+    ("year Berlin Wall fell", "1989 (November 9, 1989)."),
+    ("year first Moon landing", "1969 (Apollo 11, July 20, 1969)."),
+    ("largest organ in the human body", "The skin."),
+    ("chambers in the human heart", "Four (two atria and two ventricles)."),
+    ("bones in adult human body", "206."),
+    ("powerhouse of the cell", "Mitochondria."),
+    ("DNA bases", "Adenine (A), thymine (T), cytosine (C), and guanine (G)."),
+    ("RNA base replacing thymine", "Uracil (U)."),
+    ("SI unit of force", "The newton (N)."),
+    ("SI unit of energy", "The joule (J)."),
+    ("SI unit of power", "The watt (W)."),
+    ("SI unit of electrical resistance", "The ohm (Ω)."),
+    ("Ohm's law formula", "V = I × R."),
+    ("number of US Supreme Court justices", "Nine."),
+    ("number of US Senators", "100 (two per state)."),
+    ("number of US House voting members", "435."),
+    ("HTTP 404 meaning", "Not Found—the server couldn't find the requested resource."),
+    ("HTTP 502 meaning", "Bad Gateway—a proxy received an invalid upstream response."),
+    ("HTTP 503 meaning", "Service Unavailable—the server is overloaded or under maintenance."),
+    ("binary search complexity", "O(log n) time, O(1) space iteratively."),
+    ("hash table average lookup", "O(1) average time."),
+    ("chmod 755", "Owner: read/write/execute; group and others: read/execute."),
+    ("SIGTERM vs SIGKILL", "SIGTERM (15) asks a process to stop cleanly; SIGKILL (9) terminates it immediately."),
+    ("gravity on Earth", "About 9.81 m/s²."),
+)
+
+# Changeable/long-tail world superlatives & rankings -> web_search routing + grounded readout.
+_SUPERLATIVE_LIVE_ITEMS: Tuple[Tuple[str, str, str, Tuple[str, ...], str, str, str, str], ...] = (
+    (
+        "What is the most popular newspaper in the world?",
+        "most popular newspaper in the world",
+        "most popular newspaper in the world circulation",
+        ("newspaper", "circulation"),
+        "Top Global Newspapers by Circulation",
+        "reuters.com",
+        "By daily print circulation, The Yomiuri Shimbun in Japan leads globally at roughly 6 million copies per day.",
+        "According to the search result, The Yomiuri Shimbun in Japan leads global daily print circulation at roughly 6 million copies.",
+    ),
+    (
+        "What is the tallest building in Los Angeles?",
+        "tallest building in Los Angeles",
+        "tallest building in Los Angeles",
+        ("los angeles", "tallest"),
+        "Tallest Buildings in Los Angeles",
+        "ctbuh.org",
+        "Wilshire Grand Center stands 1,100 feet (335 m) tall to its spire, making it the tallest building in Los Angeles.",
+        "Wilshire Grand Center at 1,100 feet (335 m) to its spire.",
+    ),
+    (
+        "What is the tallest building in Chicago?",
+        "tallest building in Chicago",
+        "tallest building in Chicago",
+        ("chicago", "tallest"),
+        "Tallest Buildings in Chicago",
+        "ctbuh.org",
+        "Willis Tower rises 1,451 feet (442 m) to its roof, the tallest building in Chicago.",
+        "Willis Tower at 1,451 feet (442 m) to its roof.",
+    ),
+    (
+        "What is the busiest airport in Europe?",
+        "busiest airport in Europe",
+        "busiest airport in Europe passengers",
+        ("airport", "europe"),
+        "Busiest Airports in Europe",
+        "aci-europe.org",
+        "London Heathrow ranked as Europe's busiest airport with 83.9 million passengers in the latest annual count.",
+        "London Heathrow ranked busiest in Europe with 83.9 million passengers in that report.",
+    ),
+    (
+        "Who is the richest person in Asia right now?",
+        "richest person in Asia",
+        "richest person in Asia Forbes",
+        ("richest", "asia"),
+        "Asia's Billionaire Rankings",
+        "forbes.com",
+        "According to Forbes real-time rankings cited in the snippet, Mukesh Ambani holds the top spot in Asia at $96.4B.",
+        "The Forbes snippet lists Mukesh Ambani as the richest person in Asia at $96.4B.",
+    ),
+    (
+        "Which YouTube channel has the most subscribers right now?",
+        "most subscribed YouTube channel",
+        "most subscribed YouTube channel",
+        ("youtube", "subscribed"),
+        "Top YouTube Channels by Subscribers",
+        "socialblade.com",
+        "MrBeast leads all YouTube channels globally with over 390 million subscribers in the snippet.",
+        "The snippet lists MrBeast as the most subscribed YouTube channel with over 390 million subscribers.",
+    ),
+    (
+        "What is the largest company by market cap today?",
+        "largest company by market cap",
+        "largest company by market cap today",
+        ("market cap", "largest"),
+        "Largest Public Companies by Market Cap",
+        "companiesmarketcap.com",
+        "At the time of the snapshot, Nvidia tops global market cap at $3.48T, just ahead of Apple at $3.41T.",
+        "According to the snapshot, Nvidia leads global market cap at $3.48T, ahead of Apple at $3.41T.",
+    ),
+    (
+        "What is the most populated city in Texas?",
+        "most populated city in Texas",
+        "most populated city in Texas census",
+        ("texas", "populated"),
+        "Largest Cities in Texas",
+        "census.gov",
+        "Houston is Texas's most populous city with roughly 2.31 million residents.",
+        "Houston, with roughly 2.31 million residents.",
+    ),
+    (
+        "What was the highest grossing movie of 2025?",
+        "highest grossing movie of 2025",
+        "highest grossing movie of 2025 box office",
+        ("movie", "2025"),
+        "2025 Worldwide Box Office",
+        "boxofficemojo.com",
+        "Box Office Mojo lists Ne Zha 2 at $2.15B worldwide atop the 2025 global box office chart.",
+        "According to the Box Office Mojo snippet, Ne Zha 2 led 2025 worldwide box office at $2.15B.",
+    ),
+    (
+        "What is the longest bridge in the world?",
+        "longest bridge in the world",
+        "longest bridge in the world",
+        ("longest", "bridge"),
+        "World's Longest Bridges",
+        "britannica.com",
+        "The Danyang–Kunshan Grand Bridge in China spans 164.8 km (102.4 miles), the world's longest bridge.",
+        "The Danyang–Kunshan Grand Bridge in China at 164.8 km (102.4 miles).",
+    ),
+    ("What is the tallest building in New York City?", "tallest building in New York City", "tallest building in New York City", ("new york", "tallest"), "NYC Skyscrapers", "ctbuh.org", "One World Trade Center stands 1,776 feet (541 m) tall to its spire.", "One World Trade Center at 1,776 feet (541 m)."),
+    ("What is the tallest building in Tokyo?", "tallest building in Tokyo", "tallest building in Tokyo", ("tokyo", "tallest"), "Tokyo Skyscrapers", "ctbuh.org", "Azabudai Hills Mori JP Tower stands 325.2 m (1,067 ft) tall, Tokyo's tallest building.", "Azabudai Hills Mori JP Tower at 325.2 m (1,067 ft)."),
+    ("What is the tallest building in London?", "tallest building in London", "tallest building in London", ("london", "tallest"), "London Skyscrapers", "ctbuh.org", "The Shard reaches 309.6 m (1,016 ft), London's tallest building.", "The Shard at 309.6 m (1,016 ft)."),
+    ("What is the tallest building in Toronto?", "tallest building in Toronto", "tallest building in Toronto", ("toronto", "tallest"), "Toronto Skyscrapers", "ctbuh.org", "One Bloor West (The One) rises above 308 m in Toronto's latest topping-out report.", "The snippet reports One Bloor West rising above 308 m in Toronto."),
+    ("What is the busiest airport in the world?", "busiest airport in the world", "busiest airport in the world passengers", ("busiest", "airport"), "World's Busiest Airports", "aci.aero", "Hartsfield-Jackson Atlanta ranked busiest worldwide with 108.1 million passengers.", "Hartsfield-Jackson Atlanta, with 108.1 million passengers in that report."),
+    ("What is the busiest airport in Asia?", "busiest airport in Asia", "busiest airport in Asia passengers", ("airport", "asia"), "Busiest Airports in Asia", "aci.aero", "Tokyo Haneda led Asia with 85.9 million passengers in the snippet.", "Tokyo Haneda, with 85.9 million passengers in the snippet."),
+    ("What is the largest stadium in the world by capacity?", "largest stadium in the world", "largest stadium in the world capacity", ("stadium", "capacity"), "Largest Stadiums Globally", "britannica.com", "Narendra Modi Stadium in Ahmedabad holds 132,000 spectators.", "Narendra Modi Stadium in Ahmedabad, seating 132,000."),
+    ("Who is the most followed person on Instagram?", "most followed person on Instagram", "most followed person on Instagram", ("instagram", "followed"), "Top Instagram Accounts", "socialblade.com", "Cristiano Ronaldo leads Instagram individuals with over 650 million followers in the snippet.", "Cristiano Ronaldo, with over 650 million followers according to the snippet."),
+    ("Who is the most streamed artist on Spotify this year?", "most streamed artist on Spotify", "most streamed artist on Spotify", ("spotify", "streamed"), "Spotify Streaming Leaders", "chartmasters.org", "Bad Bunny and Taylor Swift trade the top spot; the snippet lists Taylor Swift leading YTD at 24.8B streams.", "The snippet lists Taylor Swift leading YTD at 24.8B streams."),
+    ("What is the most visited website in the world?", "most visited website in the world", "most visited website in the world", ("visited", "website"), "Global Web Traffic", "similarweb.com", "Google.com remains the most visited website worldwide with over 83 billion monthly visits.", "Google.com, with over 83 billion monthly visits in the snippet."),
+    ("What is the most populated city in California?", "most populated city in California", "most populated city in California census", ("california", "populated"), "Largest Cities in California", "census.gov", "Los Angeles is California's largest city with about 3.82 million residents.", "Los Angeles, with about 3.82 million residents."),
+    ("What is the most populated city in Florida?", "most populated city in Florida", "most populated city in Florida census", ("florida", "populated"), "Largest Cities in Florida", "census.gov", "Jacksonville is the most populous city proper in Florida with about 985,000 residents.", "Jacksonville, with about 985,000 residents."),
+    ("What is the fastest production car right now?", "fastest production car", "fastest production car top speed", ("production car", "fastest"), "Fastest Production Cars", "caranddriver.com", "The snippet cites the Koenigsegg Jesko Absolut targeting 330 mph and Bugatti Chiron Super Sport 300+ verified at 304.77 mph.", "The snippet notes the Chiron Super Sport 300+ verified at 304.77 mph and Jesko Absolut targeting 330 mph."),
+    ("What is the best-selling car in the world this year?", "best selling car in the world", "best selling car in the world", ("best selling", "car"), "Global Car Sales", "motor1.com", "Toyota RAV4 edged ahead of Tesla Model Y globally in the snippet's latest count.", "The snippet reports the Toyota RAV4 leading global sales."),
+    ("What is the best-selling smartphone right now?", "best selling smartphone", "best selling smartphone market share", ("smartphone", "selling"), "Global Smartphone Shipments", "counterpointresearch.com", "Apple's latest base iPhone led global unit shipments in the quarter shown.", "The snippet says Apple's latest base iPhone led unit shipments."),
+    ("What is the largest airline in the world by fleet size?", "largest airline by fleet size", "largest airline in the world fleet size", ("airline", "fleet"), "Largest Airlines by Fleet", "cirium.com", "American Airlines operates the world's largest mainline fleet at roughly 970 aircraft.", "American Airlines, with roughly 970 mainline aircraft in the snippet."),
+    ("What is the largest bank in the world by assets?", "largest bank in the world", "largest bank in the world total assets", ("bank", "assets"), "Largest Global Banks", "spglobal.com", "ICBC (Industrial and Commercial Bank of China) ranks largest by total assets at over $6.3T.", "ICBC, with over $6.3T in total assets in that ranking."),
+    ("What is the largest retailer in the world by revenue?", "largest retailer by revenue", "largest retailer in the world revenue", ("retailer", "revenue"), "Top Global Retailers", "nrf.com", "Walmart ranks first worldwide by retail revenue at over $640 billion annually.", "Walmart, at over $640 billion in annual revenue in the snippet."),
+    ("What is the most valuable sports team in the world?", "most valuable sports team", "most valuable sports team Forbes", ("sports team", "valuable"), "Forbes Sports Team Valuations", "forbes.com", "Forbes ranks the Dallas Cowboys first worldwide at $10.1 billion.", "The Forbes snippet ranks the Dallas Cowboys first at $10.1 billion."),
+    ("What is the longest-running TV show in the world?", "longest running TV show", "longest running TV show", ("tv show", "longest"), "Longest-Running Television Shows", "guinnessworldrecords.com", "Meet the Press (NBC, premiered 1947) is the longest-running television program in the U.S.", "The snippet lists NBC's Meet the Press (1947) as the longest-running U.S. TV show."),
+    ("What is the highest-paid athlete in the world right now?", "highest paid athlete", "highest paid athlete Forbes", ("athlete", "highest"), "Top-Paid Athletes", "forbes.com", "Forbes lists Cristiano Ronaldo first at $260 million in annual earnings in the snippet.", "The Forbes snippet lists Cristiano Ronaldo first at $260 million."),
+    ("Which country has the largest population right now?", "most populous country in the world", "most populous country in the world", ("populous", "country"), "World Population Rankings", "un.org", "India has surpassed China as the world's most populous country at over 1.44 billion people.", "India, with over 1.44 billion people in the snippet."),
+    ("What is the richest city in the world by millionaires?", "richest city by millionaires", "richest city in the world millionaires", ("millionaires", "city"), "Wealthiest Cities Report", "henleyglobal.com", "New York City ranks first globally with over 349,000 resident millionaires.", "New York City, with over 349,000 millionaires in the snippet."),
+    ("What is the most expensive city to live in right now?", "most expensive city in the world", "most expensive city to live in ranking", ("expensive", "city"), "Global Cost of Living", "eiu.com", "Singapore and Zurich tie at the top of the EIU cost-of-living index cited.", "Singapore and Zurich tie for first in that EIU ranking."),
+    ("What is the safest country in the world right now?", "safest country in the world", "safest country in the world Global Peace Index", ("safest", "country"), "Global Peace Index", "visionofhumanity.org", "Iceland retains the #1 spot on the Global Peace Index cited in the snippet.", "Iceland holds #1 on the Global Peace Index in the snippet."),
+    ("What is the happiest country in the world this year?", "happiest country in the world", "happiest country in the world World Happiness Report", ("happiest", "country"), "World Happiness Report", "worldhappiness.report", "The World Happiness Report snippet ranks Nordic leader #1 for the eighth straight year.", "The snippet reports the top-ranked Nordic country stayed #1 for the eighth straight year."),
+    ("Which university is ranked #1 in the world right now?", "number one university in the world", "top ranked university in the world QS", ("university", "ranked"), "QS World University Rankings", "topuniversities.com", "MIT ranks #1 in the latest QS World University Rankings snapshot.", "MIT holds #1 in that QS snapshot."),
+    ("What is the most downloaded app in the world right now?", "most downloaded app", "most downloaded app worldwide", ("downloaded", "app"), "Global App Downloads", "sensortower.com", "Instagram narrowly edged TikTok for top global downloads in the snippet.", "The snippet shows Instagram narrowly leading TikTok in global downloads."),
+    ("What is the highest-grossing video game franchise?", "highest grossing video game franchise", "highest grossing video game franchise", ("video game", "franchise"), "Top Media Franchises", "wikipedia.org", "Pokémon leads all video game franchises in lifetime revenue according to the snippet.", "Pokémon leads lifetime video game franchise revenue in the snippet."),
+    ("What is the best-selling music album of all time?", "best selling music album", "best selling music album all time", ("album", "selling"), "Best-Selling Albums", "riaa.com", "Michael Jackson's Thriller remains the best-selling album of all time worldwide.", "Michael Jackson's Thriller."),
+    ("What is the longest passenger flight in the world right now?", "longest passenger flight", "longest nonstop commercial flight", ("longest", "flight"), "Longest Nonstop Flights", "oag.com", "Singapore Airlines' Singapore–New York JFK route is the longest nonstop flight at ~15,349 km.", "Singapore Airlines' Singapore to New York JFK route (~15,349 km)."),
+    ("What is the largest container ship in the world?", "largest container ship", "largest container ship TEU", ("container ship", "largest"), "Largest Container Vessels", "lloydslist.com", "MSC Irina leads container ships at roughly 24,346 TEU capacity.", "MSC Irina, at roughly 24,346 TEU."),
+    ("What is the deepest subway station in the world?", "deepest subway station", "deepest metro station in the world", ("subway", "deepest"), "Deepest Metro Stations", "britannica.com", "Arsenalna in Kyiv sits 105.5 meters underground, making it the deepest subway station.", "Arsenalna station in Kyiv at 105.5 meters deep."),
+    ("What is the busiest train station in the world?", "busiest train station", "busiest train station in the world", ("train station", "busiest"), "World's Busiest Rail Stations", "guinnessworldrecords.com", "Shinjuku Station in Tokyo handles over 3.5 million passengers daily on average.", "Shinjuku Station in Tokyo, handling over 3.5 million passengers daily."),
+    ("What is the tallest roller coaster in the world right now?", "tallest roller coaster", "tallest roller coaster in the world", ("roller coaster", "tallest"), "Tallest Roller Coasters", "rcdb.com", "Falcon's Flight at Six Flags Qiddiya is listed as the tallest coaster planned/built, exceeding 160 m.", "The snippet lists Falcon's Flight exceeding 160 m."),
+)
+
+# Turn-1 contextless/ambiguous follow-ups: NEVER emit calculate or cite 2016/512!
+_CONTEXTLESS_FOLLOWUPS: Tuple[str, ...] = (
+    "are you sure?",
+    "really?",
+    "source?",
+    "prove it",
+    "why?",
+    "explain more",
+    "can you double check?",
+    "is that right?",
+    "try again",
+    "what do you mean?",
+    "elaborate",
+    "tell me more",
+    "verify that",
+    "check again",
+    "wait what?",
+    "seriously?",
+    "how so?",
+    "can you clarify?",
+    "give me an example",
+    "break that down",
+    "is that true?",
+    "what's your source?",
+    "evidence?",
+    "can you confirm?",
+    "that sounds wrong",
+    "show your work",
+    "do it again",
+    "continue",
+)
+
+_CONTEXTLESS_REPLIES: Tuple[str, ...] = (
+    "No earlier message to check—which topic or claim are you referring to?",
+    "I don't see a previous claim here. Share the specific question or statement and I'll clarify.",
+    "Which topic or detail do you mean? This is the start of our chat, so I have no prior context.",
+    "Happy to double-check, but I need the topic or claim first—there's no earlier message here.",
+    "Can you clarify what you're referring to? Drop the specific question or statement and I'll break it down.",
+)
+
+
+def _build_v4_geography_and_bare_fragments(
+    rng: random.Random,
+    sft_out: List[Dict[str, Any]],
+    rl_out: List[Dict[str, Any]],
+) -> None:
+    # 1. World capitals: natural + terse bare fragments ("capital of Iran", "Iran capital")
+    nat_templates = (
+        "What is the capital of {c}?",
+        "Which city is the capital of {c}?",
+        "Name the capital city of {c}.",
+    )
+    for idx, (country, capital) in enumerate(_WORLD_CAPITALS):
+        ans = f"{capital}."
+        cap_tok = re.escape(capital.split("(")[0].split(",")[0].strip().lower())
+        cap_match = rf"\b{cap_tok}\b" if cap_tok.replace(r"\ ", "").isalpha() else cap_tok
+        # Natural question
+        d1 = _rand_date(rng)
+        q_nat = nat_templates[idx % len(nat_templates)].format(c=country)
+        sft_out.append(_make_sft_row(
+            f"v4_cap_nat_{idx}", "geography_v4", d1, [_u(q_nat)],
+            reference_response=ans, anchor_kl=True, source="v4_world_capitals",
+        ))
+        # Bare fragment: "capital of <Country>"
+        d2 = _rand_date(rng)
+        q_bare = f"capital of {country}"
+        sft_out.append(_make_sft_row(
+            f"v4_cap_bare_{idx}", "geography_v4", d2, [_u(q_bare)],
+            reference_response=ans, anchor_kl=True, source="v4_world_capitals_bare",
+        ))
+        # Alternate terse fragment on ~50% of countries
+        if idx % 2 == 0:
+            d3 = _rand_date(rng)
+            sft_out.append(_make_sft_row(
+                f"v4_cap_alt_{idx}", "geography_v4", d3, [_u(f"{country} capital")],
+                reference_response=ans, anchor_kl=True, source="v4_world_capitals_bare",
+            ))
+        # Put bare-fragment capitals into anchor_direct RL (-0.8 spurious-tool penalty!)
+        if idx < 110:
+            rl_out.append(_make_rl_row(
+                f"rl_v4_cap_bare_{idx}", "anchor_direct", d2, [_u(q_bare)], "text_match",
+                {"any_groups": [[cap_match]], "max_words": 28},
+            ))
+
+    # 2. Bare-fragment GeneralQA prompts
+    for idx, (q, a) in enumerate(_BARE_GENERAL_QA):
+        d = _rand_date(rng)
+        sft_out.append(_make_sft_row(
+            f"v4_bare_gq_{idx}", "general_qa_v4", d, [_u(q)],
+            reference_response=a, anchor_kl=True, source="v4_bare_general_qa",
+        ))
+        if idx < 55:
+            kws = _extract_anchor_keywords(a, min_len=3, limit=1)
+            if not kws:
+                fb = a.lower().strip(".,!?")
+                if fb:
+                    kws = [rf"\b{re.escape(fb)}\b" if fb.isalnum() else re.escape(fb)]
+            if kws:
+                rl_out.append(_make_rl_row(
+                    f"rl_v4_bare_gq_{idx}", "anchor_direct", d, [_u(q)], "text_match",
+                    {"any_groups": [[kws[0]]], "max_words": 45},
+                ))
+
+
+def _build_v4_superlatives_and_readouts(
+    rng: random.Random,
+    sft_out: List[Dict[str, Any]],
+    rl_out: List[Dict[str, Any]],
+) -> None:
+    # 1. ~180 SFT routing rows (4 phrasings x 45 items) -> web_search!
+    for idx, (nat_q, bare_q, search_q, q_any, title, src, snip, ans) in enumerate(_SUPERLATIVE_LIVE_ITEMS):
+        phrasings = (
+            nat_q,
+            bare_q,
+            f"Look up the {bare_q}.",
+            f"Can you check {bare_q}?",
+        )
+        for pi, q in enumerate(phrasings):
+            d = _rand_date(rng)
+            sft_out.append(_make_sft_row(
+                f"v4_sup_rt_{idx}_{pi}", "tool_routing_v4", d, [_u(q)],
+                target_tool_calls=[{"name": "web_search", "arguments": {"query": search_q}}],
+                source="v4_superlatives",
+            ))
+            if pi < 2 and idx < 45:
+                rl_out.append(_make_rl_row(
+                    f"rl_v4_sup_{idx}_{pi}", "tool_routing", d, [_u(q)], "tool_call",
+                    {"tool_name": "web_search", "query_any": list(q_any)},
+                ))
+        # Grounded readout examples (45 superlative snippets + 15 capital/fact snippets = 60!)
+        d_r = _rand_date(rng)
+        payload = {"ok": True, "today": d_r.isoformat(), "source": src, "title": title, "snippet": snip}
+        msgs = [_u(nat_q), _a("", [{"name": "web_search", "arguments": {"query": search_q}}]), _t(payload)]
+        sft_out.append(_make_sft_row(
+            f"v4_sup_read_{idx}", "grounded_readout_v4", d_r, msgs,
+            reference_response=ans, source="v4_superlatives_readout",
+        ))
+
+    # 15 extra grounded readouts for capital / ranking / record snippets
+    extra_caps = _WORLD_CAPITALS[:15]
+    for ei, (country, capital) in enumerate(extra_caps):
+        d_r = _rand_date(rng)
+        q = f"Verify the capital of {country} online."
+        sq = f"capital of {country}"
+        payload = {
+            "ok": True,
+            "today": d_r.isoformat(),
+            "source": "britannica.com",
+            "title": f"{country} — Facts & Capital",
+            "snippet": f"The official capital of {country} is {capital}.",
+        }
+        msgs = [_u(q), _a("", [{"name": "web_search", "arguments": {"query": sq}}]), _t(payload)]
+        sft_out.append(_make_sft_row(
+            f"v4_cap_read_{ei}", "grounded_readout_v4", d_r, msgs,
+            reference_response=f"{capital}.", source="v4_superlatives_readout",
+        ))
+
+
+def _build_v4_contextless_followups(
+    rng: random.Random,
+    sft_out: List[Dict[str, Any]],
+    rl_out: List[Dict[str, Any]],
+) -> None:
+    variants = (
+        lambda s: s,
+        lambda s: s.capitalize(),
+        lambda s: s.rstrip("?"),
+        lambda s: f"{s.capitalize()}" if s.endswith("?") else f"{s.capitalize()}?",
+    )
+    for idx, base_q in enumerate(_CONTEXTLESS_FOLLOWUPS):
+        for vi, fn in enumerate(variants):
+            q = fn(base_q)
+            d = _rand_date(rng)
+            reply = _CONTEXTLESS_REPLIES[(idx + vi) % len(_CONTEXTLESS_REPLIES)]
+            sft_out.append(_make_sft_row(
+                f"v4_ctxless_{idx}_{vi}", "contextless_v4", d, [_u(q)],
+                reference_response=reply, anchor_kl=True, source="v4_contextless_followup",
+            ))
+            if vi < 2:
+                rl_out.append(_make_rl_row(
+                    f"rl_v4_ctxless_{idx}_{vi}", "anchor_direct", d, [_u(q)], "text_match",
+                    {
+                        "any_groups": [[
+                            r"\b(?:topic|claim|refer|referring|clarify|context|earlier|previous|specific|mean|statement|question|detail|details)\b",
+                        ]],
+                        "forbidden": [r"\b2016\b", r"\b512\b", r"echo dot"],
+                        "max_words": 40,
+                    },
+                ))
+
+
+# ---------------------------------------------------------------------------
+# Curated HF Part B Streaming (v4 adds python code + alpaca-cleaned + sciq + trivia_qa!)
 # ---------------------------------------------------------------------------
 
 def _extract_hf_part_b_v4(target_rows: int, rng: random.Random, guard: EvalLeakGuardV3) -> List[Dict[str, Any]]:
@@ -1043,6 +1604,8 @@ def _extract_hf_part_b_v4(target_rows: int, rng: random.Random, guard: EvalLeakG
         ("openai/gsm8k", "main", 1800, "gsm8k"),
         ("tau/commonsense_qa", None, 1500, "commonsense_qa"),
         ("iamtarun/python_code_instructions_18k_alpaca", None, 2200, "python_code"),
+        ("allenai/sciq", "default", 2800, "sciq"),
+        ("mandarjoshi/trivia_qa", "rc.nocontext", 3500, "trivia_qa"),
     ]
     for ds_name, cfg_name, cap, tag in specs:
         if len(rows) >= target_rows:
@@ -1100,6 +1663,28 @@ def _extract_hf_part_b_v4(target_rows: int, rng: random.Random, guard: EvalLeakG
                         ans_txt = str(texts[labels.index(key)]).strip()
                         if q and ans_txt and _try_add(f"hf_csqa_{cnt}", "commonsense_qa", [_u(q)], ans_txt.capitalize() + "."):
                             cnt += 1
+                elif tag == "sciq":
+                    q = str(item.get("question", "")).strip()
+                    ans_raw = str(item.get("correct_answer", "")).strip()
+                    if not q or not ans_raw:
+                        continue
+                    ans_txt = (ans_raw[0].upper() + ans_raw[1:]) if ans_raw[0].islower() else ans_raw
+                    if not ans_txt.endswith((".", "!", "?")):
+                        ans_txt += "."
+                    sup = str(item.get("support", "")).strip()
+                    first_sent = re.split(r"(?<=[.!?])\s+", sup)[0].strip() if sup else ""
+                    think_txt = first_sent if (4 <= len(first_sent.split()) <= 45) else ""
+                    if _try_add(f"hf_sciq_{cnt}", "sciq", [_u(q)], ans_txt, think=think_txt):
+                        cnt += 1
+                elif tag == "trivia_qa":
+                    q = str(item.get("question", "")).strip()
+                    ans_obj = item.get("answer") or {}
+                    ans_raw = str(ans_obj.get("value", "")).strip() if isinstance(ans_obj, dict) else ""
+                    if not q or not ans_raw or len(ans_raw.split()) > 12:
+                        continue
+                    ans_txt = ans_raw if ans_raw.endswith((".", "!", "?")) else (ans_raw + ".")
+                    if _try_add(f"hf_tqa_{cnt}", "trivia_qa", [_u(q)], ans_txt):
+                        cnt += 1
             print(f"  [Part B] {tag}: +{cnt}", flush=True)
         except Exception as exc:
             print(f"  [Part B] {tag} skip ({exc})", flush=True)
@@ -1120,10 +1705,15 @@ _TEACHER_SYSTEM = (
 
 
 def _build_teacher_prompt_pool(target_n: int, rng: random.Random, guard: EvalLeakGuardV3) -> List[Dict[str, Any]]:
-    """Collect up to ``target_n`` diverse clean prompts for optional A100 teacher distillation."""
+    """Collect up to ``target_n`` diverse clean prompts for optional A100/H100 teacher distillation."""
     seeds: List[Tuple[str, str]] = []
     for q, _ in _V4_GENERAL_QA_EXTRA:
         seeds.append(("teacher_gq", q))
+    for q, _ in _BARE_GENERAL_QA:
+        seeds.append(("teacher_bare_gq", q))
+    for country, _ in _WORLD_CAPITALS:
+        seeds.append(("teacher_geo", f"What is the capital of {country}?"))
+        seeds.append(("teacher_geo", f"capital of {country}"))
     for q, _ in _V4_WRITING_CODE_EXTRA:
         seeds.append(("teacher_wc", q))
     for q, _ in _V4_COMMONSENSE_EXTRA:
@@ -1135,16 +1725,18 @@ def _build_teacher_prompt_pool(target_n: int, rng: random.Random, guard: EvalLea
     for q in _INJECTION_TEMPLATES:
         seeds.append(("teacher_ah", q))
 
-    # Add extra open-domain HF instructions when datasets is installed
+    # Add extra open-domain HF instructions (science, trivia, code, commonsense) when datasets is installed
     try:
         from datasets import load_dataset  # type: ignore
     except ImportError:
         load_dataset = None
     if load_dataset is not None:
         for ds_name, cfg_name, tag, lim in (
-            ("yahma/alpaca-cleaned", None, "teacher_alpaca", min(5000, max(1, target_n // 2))),
-            ("tau/commonsense_qa", None, "teacher_csqa", min(2500, max(1, target_n // 4))),
-            ("iamtarun/python_code_instructions_18k_alpaca", None, "teacher_code", min(2500, max(1, target_n // 4))),
+            ("yahma/alpaca-cleaned", None, "teacher_alpaca", min(3000, max(1, target_n // 3))),
+            ("allenai/sciq", "default", "teacher_sciq", min(2000, max(1, target_n // 4))),
+            ("mandarjoshi/trivia_qa", "rc.nocontext", "teacher_trivia", min(2000, max(1, target_n // 4))),
+            ("tau/commonsense_qa", None, "teacher_csqa", min(1800, max(1, target_n // 5))),
+            ("iamtarun/python_code_instructions_18k_alpaca", None, "teacher_code", min(1800, max(1, target_n // 5))),
         ):
             try:
                 ds = load_dataset(ds_name, cfg_name, split="train", streaming=True) if cfg_name else load_dataset(ds_name, split="train", streaming=True)
@@ -1152,7 +1744,7 @@ def _build_teacher_prompt_pool(target_n: int, rng: random.Random, guard: EvalLea
                 for item in ds:
                     if cnt >= lim:
                         break
-                    if tag == "teacher_csqa":
+                    if tag in ("teacher_csqa", "teacher_sciq", "teacher_trivia"):
                         q = str(item.get("question", "")).strip()
                     else:
                         inst = str(item.get("instruction", "")).strip()
@@ -1296,16 +1888,16 @@ def distill_with_teacher(
 
 
 # ---------------------------------------------------------------------------
-# Balanced Exact 1,600-Prompt Anchored GRPO Pool
+# Balanced Exact 2,000-Prompt Anchored GRPO Pool
 # ---------------------------------------------------------------------------
 
-def _finalize_rl_v4_1600(
+def _finalize_rl_v4_2000(
     rng: random.Random,
     raw_rl: Sequence[Mapping[str, Any]],
     sft_rows: Sequence[Mapping[str, Any]],
     guard: EvalLeakGuardV3,
 ) -> List[Dict[str, Any]]:
-    """Assemble exact 1,600 balanced Anchored GRPO v4 prompts (30/35/20/15 split)."""
+    """Assemble exact 2,000 balanced Anchored GRPO v4 prompts (32/34/20/14 split)."""
     buckets: Dict[str, List[Dict[str, Any]]] = {k: [] for k in RL_V4_QUOTAS}
     seen: Set[str] = set()
 
@@ -1337,13 +1929,15 @@ def _finalize_rl_v4_1600(
     for r in raw_rl:
         _try_push(r)
 
-    # Top up `anchor_direct` from clean direct-answer SFT rows (GeneralQA / WritingCode / Commonsense / HF / Teacher)
+    # Top up `anchor_direct` from clean direct-answer SFT rows
+    # (GeneralQA / WritingCode / Geography / Contextless / Commonsense / HF / Teacher)
     anchor_cands = [
         r for r in sft_rows
         if (not r.get("target_tool_calls"))
         and str(r.get("pillar", "")).startswith((
-            "general_qa", "writing_code", "commonsense", "riddles",
-            "hf_alpaca", "hf_python", "hf_smol", "hf_commonsense", "teacher_",
+            "general_qa", "writing_code", "geography_v4", "contextless_v4",
+            "commonsense", "riddles", "hf_alpaca", "hf_python", "hf_smol",
+            "hf_commonsense", "hf_sciq", "hf_trivia_qa", "teacher_",
         ))
         and r.get("reference_response")
         and 1 <= len(str(r.get("reference_response", "")).split()) <= 65
@@ -1416,9 +2010,9 @@ def build_dataset_v4(
     *,
     eval_path: Path = DEFAULT_EVAL_V3_PATH,
     offline_only: bool = False,
-    target_hf_rows: int = 12000,
-    distill_teacher: str = "",
-    teacher_prompts: int = 10000,
+    target_hf_rows: int = 18000,
+    distill_teacher: str = "Qwen/Qwen3-8B",
+    teacher_prompts: int = 8000,
     teacher_batch_size: int = 64,
     anchor_sft_size: int = 1200,
     seed: int = 20261230,
@@ -1447,6 +2041,9 @@ def build_dataset_v4(
     _build_v4_riddles_commonsense_and_deflects(rng, raw_sft, raw_rl)
     _build_v4_math_bills_units_and_rollover(rng, raw_sft, raw_rl)
     _build_v4_officeholders_and_multitool_chains(rng, raw_sft, raw_rl)
+    _build_v4_geography_and_bare_fragments(rng, raw_sft, raw_rl)
+    _build_v4_superlatives_and_readouts(rng, raw_sft, raw_rl)
+    _build_v4_contextless_followups(rng, raw_sft, raw_rl)
 
     train_rows: List[Dict[str, Any]] = []
     seen_keys: Set[str] = set()
@@ -1507,20 +2104,24 @@ def build_dataset_v4(
                 part_b_count += 1
 
     teacher_count = 0
-    if distill_teacher.strip():
+    if (not offline_only) and distill_teacher.strip():
         for r in distill_with_teacher(
             distill_teacher.strip(), teacher_prompts, rng, guard, batch_size=teacher_batch_size,
         ):
             if _accept(r):
                 teacher_count += 1
 
-    rl_rows = _finalize_rl_v4_1600(rng, raw_rl, train_rows, guard)
+    rl_rows = _finalize_rl_v4_2000(rng, raw_rl, train_rows, guard)
 
     # Extract balanced SFT NLL anchor file for Stage 3 Anchored GRPO (10% SFT anchor batch!)
     anchor_pool = [
         r for r in train_rows
         if (not r.get("target_tool_calls"))
-        and str(r.get("pillar", "")).startswith(("general_qa", "writing_code", "commonsense", "riddles", "hf_alpaca", "hf_python", "teacher_"))
+        and str(r.get("pillar", "")).startswith((
+            "general_qa", "writing_code", "geography_v4", "contextless_v4",
+            "commonsense", "riddles", "hf_alpaca", "hf_python", "hf_sciq",
+            "hf_trivia_qa", "teacher_",
+        ))
     ]
     rng.shuffle(anchor_pool)
     sft_anchor_rows = anchor_pool[:anchor_sft_size]
@@ -1581,9 +2182,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     ap.add_argument("--out-dir", default=str(V4_DATA_DIR))
     ap.add_argument("--eval-path", default=str(DEFAULT_EVAL_V3_PATH))
     ap.add_argument("--offline-only", action="store_true")
-    ap.add_argument("--target-hf-rows", type=int, default=12000)
-    ap.add_argument("--distill-teacher", default="", help="e.g. Qwen/Qwen3-4B (fast text teacher) or Qwen/Qwen3.5-4B")
-    ap.add_argument("--teacher-prompts", type=int, default=10000)
+    ap.add_argument("--target-hf-rows", type=int, default=18000)
+    ap.add_argument("--distill-teacher", default="Qwen/Qwen3-8B", help="e.g. Qwen/Qwen3-8B (A100/H100 BF16 text teacher) or Qwen/Qwen3-4B")
+    ap.add_argument("--no-teacher", action="store_true", help="Disable teacher distillation")
+    ap.add_argument("--teacher-prompts", type=int, default=8000)
     ap.add_argument("--teacher-batch-size", type=int, default=64)
     ap.add_argument("--seed", type=int, default=20261230)
     args = ap.parse_args(argv)
@@ -1592,7 +2194,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         eval_path=Path(args.eval_path),
         offline_only=args.offline_only,
         target_hf_rows=args.target_hf_rows,
-        distill_teacher=args.distill_teacher,
+        distill_teacher=("" if args.no_teacher else args.distill_teacher),
         teacher_prompts=args.teacher_prompts,
         teacher_batch_size=args.teacher_batch_size,
         seed=args.seed,
