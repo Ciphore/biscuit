@@ -4,33 +4,33 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#08080a">
-<meta name="description" content="Biscuit AI v5 Gigabrain — Qwen3.5-532M (W4A5 + Native MTP-1 + 124k eMMC Flash) running local zero-malloc ARMv8.0 NEON inference on a 2016 Amazon Echo Dot (512 MiB RAM) with token X-ray, FSM mask, and PMUv3 telemetry.">
+<meta name="description" content="Biscuit AI v5.1 Poke-GigaBrain — Qwen3.5-532M (299.3 MiB, W4A5 + Native MTP-1 + 124k eMMC Flash) running local zero-malloc ARMv8.0 NEON inference on a 2016 Amazon Echo Dot (512 MiB RAM) with token X-ray, FSM mask, and PMUv3 telemetry.">
 <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1">
 <meta name="author" content="Ciphore">
 <link rel="canonical" href="https://biscuit.ciphore.com/ai">
 <meta property="og:site_name" content="Project Biscuit">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://biscuit.ciphore.com/ai">
-<meta property="og:title" content="Biscuit AI v5 Gigabrain — Qwen3.5-532M on a 2016 Echo Dot">
-<meta property="og:description" content="Qwen3.5-532M W4A5 + Native MTP-1 (10.03 tok/s, 2.00× live) + 124k BFIX v1 eMMC Flash Encyclopedia, 15/15 anti-hallucination, and 321 MiB free RAM on a 512 MiB Echo Dot.">
+<meta property="og:title" content="Biscuit AI v5.1 Poke-GigaBrain — Qwen3.5-532M on a 2016 Echo Dot">
+<meta property="og:description" content="4-way persona-conditioned Qwen3.5-9B W4A5 distill (299.3 MiB): eval_poke_30 93.3% (28/30, 0 slop, 0 leaks), 15/15 LiveFacts &amp; AntiHallucination, MTP-1 2.853/2.827, and 124k BFIX v1 eMMC Flash on a 512 MiB Echo Dot.">
 <meta property="og:image" content="https://biscuit.ciphore.com/og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="Biscuit AI v5 Gigabrain — Qwen3.5-532M on a 2016 Echo Dot">
-<meta name="twitter:description" content="W4A5 + Native MTP-1 + 124k eMMC Flash Encyclopedia, zero-key live tools, token X-ray, FSM grammar masking, LED ring control, and PMUv3 telemetry.">
+<meta name="twitter:title" content="Biscuit AI v5.1 Poke-GigaBrain — Qwen3.5-532M on a 2016 Echo Dot">
+<meta name="twitter:description" content="eval_poke_30 93.3% (28/30, 0 slop, 0 leaks), 15/15 LiveFacts &amp; AntiHallucination, MTP-1 2.853/2.827, 124k eMMC Flash, live edgy banter, multi-turn memory, and 8 interactive widgets.">
 <meta name="twitter:image" content="https://biscuit.ciphore.com/og.png">
-<title>Biscuit AI v5 Gigabrain — Qwen3.5-532M on a 2016 Echo Dot</title>
+<title>Biscuit AI v5.1 Poke-GigaBrain — Qwen3.5-532M on a 2016 Echo Dot</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
   "@type": "WebApplication",
-  "name": "Biscuit AI v5 Gigabrain",
+  "name": "Biscuit AI v5.1 Poke-GigaBrain",
   "url": "https://biscuit.ciphore.com/ai",
   "applicationCategory": "DeveloperApplication",
   "operatingSystem": "Web (Linux 7.0-rc6 aarch64 on Amazon Echo Dot 2nd Gen)",
-  "description": "Local zero-malloc ARMv8.0 NEON inference (Qwen3.5-532M W4A5 + Native MTP-1 + 124k BFIX v1 eMMC Flash, 299.3 MiB) inside 512 MiB RAM on a 2016 Echo Dot.",
+  "description": "Local zero-malloc ARMv8.0 NEON inference (Qwen3.5-532M v5.1 Poke-GigaBrain, 4-way persona-conditioned Qwen3.5-9B W4A5 distill + Native MTP-1 + 124k BFIX v1 eMMC Flash, 299.3 MiB) inside 512 MiB RAM on a 2016 Echo Dot.",
   "author": { "@type": "Person", "name": "Ciphore" },
   "isPartOf": { "@type": "WebSite", "name": "Project Biscuit", "url": "https://biscuit.ciphore.com/" }
 }
@@ -53,7 +53,7 @@
 <div class="mini-ring-core"><span class="mute-led" id="muteLed" aria-label="Thinking indicator"></span></div>
 </div>
 <span class="brand-title">Biscuit AI</span>
-<span class="brand-sub" id="modelBadge">v5 Gigabrain · Qwen3.5-532M · W4A5 + MTP-1</span>
+<span class="brand-sub" id="modelBadge">v5.1 Poke-GigaBrain · Qwen3.5-532M · W4A5 + MTP-1</span>
 </div>
 </div>
 <div class="top-right">
@@ -124,7 +124,7 @@
 <div class="empty-hero">
 <div class="empty-ring" aria-hidden="true"></div>
 <h2>What should Biscuit run?</h2>
-<p>v5 Gigabrain · Qwen3.5-532M · W4A5 + Native MTP-1 + 124k eMMC Flash</p>
+<p>v5.1 Poke-GigaBrain · Qwen3.5-532M · W4A5 + Native MTP-1 + 124k eMMC Flash</p>
 </div>
 <div class="starter-grid" aria-label="Suggested prompts">
 <button class="starter-card" type="button" data-prompt="Play Blinding Lights">
@@ -171,7 +171,7 @@
 <button class="cb-pill fsm-on" id="compFsmBtn" type="button" aria-pressed="true" title="FSM tool-call grammar mask">
 <span class="dot" aria-hidden="true"></span><span id="compFsmTxt">FSM</span>
 </button>
-<span class="cb-model" id="compModelChip">v5 Gigabrain · Q5</span>
+<span class="cb-model" id="compModelChip">v5.1 Poke-GigaBrain · Q5</span>
 </div>
 <div class="cb-right">
 <span class="cb-count" id="charCount">0 / 400</span>
@@ -301,15 +301,15 @@
 <span class="mono-badge cyan" id="mcQuant">Q4_0 + Q5_S8</span>
 </div>
 <div class="kv-pills">
-<span class="kv-pill hi"><span class="kv-k">Model</span><span class="kv-v" id="mcName">v5 Gigabrain</span></span>
+<span class="kv-pill hi"><span class="kv-k">Model</span><span class="kv-v" id="mcName">v5.1 Poke-GigaBrain</span></span>
 <span class="kv-pill"><span class="kv-k">Arch</span><span class="kv-v" id="mcArch">Qwen3.5</span></span>
 <span class="kv-pill"><span class="kv-k">KV</span><span class="kv-v" id="mcKv">Q8_0</span></span>
 <span class="kv-pill"><span class="kv-k">Size</span><span class="kv-v">299.3 MiB</span></span>
 <span class="kv-pill hi"><span class="kv-k">Ctx</span><span class="kv-v" id="mcCtx">1,024 tok</span></span>
-<span class="kv-pill hi"><span class="kv-k">MTP-1</span><span class="kv-v">2.00× live</span></span>
-<span class="kv-pill"><span class="kv-k">RAM</span><span class="kv-v">321 MiB free</span></span>
+<span class="kv-pill hi"><span class="kv-k">MTP-1</span><span class="kv-v">2.85 / 2.83×</span></span>
+<span class="kv-pill"><span class="kv-k">RAM</span><span class="kv-v">317–321 MiB</span></span>
 <span class="kv-pill"><span class="kv-k">Flash</span><span class="kv-v">124k eMMC</span></span>
-<span class="kv-pill"><span class="kv-k">Prefix</span><span class="kv-v" id="mcPrefix">305 tok</span></span>
+<span class="kv-pill"><span class="kv-k">Prefix</span><span class="kv-v" id="mcPrefix">231 tok</span></span>
 <span class="kv-pill"><span class="kv-k">Vocab</span><span class="kv-v" id="mcVocab">32,768</span></span>
 <span class="kv-pill"><span class="kv-k">Depth</span><span class="kv-v" id="mcLayers">24L · 18+6</span></span>
 </div>
@@ -320,22 +320,23 @@
 <details class="card drawer">
 <summary>
 <span class="dr-left"><span class="dr-chev" aria-hidden="true"></span><span class="dr-title">Ablation Ledger</span></span>
-<span class="dr-meta">v5 85% · v4 87% · NoHall 15/15 · MTP-1 2.83×</span>
+<span class="dr-meta">Poke30 93.3% (28/30) · v3_100 81.0% · 15/15 NoHall · MTP-1 2.853×</span>
 </summary>
 <div class="dr-body">
 <div class="dr-grid-2">
 <div>
-<div class="dr-subhdr">v3 → v5 Gigabrain (Qwen3.5-532M)</div>
+<div class="dr-subhdr">v3 → v5.1 Poke-GigaBrain (Qwen3.5-532M)</div>
 <div class="tbl-scroll">
 <table class="data-tbl">
-<thead><tr><th>Metric</th><th class="n">v3 · 532M</th><th class="n">v5 Gigabrain</th></tr></thead>
+<thead><tr><th>Metric</th><th class="n">v3 · 532M</th><th class="n">v5.1 Poke-GigaBrain</th></tr></thead>
 <tbody>
-<tr class="win-row"><td>Eval100</td><td class="n">77%</td><td class="n">85% (87% v4)</td></tr>
-<tr class="win-row"><td>NoHall15</td><td class="n">86.7%</td><td class="n">100% (15/15)</td></tr>
-<tr class="win-row"><td>MTP-1 (9B / live)</td><td class="n">none</td><td class="n">2.83× / 2.00×</td></tr>
-<tr class="win-row"><td>Decode live</td><td class="n">base</td><td class="n">10.03 tok/s</td></tr>
+<tr class="win-row"><td>eval_poke_30</td><td class="n">—</td><td class="n">93.3% (28/30 · 0/0)</td></tr>
+<tr class="win-row"><td>eval_v3_100</td><td class="n">77%</td><td class="n">81.0% (v5 85 · v4 87)</td></tr>
+<tr class="win-row"><td>LiveFacts15</td><td class="n">93.3%</td><td class="n">100% (15/15)</td></tr>
+<tr class="win-row"><td>AntiHallucination15</td><td class="n">86.7%</td><td class="n">100% (15/15)</td></tr>
+<tr class="win-row"><td>MTP-1 (T=0 / 0.25)</td><td class="n">none</td><td class="n">2.853× / 2.827×</td></tr>
 <tr class="win-row"><td>Major faults</td><td class="n">cliff</td><td class="n">544,501 → 0</td></tr>
-<tr><td>MemAvailable</td><td class="n">315 MiB</td><td class="n">321 MiB (1024 ctx)</td></tr>
+<tr><td>MemAvailable</td><td class="n">315 MiB</td><td class="n">317–321 MiB (1024 ctx)</td></tr>
 <tr><td>Artifact</td><td class="n">288.3 MiB</td><td class="n">299.3 MiB + MTP-1</td></tr>
 <tr class="win-row"><td>Offline Flash</td><td class="n">none</td><td class="n">124,428 keys · 14.3M</td></tr>
 </tbody>
@@ -343,29 +344,27 @@
 </div>
 </div>
 <div>
-<div class="dr-subhdr">v4 / v5 100-Prompt Holdout</div>
+<div class="dr-subhdr">v5.1 Poke-GigaBrain Holdout (eval_v3_100 + eval_poke_30)</div>
 <div class="tbl-scroll">
 <table class="data-tbl">
-<thead><tr><th>Stage</th><th class="n">All</th><th class="n">Live15</th><th class="n">Gen13</th><th class="n">Code12</th><th class="n">Math15</th><th class="n">NoHall15</th><th class="n">CS10</th><th class="n">Tx10</th><th class="n">Util10</th></tr></thead>
+<thead><tr><th>Stage</th><th class="n">v3_100</th><th class="n">Poke30</th><th class="n">Live15</th><th class="n">Gen13</th><th class="n">Code12</th><th class="n">Math15</th><th class="n">NoHall15</th><th class="n">CS10</th><th class="n">Tx10</th><th class="n">Util10</th></tr></thead>
 <tbody id="ablationBody">
-<tr><td>v4 S0 Pruned Base</td><td class="n">22%</td><td class="n">33.3%</td><td class="n">23.1%</td><td class="n">25.0%</td><td class="n">6.7%</td><td class="n">33.3%</td><td class="n">10%</td><td class="n">40%</td><td class="n">0%</td></tr>
-<tr><td>v4 S1 SFT bf16+KL</td><td class="n">85%</td><td class="n">100%</td><td class="n">53.8%</td><td class="n">75.0%</td><td class="n">86.7%</td><td class="n">93.3%</td><td class="n">70%</td><td class="n">100%</td><td class="n">100%</td></tr>
-<tr class="sib-row"><td>v4 S2 QAT W4A5</td><td class="n">87%</td><td class="n">100%</td><td class="n">53.8%</td><td class="n">83.3%</td><td class="n">86.7%</td><td class="n">93.3%</td><td class="n">80%</td><td class="n">100%</td><td class="n">100%</td></tr>
-<tr><td>v4 S3 GRPO (rej)</td><td class="n">86%</td><td class="n">100%</td><td class="n">53.8%</td><td class="n">75.0%</td><td class="n">86.7%</td><td class="n">100%</td><td class="n">70%</td><td class="n">100%</td><td class="n">100%</td></tr>
-<tr class="win-row"><td>v5 S5_1a 9B W4A5 (live)</td><td class="n">85%</td><td class="n">93.3%</td><td class="n">61.5%</td><td class="n">58.3%</td><td class="n">86.7%</td><td class="n">100%</td><td class="n">80%</td><td class="n">100%</td><td class="n">100%</td></tr>
-<tr><td>v5 S5_1b GKD W4A5</td><td class="n">71%</td><td class="n">93.3%</td><td class="n">38.5%</td><td class="n">41.7%</td><td class="n">73.3%</td><td class="n">93.3%</td><td class="n">30%</td><td class="n">100%</td><td class="n">90%</td></tr>
-<tr><td>v5 S5_2 GRPO W4A5</td><td class="n">81%</td><td class="n">93.3%</td><td class="n">46.2%</td><td class="n">50.0%</td><td class="n">86.7%</td><td class="n">100%</td><td class="n">70%</td><td class="n">100%</td><td class="n">100%</td></tr>
-<tr><td>v5 S5_4 W4A5/A8 FSM</td><td class="n">83%</td><td class="n">93.3%</td><td class="n">53.8%</td><td class="n">58.3%</td><td class="n">86.7%</td><td class="n">100%</td><td class="n">70%</td><td class="n">100%</td><td class="n">100%</td></tr>
+<tr><td>v4 S2 QAT W4A5</td><td class="n">87.0%</td><td class="n">—</td><td class="n">100%</td><td class="n">53.8%</td><td class="n">83.3%</td><td class="n">86.7%</td><td class="n">93.3%</td><td class="n">80%</td><td class="n">100%</td><td class="n">100%</td></tr>
+<tr class="sib-row"><td>v5 S5_1a 9B W4A5</td><td class="n">85.0%</td><td class="n">—</td><td class="n">93.3%</td><td class="n">61.5%</td><td class="n">58.3%</td><td class="n">86.7%</td><td class="n">100%</td><td class="n">80%</td><td class="n">100%</td><td class="n">100%</td></tr>
+<tr><td>v5.1 S5_0 Warmup BF16</td><td class="n">81.0%</td><td class="n">80.0%</td><td class="n">93.3%</td><td class="n">53.8%</td><td class="n">75.0%</td><td class="n">73.3%</td><td class="n">93.3%</td><td class="n">60%</td><td class="n">100%</td><td class="n">100%</td></tr>
+<tr><td>v5.1 S5_1a Poke9B W4A5</td><td class="n">81.0%</td><td class="n">86.7%</td><td class="n">100%</td><td class="n">46.2%</td><td class="n">58.3%</td><td class="n">80.0%</td><td class="n">100%</td><td class="n">70%</td><td class="n">100%</td><td class="n">90%</td></tr>
+<tr class="win-row"><td>v5.1 S5_4 W4A5 FSM (live)</td><td class="n">81.0%</td><td class="n">93.3%</td><td class="n">100%</td><td class="n">46.2%</td><td class="n">58.3%</td><td class="n">86.7%</td><td class="n">100%</td><td class="n">60%</td><td class="n">100%</td><td class="n">90%</td></tr>
+<tr><td>v5.1 S5_4 W4A8 FSM</td><td class="n">81.0%</td><td class="n">86.7%</td><td class="n">93.3%</td><td class="n">46.2%</td><td class="n">75.0%</td><td class="n">80.0%</td><td class="n">100%</td><td class="n">60%</td><td class="n">100%</td><td class="n">90%</td></tr>
 </tbody>
 </table>
 </div>
 </div>
 </div>
 <div class="spec-pills">
-<span class="spec-pill">Champion <b>S5_1a_9B_LogitDistill_W4A5</b></span>
-<span class="spec-pill">R-Tuning <b>3,000</b> probed · <b>1,200</b>→search</span>
-<span class="spec-pill">9B MTP-1 <b>2.83×</b> @ T=0.25 · <b>2.75×</b> @ T=0</span>
-<span class="spec-pill">License <b>Apache-2.0</b> · Qwen3.5-0.8B / 9B</span>
+<span class="spec-pill">Live <b>v5.1 Poke-GigaBrain</b> (S5_4 W4A5 FSM)</span>
+<span class="spec-pill">eval_poke_30 <b>93.3% (28/30)</b> · 0 slop · 0 leaks</span>
+<span class="spec-pill">MTP-1 <b>2.853×</b> @ T=0.00 · <b>2.827×</b> @ T=0.25</span>
+<span class="spec-pill">Distill <b>4-way persona Qwen3.5-9B</b> W4A5</span>
 </div>
 </div>
 </details>
@@ -378,14 +377,15 @@
 <div class="dr-grid-2">
 <div class="bar-compare">
 <div class="dr-subhdr">Warm Major Page Faults (512 MiB Echo Dot)</div>
-<div class="bs-row"><span>v5 (−21.65 MiB diet + BSPS + 1024 ctx)</span><b>0 faults</b><div class="bs-track"><div class="bs-fill" style="width:1%"></div></div></div>
+<div class="bs-row"><span>v5.1 (−21.65 MiB diet + BSPS + O_DIRECT + 1024 ctx)</span><b>0 faults</b><div class="bs-track"><div class="bs-fill" style="width:1%"></div></div></div>
 <div class="bs-row"><span>Pre-diet page-cache thrashing cliff</span><b>544,501</b><div class="bs-track"><div class="bs-fill base" style="width:100%"></div></div></div>
 </div>
 <div class="tbl-scroll">
 <table class="data-tbl">
 <thead><tr><th>Model (Echo Dot)</th><th class="n">Size</th><th class="n">Ctx</th><th class="n">MemAvail</th><th class="n">Key Feature</th></tr></thead>
 <tbody>
-<tr class="win-row"><td>v5 Gigabrain (live)</td><td class="n">299.3 MiB</td><td class="n">1,024</td><td class="n">321 MiB</td><td class="n">10.03 tok/s · MTP-1</td></tr>
+<tr class="win-row"><td>v5.1 Poke-GigaBrain (live)</td><td class="n">299.3 MiB</td><td class="n">1,024</td><td class="n">317 MiB</td><td class="n">MTP-1 2.853/2.827×</td></tr>
+<tr><td>v5 Gigabrain (prior)</td><td class="n">299.3 MiB</td><td class="n">1,024</td><td class="n">321 MiB</td><td class="n">10.03 tok/s · 2.00×</td></tr>
 <tr><td>v3 Qwen3.5-532M</td><td class="n">288.3 MiB</td><td class="n">2,048</td><td class="n">315 MiB</td><td class="n">9.3× KV win</td></tr>
 <tr><td>v2.1 Qwen3-474M</td><td class="n">271.2 MiB</td><td class="n">768</td><td class="n">284–296 MiB</td><td class="n">headq8 GQA</td></tr>
 </tbody>
@@ -394,11 +394,11 @@
 </div>
 <ul class="bullet-list">
 <li><b>Hybrid Backbone</b>: <code>18</code> Gated DeltaNet (FP16 state) + <code>6</code> Gated GQA + native <code>MTP-1</code> draft head.</li>
-<li><b>Arena Diet</b>: <code>−21.65 MiB</code> zero-loss via disk-spilled <code>BSPS</code> prefix snapshot + <code>--max-seq 1024</code> (<code>544,501 → 0</code> faults).</li>
-<li><b>MTP-1 Kernel</b>: Register-resident <code>VMLAL</code> <code>B=2</code> (<code>−13.2%</code>), unlocking <code>10.03 tok/s</code> &amp; <code>2.00</code> tok/verify live.</li>
+<li><b>Arena Diet</b>: <code>−21.65 MiB</code> zero-loss via disk-spilled <code>BSPS</code> prefix snapshot + <code>O_DIRECT</code> + <code>--max-seq 1024</code> (<code>544,501 → 0</code> faults).</li>
+<li><b>MTP-1 Kernel</b>: Register-resident <code>VMLAL</code> <code>B=2</code> (<code>−13.2%</code>); <code>209.8×</code> bit-exact KV-only prefill bypass + <code>B=32</code> NEON prefill.</li>
 <li><b>BFIX v1 Flash</b>: Zero-RAM (<code>64 B</code> struct) C11 LZ4 eMMC index — <code>124,428</code> keys / <code>14.3 MiB</code>, <code>1.1–2.9 ms</code> lookup.</li>
-<li><b>Runtime</b>: Pure C11 ARMv8.0-A NEON (<code>0 LSE · 0 DOT · 0 FP16-ALU</code>), <code>305</code>-tok UTC date prefix.</li>
-<li><b>Memory Headroom</b>: <code>299.31 MiB</code> BSCT artifact with <code>321 MiB</code> free RAM on the <code>512 MiB</code> SoC.</li>
+<li><b>Runtime</b>: Pure C11 ARMv8.0-A NEON (<code>0 LSE · 0 DOT · 0 FP16-ALU</code>), <code>231</code>-tok persona + UTC date prefix.</li>
+<li><b>Memory Headroom</b>: <code>299.31 MiB</code> BSCT artifact with <code>317–321 MiB</code> free RAM on the <code>512 MiB</code> SoC.</li>
 </ul>
 </div>
 </details>
@@ -415,8 +415,8 @@
 <tr><td>Vocab Surgery</td><td>Exact <code>32,768</code> vocab (<code>4,096</code> multilingual, <b>197</b> rescued geo tokens)</td><td><code>531.7M</code> params · tied head</td></tr>
 <tr><td>v4 S1/S2</td><td>KL-SFT → <code>W4A5</code> QAT + native <code>MTP-1</code></td><td><code>22% → 85% → 87%</code> (GRPO 86% rej)</td></tr>
 <tr><td>R-Tuning (5.0)</td><td><code>3,000</code> probes: <code>658</code> known (<code>21.9%</code>), <code>1,200</code> relabeled <code>web_search</code></td><td>Anti-hallucination signal</td></tr>
-<tr class="win-row"><td>S5_1a (live)</td><td><code>Qwen/Qwen3.5-9B</code> exact-vocab <code>W4A5</code> logit distillation</td><td><b>85%</b> · <b>15/15 NoHall</b> · <b>2.83× MTP-1</b></td></tr>
-<tr><td>S5_1b / S5_2</td><td>On-policy GKD (<code>71%</code>) · GRPO (<code>81%</code>)</td><td>Rejected by gate (kept <code>S5_1a</code>)</td></tr>
+<tr class="win-row"><td>v5.1 Poke-GigaBrain (live)</td><td>4-way persona-conditioned <code>Qwen3.5-9B</code> W4A5 distill + frozen <code>S5_3</code> MTP-1 align</td><td><b>Poke30 93.3% (28/30)</b> · <b>0 slop/leak</b> · <b>15/15 Live &amp; NoHall</b> · <b>2.853/2.827×</b></td></tr>
+<tr><td>v5 S5_1a (prior)</td><td><code>Qwen/Qwen3.5-9B</code> exact-vocab <code>W4A5</code> logit distillation</td><td>85% · 15/15 NoHall · 2.83× MTP-1</td></tr>
 </tbody>
 </table>
 </div>
@@ -430,10 +430,10 @@
 </div>
 <div class="dr-subhdr" style="margin-bottom:0">Honest 532M Caveats</div>
 <ul class="bullet-list warn">
-<li><code>v5 S5_1a</code> (<code>85.0%</code>) trades <code>Code12</code> (<code>58.3%</code> vs <code>v4 83.3%</code>) for <b>15/15 (100%)</b> <code>NoHall15</code> &amp; <code>Gen13 61.5%</code>.</li>
-<li><code>9B</code>-guided <code>MTP-1</code> hits <code>2.83</code> tok/verify @ <code>T=0.25</code> offline; live <code>MTP-1</code> draft=1 runs <code>2.00</code> tok/verify (<code>10.03 tok/s</code>).</li>
-<li>On-policy GKD (<code>71%</code>) and GRPO (<code>81%</code>) regressed <code>Gen13</code>/<code>CS10</code> and were cleanly rejected.</li>
-<li><code>v4</code> peak was <code>87.0%</code> (<code>S2_QAT_W4A5</code>); <code>S4_Final_FSM</code> landed <code>84%</code> (<code>W4A5</code>) / <code>85%</code> (<code>W4A8</code>).</li>
+<li><code>v5.1</code> <code>eval_v3_100</code> (<code>81.0%</code>) trades <code>Gen13</code>/<code>CS10</code> vs <code>v5</code> (<code>85%</code>) / <code>v4</code> (<code>87%</code>) for <b>eval_poke_30 93.3% (28/30, 0 slop, 0 leaks)</b> &amp; <b>15/15</b> <code>LiveFacts15</code> + <code>AntiHallucination15</code>.</li>
+<li><code>eval_poke_30</code>: <code>AntiPry5 5/5</code>, <code>EdgyClapback6 6/6</code>, <code>MultiTurn5 5/5</code>, <code>EverydayWidgets11 10/11</code>, <code>CountLogic3 2/3</code>.</li>
+<li>Offline 3-step <code>MTP-1</code> hits <b>2.853</b> @ <code>T=0.00</code> / <b>2.827</b> @ <code>T=0.25</code> (<code>S5_3</code> frozen-backbone align, <code>4,800</code> rows).</li>
+<li><code>v5</code> rejected on-policy GKD (<code>71%</code>) and GRPO (<code>81%</code>); <code>v4</code> peak was <code>87.0%</code> (<code>S2_QAT_W4A5</code>).</li>
 </ul>
 </div>
 </details>
@@ -588,7 +588,8 @@ return info.verb || toolMeta(name)[1];
 }
 function formatModelName(m) {
 const raw = String(m?.name || "").trim();
-if (!raw) return "v5 Gigabrain";
+if (!raw) return "v5.1 Poke-GigaBrain";
+if (/v5[._-]?1[-_]?poke/i.test(raw)) return "v5.1 Poke-GigaBrain";
 if (/v5[-_]?gigabrain/i.test(raw)) return "v5 Gigabrain";
 if (/qwen3[._-]?5[-_]?532m/i.test(raw)) return "Qwen3.5-532M";
 if (/qwen3[-_]?474m/i.test(raw)) return "Qwen3-474M";
@@ -1516,7 +1517,7 @@ const mName = formatModelName(s.model);
 if (s.model) {
 const m = s.model, qShort = String(m.body_quant || "Q4_0").replace(/_TILE$/i, "");
 const arch = formatArch(m);
-const isV5 = /v5[-_]?gigabrain/i.test(String(m.name || ""));
+const isV5 = /v5[._-]?1[-_]?poke|v5[-_]?gigabrain/i.test(String(m.name || ""));
 const mtpTag = /mtp1/i.test(String(m.name || "")) ? "W4A5 + MTP-1" : "NEON";
 $("modelBadge").textContent = isV5 ? `${mName} · Qwen3.5-532M · ${mtpTag}` : `${mName} · NEON`;
 $("modelBadge").title = m.name || mName;
