@@ -357,7 +357,7 @@ def _fake_quant_q4_0_ste(w: Any) -> Any:
     amax = wb.abs().amax(dim=-1, keepdim=True)
     d = torch.where(amax > 0.0, amax / 7.0, torch.zeros_like(amax)).to(torch.float16).float()
     safe_d = torch.where(d > 0.0, d, torch.ones_like(d))
-    q = torch.where(d > 0.0, torch.rint(wb / safe_d).clamp(-8.0, 7.0) * d, torch.zeros_like(wb))
+    q = torch.where(d > 0.0, torch.round(wb / safe_d).clamp(-8.0, 7.0) * d, torch.zeros_like(wb))
     q = q.reshape(orig_shape).to(w.dtype)
     return w + (q - w).detach()
 
@@ -371,7 +371,7 @@ def _fake_quant_q8_0_ste(w: Any) -> Any:
     amax = wb.abs().amax(dim=-1, keepdim=True)
     d = torch.where(amax > 0.0, amax / 127.0, torch.zeros_like(amax)).to(torch.float16).float()
     safe_d = torch.where(d > 0.0, d, torch.ones_like(d))
-    q = torch.where(d > 0.0, torch.rint(wb / safe_d).clamp(-127.0, 127.0) * d, torch.zeros_like(wb))
+    q = torch.where(d > 0.0, torch.round(wb / safe_d).clamp(-127.0, 127.0) * d, torch.zeros_like(wb))
     q = q.reshape(orig_shape).to(w.dtype)
     return w + (q - w).detach()
 
@@ -393,7 +393,7 @@ def _fake_quant_act_q8_ste(x: Any) -> Any:
     amax = xb.abs().amax(dim=-1, keepdim=True)
     d = torch.where(amax > 0.0, amax / 127.0, torch.zeros_like(amax))
     safe_d = torch.where(d > 0.0, d, torch.ones_like(d))
-    q = torch.where(d > 0.0, torch.rint(xb / safe_d).clamp(-127.0, 127.0) * d, torch.zeros_like(xb))
+    q = torch.where(d > 0.0, torch.round(xb / safe_d).clamp(-127.0, 127.0) * d, torch.zeros_like(xb))
     q = q.reshape(orig).to(x.dtype)
     return x + (q - x).detach()
 
