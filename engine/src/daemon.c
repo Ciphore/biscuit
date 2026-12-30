@@ -764,6 +764,46 @@ static int on_rag_trigger_cb(void *vctx, float entropy, rag_result_t *out_rag) {
 }
 
 /* Dedicated generation thread (keeps HTTP/Unix control thread <0.5 ms!) */
+typedef struct {
+    biscuit_token_event_t ev;
+    const char           *phase;
+} rag_held_ev_t;
+
+#define RAG_HOLD_CAP 16
+
+static void flush_rag_hold(daemon_state_t *d, rag_held_ev_t *hold, int *hold_n) {
+    for (int i = 0; i < *hold_n; i++) {
+        emit_token_event_phase(d, &hold[i].ev, hold[i].phase);
+    }
+    *hold_n = 0;
+}
+
+typedef struct {
+    const char *prompt;
+    char        tool[24];
+    char        query[192];
+    char        source[32];
+    char        title[160];
+    char        snippet[512];
+    int         matched;
+    double      ms;
+} fast_path_job_t;
+
+static void *fast_path_thread_entry(void *arg) {
+    fast_path_job_t *j = (fast_path_job_t *)arg;
+    double t0 = now_mono_ms_d();
+    j->matched = tool_try_fast_path(
+        j->prompt,
+        j->tool, sizeof(j->tool),
+        j->query, sizeof(j->query),
+        j->source, sizeof(j->source),
+        j->title, sizeof(j->title),
+        j->snippet, sizeof(j->snippet)
+    );
+    j->ms = now_mono_ms_d() - t0;
+    return NULL;
+}
+
 static int run_turn_gen_timed(
     daemon_state_t *d,
     const biscuit_gen_cfg_t *gcfg,
@@ -807,6 +847,8 @@ static int run_turn_gen_timed(
     }
 
     pool_begin_burst(&e->pool);
+    rag_held_ev_t rag_hold[RAG_HOLD_CAP];
+    int rag_hold_n = 0;
     int led_step = 0;
     for (int step = 0; step < gcfg->max_tokens; step++) {
         if (g_stop) { cancelled = 1; break; }
@@ -816,6 +858,9 @@ static int run_turn_gen_timed(
         if (cancel) { cancelled = 1; break; }
 
         int was_in_think = (is_qwen3_5 && e->fsm.allow_think && e->fsm.in_think);
+        int rag_observing = (rag_tr && rag_ctx && rag_tr->armed && !rag_tr->disarmed && !rag_tr->triggered);
+        int hold_this = (rag_observing && !was_in_think && !(gcfg->fsm_enabled && fsm_in_tool_call(&e->fsm)));
+
         biscuit_token_event_t te;
         uint32_t next_id = engine_sample_next(e, gcfg, last_ms, last_cyc, last_ins, &te);
         emitted++;
@@ -826,20 +871,40 @@ static int run_turn_gen_timed(
             tpos += dl;
             out_text[tpos] = '\0';
         }
-        emit_token_event_phase(d, &te, was_in_think ? "think" : NULL);
+        const char *ev_phase = was_in_think ? "think" : NULL;
+        if (hold_this) {
+            if (rag_hold_n >= RAG_HOLD_CAP) {
+                emit_token_event_phase(d, &rag_hold[0].ev, rag_hold[0].phase);
+                memmove(&rag_hold[0], &rag_hold[1], (size_t)(RAG_HOLD_CAP - 1) * sizeof(rag_hold[0]));
+                rag_hold_n = RAG_HOLD_CAP - 1;
+            }
+            rag_hold[rag_hold_n].ev = te;
+            rag_hold[rag_hold_n].phase = ev_phase;
+            rag_hold_n++;
+        } else {
+            if (rag_hold_n > 0) flush_rag_hold(d, rag_hold, &rag_hold_n);
+            emit_token_event_phase(d, &te, ev_phase);
+        }
 
         /* Logit-Entropy Active RAG check during first 6..10 non-tool, non-think answer tokens. */
-        if (rag_tr && rag_ctx && !was_in_think &&
-            auto_rag_observe(rag_tr, &te, gcfg->fsm_enabled && fsm_in_tool_call(&e->fsm))) {
-            pool_end_burst(&e->pool);
-            int found = on_rag_trigger_cb(rag_ctx, rag_tr->last_mean, out_rag);
-            if (found) {
-                if (out_rag_restarted) *out_rag_restarted = 1;
-                if (out_tokens) *out_tokens = emitted;
-                if (out_cancelled) *out_cancelled = 0;
-                return (int)tpos;
+        if (rag_observing && !was_in_think) {
+            int in_tc = (gcfg->fsm_enabled && fsm_in_tool_call(&e->fsm));
+            if (auto_rag_observe(rag_tr, &te, in_tc)) {
+                pool_end_burst(&e->pool);
+                int found = on_rag_trigger_cb(rag_ctx, rag_tr->last_mean, out_rag);
+                if (found) {
+                    /* Discard buffered draft tokens so SSE never flickers on Auto-RAG restart. */
+                    rag_hold_n = 0;
+                    if (out_rag_restarted) *out_rag_restarted = 1;
+                    if (out_tokens) *out_tokens = emitted;
+                    if (out_cancelled) *out_cancelled = 0;
+                    return (int)tpos;
+                }
+                flush_rag_hold(d, rag_hold, &rag_hold_n);
+                pool_begin_burst(&e->pool);
+            } else if (!rag_tr->armed || rag_tr->disarmed || in_tc) {
+                flush_rag_hold(d, rag_hold, &rag_hold_n);
             }
-            pool_begin_burst(&e->pool);
         }
 
         int phase = (led_step++ * 18) % 320;
@@ -913,10 +978,91 @@ static int run_turn_gen_timed(
             pthread_mutex_unlock(&d->lock);
         }
 
+        /* FSM forced-token fast-forward: skip lm_head on deterministic XML/JSON boilerplate
+         * and batch up to BISCUIT_PREFILL_BATCH tokens through engine_forward_tokens (M<=8 GEMM). */
+        int rag_still_armed = (rag_tr && rag_tr->armed && !rag_tr->disarmed && !rag_tr->triggered);
+        uint32_t fid = 0;
+        if (!was_in_think && gcfg->fsm_enabled && !rag_still_armed &&
+            step + 1 < gcfg->max_tokens &&
+            fsm_peek_forced_token(&e->fsm, &fid)) {
+            if (rag_hold_n > 0) flush_rag_hold(d, rag_hold, &rag_hold_n);
+            int fbatch[BISCUIT_PREFILL_BATCH];
+            fbatch[0] = (int)next_id;
+            int fn = 1;
+            int hit_stop = 0;
+            uint32_t fstop_id = UINT32_MAX;
+            int batch_ok = 1;
+
+            for (;;) {
+                while (!hit_stop &&
+                       fn < BISCUIT_PREFILL_BATCH &&
+                       step + 1 < gcfg->max_tokens &&
+                       e->cur_pos + (uint32_t)fn < h->max_seq_len &&
+                       fsm_peek_forced_token(&e->fsm, &fid)) {
+                    biscuit_token_event_t fte;
+                    if (engine_sample_forced_token(e, fid, gcfg, 0.0, 0, 0, &fte) != 0) break;
+                    emitted++;
+                    step++;
+
+                    size_t fdl = strlen(fte.text);
+                    if (tpos + fdl + 1 < out_cap) {
+                        memcpy(out_text + tpos, fte.text, fdl);
+                        tpos += fdl;
+                        out_text[tpos] = '\0';
+                    }
+                    emit_token_event_phase(d, &fte, NULL);
+                    fbatch[fn++] = (int)fid;
+
+                    int f_is_stop = (fid == h->eos_id || fid == h->eot_id || fid == h->efc_id ||
+                                     (is_qwen_family && (fid == h->im_end_id || fid == h->tc_end_id)) ||
+                                     (gcfg->fsm_enabled && fsm_should_stop(&e->fsm)));
+                    if (f_is_stop) {
+                        hit_stop = 1;
+                        fstop_id = fid;
+                        break;
+                    }
+                }
+
+                if (fn == 0) {
+                    batch_ok = 0;
+                    break;
+                }
+                int more_forced = (!hit_stop &&
+                                   step + 1 < gcfg->max_tokens &&
+                                   e->cur_pos + (uint32_t)fn < h->max_seq_len &&
+                                   fsm_peek_forced_token(&e->fsm, &fid));
+                int want_logits = (!hit_stop && !more_forced && step + 1 < gcfg->max_tokens) ? 1 : 0;
+                double fp0 = now_mono_ms_d();
+                if (engine_forward_tokens(e, fbatch, fn, want_logits) != 0) {
+                    batch_ok = 0;
+                    break;
+                }
+                double fdt = now_mono_ms_d() - fp0;
+                last_ms = fdt / (double)fn;
+                last_cyc = 0;
+                last_ins = 0;
+
+                if (hit_stop || !more_forced) break;
+                if (g_stop) { cancelled = 1; break; }
+                pthread_mutex_lock(&d->lock);
+                int cancel2 = d->cancel_gen;
+                pthread_mutex_unlock(&d->lock);
+                if (cancel2) { cancelled = 1; break; }
+                fn = 0;
+            }
+            if (!batch_ok || cancelled) break;
+            if (hit_stop) {
+                if (out_stop_id) *out_stop_id = fstop_id;
+                break;
+            }
+            continue;
+        }
+
         int want_logits = (step + 1 < gcfg->max_tokens) ? 1 : 0;
         if (engine_forward_token(e, next_id, e->cur_pos, want_logits, &last_ms, &last_cyc, &last_ins) != 0) break;
         e->cur_pos++;
     }
+    if (rag_hold_n > 0) flush_rag_hold(d, rag_hold, &rag_hold_n);
     pool_end_burst(&e->pool);
     if (out_tokens) *out_tokens = emitted;
     if (out_cancelled) *out_cancelled = cancelled;
@@ -1002,61 +1148,94 @@ static void *gen_thread_entry(void *arg) {
         int is_qwen3_5 = (h->arch_type == BSCT_ARCH_QWEN3_5);
         int is_qwen_family = (h->arch_type == BSCT_ARCH_QWEN3 || is_qwen3_5);
 
-        char fp_tool[24], fp_query[192], fp_source[32], fp_title[160], fp_snippet[512];
-        fp_tool[0] = fp_query[0] = fp_source[0] = fp_title[0] = fp_snippet[0] = '\0';
-        double fp_t0 = now_mono_ms_d();
-        int fp_matched = tool_try_fast_path(
-            prompt,
-            fp_tool, sizeof(fp_tool),
-            fp_query, sizeof(fp_query),
-            fp_source, sizeof(fp_source),
-            fp_title, sizeof(fp_title),
-            fp_snippet, sizeof(fp_snippet)
-        );
-        double fp_ms = now_mono_ms_d() - fp_t0;
-        int use_micro_think = (is_qwen3_5 && !fp_matched && biscuit_should_use_micro_think(prompt));
-
         char user_str[768];
-        const char *asst_str;
         if (is_qwen_family) {
             snprintf(user_str, sizeof(user_str), "<|im_start|>user\n%s<|im_end|>\n", prompt);
-            asst_str = use_micro_think
-                ? "<|im_start|>assistant\n<think>\n"
-                : "<|im_start|>assistant\n<think>\n\n</think>\n\n";
         } else {
             snprintf(user_str, sizeof(user_str), "<start_of_turn>user\n%s<end_of_turn>\n", prompt);
-            asst_str = "<start_of_turn>model\n";
         }
         int user_ntok = tok_encode(&e->tok, user_str, strlen(user_str), tok_buf, 1024);
         if (user_ntok < 0) user_ntok = 0;
-        uint32_t asst_buf[64];
-        int asst_ntok = tok_encode(&e->tok, asst_str, strlen(asst_str), asst_buf, 64);
-        if (asst_ntok < 0) asst_ntok = 0;
-        int ntok = user_ntok + asst_ntok;
 
-        int arm_rag = !fp_matched && !use_micro_think && rag_on && biscuit_should_arm_auto_rag(prompt);
-        uint32_t reserve = (uint32_t)d->cfg.max_tokens + 64u;
-        /* Ensure room for prompt + reply without prematurely wiping multi-turn KV cache */
-        if (e->cur_pos + (uint32_t)ntok + reserve >= e->model.header.max_seq_len) {
+        /* Ensure room for prompt + assistant header + reply without prematurely wiping multi-turn KV cache. */
+        uint32_t reserve = (uint32_t)d->cfg.max_tokens + 96u;
+        if (e->cur_pos + (uint32_t)user_ntok + reserve >= e->model.header.max_seq_len) {
             engine_reset_to_prefix(e);
             maybe_repin_qwen35_date(d, e);
         }
         uint32_t pre_turn_pos = e->cur_pos;
 
+        /* Overlap fast-path API/utility lookup with user-turn prompt prefill (compute_last_logits = 0). */
+        fast_path_job_t fp_job;
+        memset(&fp_job, 0, sizeof(fp_job));
+        fp_job.prompt = prompt;
+        pthread_t fp_th;
+        int fp_started = 0;
+        pthread_attr_t fp_attr;
+        if (pthread_attr_init(&fp_attr) == 0) {
+            (void)pthread_attr_setstacksize(&fp_attr, 256 * 1024);
+            if (pthread_create(&fp_th, &fp_attr, fast_path_thread_entry, &fp_job) == 0) {
+                fp_started = 1;
+            }
+            pthread_attr_destroy(&fp_attr);
+        }
+
         int itok_buf[2048];
         uint32_t aux_buf[1024];
         double pre_ms = 0.0;
         uint64_t pre_cyc = 0, pre_ins = 0;
-        double p0 = now_mono_ms_d();
-        pool_begin_burst(&e->pool);
+        double overlap_t0 = now_mono_ms_d();
+        double user_prefill_ms = 0.0;
         if (user_ntok > 0) {
+            pool_begin_burst(&e->pool);
             for (int i = 0; i < user_ntok; i++) itok_buf[i] = (int)tok_buf[i];
-            engine_forward_tokens(e, itok_buf, user_ntok, asst_ntok == 0 ? 1 : 0);
+            engine_forward_tokens(e, itok_buf, user_ntok, 0);
+            pool_end_burst(&e->pool);
+            user_prefill_ms = now_mono_ms_d() - overlap_t0;
         }
         uint32_t post_user_pos = e->cur_pos;
+
+        if (fp_started) {
+            pthread_join(fp_th, NULL);
+        } else {
+            fast_path_thread_entry(&fp_job);
+        }
+        double overlap_wall_ms = now_mono_ms_d() - overlap_t0;
+
+        int fp_matched = fp_job.matched;
+        double fp_ms = fp_job.ms;
+        const char *fp_tool = fp_job.tool;
+        const char *fp_query = fp_job.query;
+        const char *fp_source = fp_job.source;
+        const char *fp_title = fp_job.title;
+        const char *fp_snippet = fp_job.snippet;
+
+        int use_micro_think = (is_qwen3_5 && !fp_matched && biscuit_should_use_micro_think(prompt));
+        const char *asst_str;
+        if (is_qwen_family) {
+            asst_str = use_micro_think
+                ? "<|im_start|>assistant\n<think>\n"
+                : "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+        } else {
+            asst_str = "<start_of_turn>model\n";
+        }
+        uint32_t asst_buf[64];
+        int asst_ntok = tok_encode(&e->tok, asst_str, strlen(asst_str), asst_buf, 64);
+        if (asst_ntok < 0) asst_ntok = 0;
+        int ntok = user_ntok + asst_ntok;
+        int arm_rag = !fp_matched && !use_micro_think && rag_on && biscuit_should_arm_auto_rag(prompt);
+
+        if (fp_matched) {
+            fprintf(stderr,
+                    "biscuit-llm: fast-path src=%s fp_ms=%.1f user_prefill_ms=%.1f overlap_wall_ms=%.1f\n",
+                    fp_source[0] ? fp_source : "fast-path", fp_ms, user_prefill_ms, overlap_wall_ms);
+        }
+
         int fp_injected = 0;
         char fp_cev[DAEMON_EVENT_JSON - 64], fp_rev[DAEMON_EVENT_JSON - 64];
         fp_cev[0] = fp_rev[0] = '\0';
+        double tail_t0 = now_mono_ms_d();
+        pool_begin_burst(&e->pool);
         if (fp_matched) {
             char fp_raw[640], fp_json[1280], fp_suffix[2048];
             if (build_fast_path_payload(
@@ -1081,7 +1260,9 @@ static void *gen_thread_entry(void *arg) {
                         engine_forward_tokens(e, itok_buf, unt, 1);
                         fed_cnt += unt;
                         fp_injected = 1;
-                        if (fed_cnt > 0) pre_ms = (now_mono_ms_d() - p0) / (double)fed_cnt;
+                        if (fed_cnt > 0) {
+                            pre_ms = (user_prefill_ms + (now_mono_ms_d() - tail_t0)) / (double)fed_cnt;
+                        }
 
                         char esc_call[640], esc_src[48];
                         biscuit_json_escape(fp_raw, esc_call, sizeof(esc_call));
@@ -1101,7 +1282,7 @@ static void *gen_thread_entry(void *arg) {
                 for (int i = 0; i < asst_ntok; i++) itok_buf[i] = (int)asst_buf[i];
                 engine_forward_tokens(e, itok_buf, asst_ntok, 1);
             }
-            if (ntok > 0) pre_ms = (now_mono_ms_d() - p0) / (double)ntok;
+            if (ntok > 0) pre_ms = (user_prefill_ms + (now_mono_ms_d() - tail_t0)) / (double)ntok;
         }
         pool_end_burst(&e->pool);
         if (fp_injected) {
@@ -1315,10 +1496,21 @@ static void *gen_thread_entry(void *arg) {
                     }
                 }
             }
+            double t_tool0 = now_mono_ms_d();
             int ok_rc = tool_execute_for_arch(&call, d->cfg.blood_addr, h->arch_type, tool_resp, sizeof(tool_resp), json_resp, sizeof(json_resp));
+            double t_tool_ms = now_mono_ms_d() - t_tool0;
+            char tool_src[48], esc_tool_src[64];
+            tool_src[0] = esc_tool_src[0] = '\0';
+            if (json_resp[0] == '{' && biscuit_json_get_str(json_resp, "source", tool_src, sizeof(tool_src)) == 0 && tool_src[0]) {
+                biscuit_json_escape(tool_src, esc_tool_src, sizeof(esc_tool_src));
+            } else {
+                biscuit_json_escape(call.name, esc_tool_src, sizeof(esc_tool_src));
+            }
             char rev[DAEMON_EVENT_JSON - 64];
-            snprintf(rev, sizeof(rev), "\"type\":\"tool_response\",\"name\":\"%s\",\"ok\":%s,\"result\":%s",
-                     call.name, ok_rc == 0 ? "true" : "false", json_resp[0] ? json_resp : "{}");
+            snprintf(rev, sizeof(rev),
+                     "\"type\":\"tool_response\",\"name\":\"%s\",\"ok\":%s,\"source\":\"%s\",\"ms\":%.1f,\"result\":%s",
+                     call.name, ok_rc == 0 ? "true" : "false", esc_tool_src, t_tool_ms,
+                     json_resp[0] ? json_resp : "{}");
             pthread_mutex_lock(&d->lock);
             append_event_locked(d, rev);
             pthread_mutex_unlock(&d->lock);

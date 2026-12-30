@@ -2395,6 +2395,62 @@ static int has_corporate_intent(const char *query) {
             ci_strstr(query, "owned by") != NULL);
 }
 
+static int has_polity_office_intent(const char *query, const char **out_prop, const char **out_role) {
+    if (out_prop) *out_prop = "P35";
+    if (out_role) *out_role = "President";
+    if (!query || !query[0]) return 0;
+    /* Reject obvious corporate/non-country office titles */
+    if (ci_find_word(query, "company", 0) != NULL ||
+        ci_find_word(query, "corp", 0) != NULL ||
+        ci_find_word(query, "corporation", 0) != NULL ||
+        ci_find_word(query, "inc", 0) != NULL ||
+        ci_find_word(query, "university", 0) != NULL ||
+        ci_find_word(query, "college", 0) != NULL ||
+        ci_find_word(query, "club", 0) != NULL ||
+        ci_find_word(query, "band", 0) != NULL ||
+        ci_find_word(query, "chess", 0) != NULL ||
+        ci_find_word(query, "lion", 0) != NULL) {
+        return 0;
+    }
+    if (ci_strstr(query, "prime minister") != NULL) {
+        if (out_prop) *out_prop = "P6";
+        if (out_role) *out_role = "Prime Minister";
+        return 1;
+    }
+    if (ci_strstr(query, "head of government") != NULL) {
+        if (out_prop) *out_prop = "P6";
+        if (out_role) *out_role = "Head of government";
+        return 1;
+    }
+    if (ci_strstr(query, "chancellor of") != NULL) {
+        if (out_prop) *out_prop = "P6";
+        if (out_role) *out_role = "Chancellor";
+        return 1;
+    }
+    if (ci_strstr(query, "premier of") != NULL) {
+        if (out_prop) *out_prop = "P6";
+        if (out_role) *out_role = "Premier";
+        return 1;
+    }
+    if (ci_strstr(query, "head of state") != NULL) {
+        if (out_prop) *out_prop = "P35";
+        if (out_role) *out_role = "Head of state";
+        return 1;
+    }
+    if (ci_strstr(query, "president of") != NULL) {
+        if (out_prop) *out_prop = "P35";
+        if (out_role) *out_role = "President";
+        return 1;
+    }
+    if (ci_strstr(query, "monarch of") != NULL || ci_strstr(query, "king of") != NULL ||
+        ci_strstr(query, "queen of") != NULL) {
+        if (out_prop) *out_prop = "P35";
+        if (out_role) *out_role = "Monarch";
+        return 1;
+    }
+    return 0;
+}
+
 static wd_query_kind_t classify_wikidata_query(const char *query) {
     if (!query || !query[0]) return WD_KIND_NONE;
     if (is_age_query(query)) return WD_KIND_DOB;
@@ -2403,6 +2459,9 @@ static wd_query_kind_t classify_wikidata_query(const char *query) {
     }
     if (ci_find_word(query, "founder", 1) != NULL || ci_strstr(query, "who founded") != NULL) {
         return WD_KIND_FOUNDER;
+    }
+    if (has_polity_office_intent(query, NULL, NULL)) {
+        return WD_KIND_OFFICEHOLDER;
     }
     if (ci_find_word(query, "population", 0) != NULL || ci_strstr(query, "how many people live") != NULL) {
         return WD_KIND_POPULATION;
@@ -2738,7 +2797,8 @@ static int wd_score_search_item(const char *entity, const char *label, const cha
     }
     if (!desc || !desc[0]) {
         return (kind == WD_KIND_CEO || kind == WD_KIND_FOUNDER ||
-                kind == WD_KIND_POPULATION || kind == WD_KIND_CAPITAL) ? -10 : score;
+                kind == WD_KIND_POPULATION || kind == WD_KIND_CAPITAL ||
+                kind == WD_KIND_OFFICEHOLDER) ? -10 : score;
     }
 
     if (kind == WD_KIND_CEO || kind == WD_KIND_FOUNDER) {
@@ -2831,7 +2891,7 @@ static int wd_score_search_item(const char *entity, const char *label, const cha
         return (score >= 10) ? score : -1;
     }
 
-    if (kind == WD_KIND_CAPITAL) {
+    if (kind == WD_KIND_CAPITAL || kind == WD_KIND_OFFICEHOLDER) {
         static const char *kPos[] = {
             "sovereign", "country", "state", "region", "republic", "kingdom",
             "federation", "commonwealth", "nation", "province", "territory",
@@ -3042,6 +3102,99 @@ int tool_parse_wikidata_label(const char *json, const char *qid, char *out_label
         }
     }
     return -1;
+}
+
+static void claim_qualifier_time_str(const char *claim, const char *claim_end, const char *qual_prop, char out[32]) {
+    out[0] = '\0';
+    const char *qs = NULL, *qe = NULL;
+    if (json_obj_find_member(claim, claim_end, "qualifiers", &qs, &qe) != 0 || *qs != '{') return;
+    const char *arr = NULL, *arr_end = NULL;
+    if (json_obj_find_member(qs, qe, qual_prop, &arr, &arr_end) != 0 || *arr != '[') return;
+    const char *p = arr + 1;
+    skip_ws_end(&p, arr_end);
+    if (p >= arr_end || *p != '{') return;
+    const char *oe = json_skip_value(p, arr_end);
+    if (!oe) return;
+    const char *dv = NULL, *dve = NULL, *val = NULL, *vale = NULL;
+    if (json_obj_find_member(p, oe, "datavalue", &dv, &dve) != 0) return;
+    if (json_obj_find_member(dv, dve, "value", &val, &vale) != 0) return;
+    char tbuf[48];
+    if (json_obj_get_str(val, vale, "time", tbuf, sizeof(tbuf)) == 0) {
+        const char *tp = (tbuf[0] == '+') ? tbuf + 1 : tbuf;
+        snprintf(out, 32, "%s", tp);
+    }
+}
+
+/* Strict active-incumbent selector for P35/P6:
+ * - Drops deprecated claims AND any claim carrying qualifier P582 (end time),
+ *   even if a stale claim still has rank "preferred".
+ * - Among active claims, prefers rank "preferred", then latest P580 start time. */
+int tool_parse_wikidata_active_officeholder(const char *json, const char *prop, char *out_qid, size_t qid_cap) {
+    if (out_qid && qid_cap > 0) out_qid[0] = '\0';
+    if (!json || !prop || !out_qid || qid_cap < 3) return -1;
+
+    const char *end = json + strlen(json);
+    const char *claims = NULL, *claims_end = NULL;
+    if (json_obj_find_member(json, end, "claims", &claims, &claims_end) != 0 || *claims != '{') return -1;
+    const char *arr = NULL, *arr_end = NULL;
+    if (json_obj_find_member(claims, claims_end, prop, &arr, &arr_end) != 0 || *arr != '[') return -1;
+
+    int best_pref = -1;
+    char best_start[32];
+    char best_qid[24];
+    best_start[0] = '\0';
+    best_qid[0] = '\0';
+
+    const char *p = arr + 1;
+    for (;;) {
+        skip_ws_end(&p, arr_end);
+        if (p < arr_end && *p == ',') { p++; skip_ws_end(&p, arr_end); }
+        if (p >= arr_end || *p != '{') break;
+        const char *oe = json_skip_value(p, arr_end);
+        if (!oe) break;
+
+        char rank[24];
+        rank[0] = '\0';
+        json_obj_get_str(p, oe, "rank", rank, sizeof(rank));
+        if (strcmp(rank, "deprecated") == 0) { p = oe; continue; }
+        /* Hard filter: never return a former officeholder who has a P582 end time. */
+        if (claim_has_qualifier(p, oe, "P582")) { p = oe; continue; }
+
+        int pref = (strcmp(rank, "preferred") == 0) ? 1 : 0;
+        char start_ts[32];
+        claim_qualifier_time_str(p, oe, "P580", start_ts);
+
+        const char *ms = NULL, *mse = NULL, *dv = NULL, *dve = NULL, *val = NULL, *vale = NULL;
+        if (json_obj_find_member(p, oe, "mainsnak", &ms, &mse) == 0) {
+            char snak[24];
+            snak[0] = '\0';
+            json_obj_get_str(ms, mse, "snaktype", snak, sizeof(snak));
+            if ((!snak[0] || strcmp(snak, "value") == 0) &&
+                json_obj_find_member(ms, mse, "datavalue", &dv, &dve) == 0 &&
+                json_obj_find_member(dv, dve, "value", &val, &vale) == 0) {
+                char qid[24];
+                if (json_obj_get_str(val, vale, "id", qid, sizeof(qid)) == 0 && is_valid_qid(qid)) {
+                    int take = 0;
+                    if (best_pref < 0) take = 1;
+                    else if (pref > best_pref) take = 1;
+                    else if (pref == best_pref && start_ts[0] &&
+                             (!best_start[0] || strcmp(start_ts, best_start) > 0)) {
+                        take = 1;
+                    }
+                    if (take) {
+                        best_pref = pref;
+                        snprintf(best_start, sizeof(best_start), "%s", start_ts);
+                        snprintf(best_qid, sizeof(best_qid), "%s", qid);
+                    }
+                }
+            }
+        }
+        p = oe;
+    }
+
+    if (!best_qid[0]) return -1;
+    snprintf(out_qid, qid_cap, "%s", best_qid);
+    return 0;
 }
 
 int tool_parse_wikidata_dob(const char *json, char *out_iso_dob, size_t out_cap) {
@@ -4940,41 +5093,78 @@ static int try_wikidata_lookup(
     size_t snip_cap
 ) {
     if (kind == WD_KIND_NONE) return 0;
-    char entity[96];
-    if (tool_extract_entity_candidate(qclean, entity, sizeof(entity)) != 0) return 0;
-
-    int64_t rem = deadline - tools_now_ms();
-    if (rem < 400) return 0;
-    int step_ms = (int)(rem < 1100 ? rem : 1100);
-
-    char enc[256], url[640];
-    tool_url_encode(entity, enc, sizeof(enc));
-    snprintf(url, sizeof(url),
-             "https://www.wikidata.org/w/api.php?action=wbsearchentities&search=%s&language=en&limit=5&format=json",
-             enc);
-    int status = 0;
-    int rc = https_get_curl(url, step_ms, &status, resp, resp_cap);
-    if (rc == -2) return -2;
-    if (rc != 0 || status != 200) return 0;
 
     char qid[24], label[128];
-    if (tool_parse_wikidata_search(resp, qclean, (int)kind, qid, sizeof(qid), label, sizeof(label)) != 0) {
-        return 0;
+    qid[0] = label[0] = '\0';
+    const char *prop = NULL;
+    const char *office_role = "Leader";
+
+    char url[640];
+    int status = 0;
+    int rc = 0;
+    int64_t rem = 0;
+    int step_ms = 0;
+
+    if (kind == WD_KIND_OFFICEHOLDER) {
+        char country[96];
+        if (tool_match_officeholder_query(qclean, country, sizeof(country), qid, sizeof(qid),
+                                          &prop, &office_role) != 1) {
+            return 0;
+        }
+        snprintf(label, sizeof(label), "%s", country);
+        if (!qid[0]) {
+            rem = deadline - tools_now_ms();
+            if (rem < 400) return 0;
+            step_ms = (int)(rem < 1100 ? rem : 1100);
+            char enc[256];
+            tool_url_encode(country, enc, sizeof(enc));
+            snprintf(url, sizeof(url),
+                     "https://www.wikidata.org/w/api.php?action=wbsearchentities&search=%s&language=en&limit=5&format=json",
+                     enc);
+            rc = https_get_curl(url, step_ms, &status, resp, resp_cap);
+            if (rc == -2) return -2;
+            if (rc != 0 || status != 200) return 0;
+            if (tool_parse_wikidata_search(resp, country, (int)WD_KIND_OFFICEHOLDER,
+                                           qid, sizeof(qid), label, sizeof(label)) != 0) {
+                return 0;
+            }
+        }
+    } else {
+        char entity[96];
+        if (tool_extract_entity_candidate(qclean, entity, sizeof(entity)) != 0) return 0;
+
+        rem = deadline - tools_now_ms();
+        if (rem < 400) return 0;
+        step_ms = (int)(rem < 1100 ? rem : 1100);
+
+        char enc[256];
+        tool_url_encode(entity, enc, sizeof(enc));
+        snprintf(url, sizeof(url),
+                 "https://www.wikidata.org/w/api.php?action=wbsearchentities&search=%s&language=en&limit=5&format=json",
+                 enc);
+        status = 0;
+        rc = https_get_curl(url, step_ms, &status, resp, resp_cap);
+        if (rc == -2) return -2;
+        if (rc != 0 || status != 200) return 0;
+
+        if (tool_parse_wikidata_search(resp, qclean, (int)kind, qid, sizeof(qid), label, sizeof(label)) != 0) {
+            return 0;
+        }
+        prop = (kind == WD_KIND_CEO) ? "P169" :
+               (kind == WD_KIND_FOUNDER) ? "P112" :
+               (kind == WD_KIND_POPULATION) ? "P1082" :
+               (kind == WD_KIND_CAPITAL) ? "P36" : "P569";
     }
 
-    const char *prop = (kind == WD_KIND_CEO) ? "P169" :
-                       (kind == WD_KIND_FOUNDER) ? "P112" :
-                       (kind == WD_KIND_POPULATION) ? "P1082" :
-                       (kind == WD_KIND_CAPITAL) ? "P36" : "P569";
     rem = deadline - tools_now_ms();
     if (rem < 350) return 0;
-    step_ms = (int)(rem < 1100 ? rem : 1100);
+    step_ms = (int)(rem < 1700 ? rem : 1700);
 
     snprintf(url, sizeof(url),
              "https://www.wikidata.org/w/api.php?action=wbgetclaims&entity=%s&property=%s&format=json",
              qid, prop);
     status = 0;
-    rc = https_get_curl(url, step_ms, &status, resp, resp_cap);
+    rc = https_get_curl_cap(url, step_ms, resp_cap - 64u, &status, resp, resp_cap);
     if (rc == -2) return -2;
     if (rc != 0 || status != 200) return 0;
 
@@ -5015,12 +5205,20 @@ static int try_wikidata_lookup(
         return 1;
     }
 
-    /* CEO (P169), Founder (P112), or Capital (P36): resolve target Q-ID label(s) via one batched wbgetentities call. */
-    int max_q = (kind == WD_KIND_CEO || kind == WD_KIND_CAPITAL) ? 1 : 4;
+    /* Officeholder (P35/P6): strictly exclude any claim with P582 end time. */
     char tqids[4][24];
     int tcnt = 0;
-    if (tool_parse_wikidata_claims_qids(resp, prop, max_q, tqids, &tcnt) != 0 || tcnt <= 0) {
-        return 0;
+    if (kind == WD_KIND_OFFICEHOLDER) {
+        if (tool_parse_wikidata_active_officeholder(resp, prop, tqids[0], sizeof(tqids[0])) != 0) {
+            return 0;
+        }
+        tcnt = 1;
+    } else {
+        /* CEO (P169), Founder (P112), or Capital (P36): resolve target Q-ID label(s). */
+        int max_q = (kind == WD_KIND_CEO || kind == WD_KIND_CAPITAL) ? 1 : 4;
+        if (tool_parse_wikidata_claims_qids(resp, prop, max_q, tqids, &tcnt) != 0 || tcnt <= 0) {
+            return 0;
+        }
     }
 
     char ids_param[128];
@@ -5058,6 +5256,9 @@ static int try_wikidata_lookup(
             snprintf(out_snippet, snip_cap, "%s (%s): Current CEO is %s.", label, qid, names[0]);
         } else if (kind == WD_KIND_CAPITAL) {
             snprintf(out_snippet, snip_cap, "%s (%s): Capital is %s.", label, qid, names[0]);
+        } else if (kind == WD_KIND_OFFICEHOLDER) {
+            snprintf(out_snippet, snip_cap, "%s (%s): Current %s is %s (as of %s).",
+                     label, qid, office_role, names[0], today);
         } else {
             char listbuf[320];
             size_t lw = 0;
@@ -5576,6 +5777,1793 @@ int tool_translate(
     return ret;
 }
 
+/* -------------------------------------------------------------------------
+ * Phase A Zero-Key Live Capabilities & Deterministic Grounding
+ * ------------------------------------------------------------------------- */
+
+/* Hardware/ring multi-intent guard so fast-paths never steal chained turns
+ * like "set the ring green if BTC is up". */
+int tool_has_hardware_ring_intent(const char *query) {
+    if (!query || !query[0]) return 0;
+    static const char *kDirect[] = {
+        "set the ring", "set ring", "turn the ring", "turn ring",
+        "change the ring", "change ring", "make the ring", "make ring",
+        "flash the ring", "flash ring", "pulse the ring", "pulse ring",
+        "blink the ring", "blink ring", "ring light", "light ring",
+        "set the led", "set led", "turn the led", "turn led",
+        "set the light", "turn the light", "flash the light",
+        "device status", "cpu temp", "led ring",
+        NULL
+    };
+    for (int i = 0; kDirect[i]; i++) {
+        if (ci_strstr(query, kDirect[i]) != NULL) return 1;
+    }
+    int has_act = (ci_find_word(query, "set", 0) != NULL ||
+                   ci_find_word(query, "turn", 0) != NULL ||
+                   ci_find_word(query, "change", 0) != NULL ||
+                   ci_find_word(query, "flash", 0) != NULL ||
+                   ci_find_word(query, "blink", 0) != NULL ||
+                   ci_find_word(query, "pulse", 0) != NULL ||
+                   ci_find_word(query, "make", 0) != NULL);
+    if (has_act && (ci_find_word(query, "ring", 0) != NULL ||
+                    ci_find_word(query, "led", 0) != NULL ||
+                    ci_find_word(query, "leds", 0) != NULL ||
+                    ci_find_word(query, "light", 0) != NULL ||
+                    ci_find_word(query, "lights", 0) != NULL)) {
+        return 1;
+    }
+    return 0;
+}
+
+/* --- A1. Live Stocks / ETFs / Indices (Yahoo Finance Chart API) --- */
+
+static int is_stock_stopword(const char *w) {
+    static const char *kStop[] = {
+        "a", "an", "the", "is", "are", "my", "our", "your", "this", "that",
+        "what", "whats", "how", "why", "who", "when", "where", "buy", "sell",
+        "best", "top", "good", "bad", "new", "old", "big", "hot", "tech",
+        "ai", "us", "uk", "eu", "api", "for", "and", "or", "in", "on", "of",
+        "to", "at", "by", "from", "with", "today", "now", "live", "price",
+        "stock", "stocks", "share", "shares", "etf", "index", "fund",
+        "btc", "eth", "sol", "doge", "xrp", "ada", "ltc", "crypto",
+        NULL
+    };
+    for (int i = 0; kStop[i]; i++) {
+        if (strcasecmp(w, kStop[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+int tool_match_stock_query(const char *query, char out_sym[16], char out_name[32]) {
+    if (out_sym) out_sym[0] = '\0';
+    if (out_name) out_name[0] = '\0';
+    if (!query || !query[0]) return 0;
+
+    /* 1. Explicit $TICKER (e.g. "$NVDA", "$BRK.B") — ignore dollar amounts like "$100". */
+    for (const char *p = query; *p; p++) {
+        if (*p == '$' && isalpha((unsigned char)p[1])) {
+            char sym[16];
+            size_t len = 0;
+            const char *q = p + 1;
+            while (*q && (isalpha((unsigned char)*q) || *q == '.' || *q == '-') && len < 8) {
+                char c = (*q == '.') ? '-' : (char)toupper((unsigned char)*q);
+                sym[len++] = c;
+                q++;
+            }
+            sym[len] = '\0';
+            int end_ok = (!*q || !isalnum((unsigned char)*q));
+            if (end_ok && len >= 1 && len <= 6 &&
+                strcmp(sym, "BTC") != 0 && strcmp(sym, "ETH") != 0 &&
+                strcmp(sym, "SOL") != 0 && strcmp(sym, "DOGE") != 0 &&
+                strcmp(sym, "XRP") != 0 && strcmp(sym, "ADA") != 0 &&
+                strcmp(sym, "LTC") != 0 && strcmp(sym, "USD") != 0 &&
+                strcmp(sym, "EUR") != 0 && strcmp(sym, "GBP") != 0 &&
+                strcmp(sym, "JPY") != 0) {
+                if (out_sym) snprintf(out_sym, 16, "%s", sym);
+                if (out_name) snprintf(out_name, 32, "%s", sym);
+                return 1;
+            }
+        }
+    }
+
+    int has_fin = (
+        ci_find_word(query, "stock", 1) != NULL ||
+        ci_find_word(query, "share", 1) != NULL ||
+        ci_find_word(query, "price", 0) != NULL ||
+        ci_find_word(query, "ticker", 0) != NULL ||
+        ci_find_word(query, "quote", 0) != NULL ||
+        ci_find_word(query, "etf", 0) != NULL ||
+        ci_find_word(query, "index", 0) != NULL ||
+        ci_find_word(query, "trading", 0) != NULL ||
+        ci_find_word(query, "worth", 0) != NULL ||
+        ci_strstr(query, "market cap") != NULL ||
+        ci_strstr(query, "how is") != NULL ||
+        ci_strstr(query, "closed at") != NULL ||
+        ci_strstr(query, "up today") != NULL ||
+        ci_strstr(query, "down today") != NULL
+    );
+    int strong_fin = (
+        ci_find_word(query, "stock", 1) != NULL ||
+        ci_find_word(query, "share", 1) != NULL ||
+        ci_find_word(query, "price", 0) != NULL ||
+        ci_find_word(query, "ticker", 0) != NULL ||
+        ci_find_word(query, "quote", 0) != NULL ||
+        ci_find_word(query, "etf", 0) != NULL ||
+        ci_find_word(query, "trading", 0) != NULL ||
+        ci_strstr(query, "closed at") != NULL ||
+        ci_strstr(query, "up today") != NULL ||
+        ci_strstr(query, "down today") != NULL
+    );
+
+    static const struct {
+        const char *kw;
+        const char *sym;
+        const char *name;
+        int         require_strong; /* 1 for ambiguous English words (apple, meta, gold, visa) */
+        int         phrase;         /* 1 for multi-word / punctuation match */
+    } kStocks[] = {
+        {"s&p 500", "^GSPC", "S&P 500", 0, 1},
+        {"s&p500", "^GSPC", "S&P 500", 0, 1},
+        {"sp500", "^GSPC", "S&P 500", 0, 0},
+        {"dow jones", "^DJI", "Dow Jones", 0, 1},
+        {"russell 2000", "^RUT", "Russell 2000", 0, 1},
+        {"nasdaq", "^IXIC", "Nasdaq Composite", 0, 0},
+        {"vix", "^VIX", "CBOE VIX", 0, 0},
+        {"spy", "SPY", "SPDR S&P 500 ETF", 0, 0},
+        {"qqq", "QQQ", "Invesco QQQ ETF", 0, 0},
+        {"dia", "DIA", "SPDR Dow Jones ETF", 0, 0},
+        {"iwm", "IWM", "iShares Russell 2000 ETF", 0, 0},
+        {"gld", "GLD", "SPDR Gold Shares", 0, 0},
+        {"nvda", "NVDA", "Nvidia", 0, 0},
+        {"nvidia", "NVDA", "Nvidia", 1, 0},
+        {"aapl", "AAPL", "Apple", 0, 0},
+        {"apple", "AAPL", "Apple", 1, 0},
+        {"msft", "MSFT", "Microsoft", 0, 0},
+        {"microsoft", "MSFT", "Microsoft", 1, 0},
+        {"googl", "GOOGL", "Alphabet", 0, 0},
+        {"goog", "GOOG", "Alphabet", 0, 0},
+        {"alphabet", "GOOGL", "Alphabet", 1, 0},
+        {"google", "GOOGL", "Alphabet", 1, 0},
+        {"amzn", "AMZN", "Amazon", 0, 0},
+        {"amazon", "AMZN", "Amazon", 1, 0},
+        {"meta", "META", "Meta Platforms", 1, 0},
+        {"tsla", "TSLA", "Tesla", 0, 0},
+        {"tesla", "TSLA", "Tesla", 1, 0},
+        {"amd", "AMD", "AMD", 1, 0},
+        {"nflx", "NFLX", "Netflix", 0, 0},
+        {"netflix", "NFLX", "Netflix", 1, 0},
+        {"intc", "INTC", "Intel", 0, 0},
+        {"intel", "INTC", "Intel", 1, 0},
+        {"avgo", "AVGO", "Broadcom", 0, 0},
+        {"broadcom", "AVGO", "Broadcom", 1, 0},
+        {"tsmc", "TSM", "TSMC", 1, 0},
+        {"tsm", "TSM", "TSMC", 0, 0},
+        {"pltr", "PLTR", "Palantir", 0, 0},
+        {"palantir", "PLTR", "Palantir", 1, 0},
+        {"coinbase", "COIN", "Coinbase", 1, 0},
+        {"coin", "COIN", "Coinbase", 1, 0},
+        {"jpmorgan", "JPM", "JPMorgan Chase", 1, 0},
+        {"jpm", "JPM", "JPMorgan Chase", 0, 0},
+        {"berkshire", "BRK-B", "Berkshire Hathaway", 1, 0},
+        {"disney", "DIS", "Disney", 1, 0},
+        {"visa", "V", "Visa", 1, 0},
+        {"gold", "GLD", "SPDR Gold Shares", 1, 0},
+        {"dow", "^DJI", "Dow Jones", 1, 0},
+        {NULL, NULL, NULL, 0, 0}
+    };
+
+    if (has_fin || ci_strstr(query, "today") != NULL) {
+        for (int i = 0; kStocks[i].kw; i++) {
+            int matched = kStocks[i].phrase
+                ? (ci_strstr(query, kStocks[i].kw) != NULL)
+                : (ci_find_word(query, kStocks[i].kw, 0) != NULL);
+            if (!matched) continue;
+            if (kStocks[i].require_strong && !strong_fin) continue;
+            if (!kStocks[i].require_strong && !has_fin && !kStocks[i].phrase &&
+                strcmp(kStocks[i].kw, "spy") != 0 && strcmp(kStocks[i].kw, "qqq") != 0 &&
+                strcmp(kStocks[i].kw, "nasdaq") != 0 && strcmp(kStocks[i].kw, "nvda") != 0 &&
+                strcmp(kStocks[i].kw, "tsla") != 0 && strcmp(kStocks[i].kw, "aapl") != 0 &&
+                strcmp(kStocks[i].kw, "msft") != 0) {
+                continue;
+            }
+            /* Do not hijack "gold price" if user asks "how much is gold" with unit? Still GLD is ok for price. */
+            if (out_sym) snprintf(out_sym, 16, "%s", kStocks[i].sym);
+            if (out_name) snprintf(out_name, 32, "%s", kStocks[i].name);
+            return 1;
+        }
+    }
+
+    /* 2. Generic "<TICKER> stock [price]" / "<TICKER> share price" / "<TICKER> etf". */
+    const char *markers[] = {"stock", "share", "shares", "etf", NULL};
+    for (int m = 0; markers[m]; m++) {
+        const char *hit = ci_find_word(query, markers[m], 0);
+        if (!hit) continue;
+        /* Look at the token immediately before the marker. */
+        const char *end = hit;
+        while (end > query && isspace((unsigned char)end[-1])) end--;
+        const char *start = end;
+        while (start > query && (isalpha((unsigned char)start[-1]) || start[-1] == '.' || start[-1] == '-')) {
+            start--;
+        }
+        size_t len = (size_t)(end - start);
+        if (len >= 1 && len <= 6) {
+            char tok[16];
+            for (size_t k = 0; k < len; k++) {
+                tok[k] = (start[k] == '.') ? '-' : (char)toupper((unsigned char)start[k]);
+            }
+            tok[len] = '\0';
+            if (!is_stock_stopword(tok)) {
+                if (out_sym) snprintf(out_sym, 16, "%s", tok);
+                if (out_name) snprintf(out_name, 32, "%s", tok);
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+int tool_parse_yahoo_chart(
+    const char *json,
+    const char *fallback_sym,
+    const char *fallback_name,
+    const char *today,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap
+) {
+    if (out_title && title_cap > 0) out_title[0] = '\0';
+    if (out_snippet && snip_cap > 0) out_snippet[0] = '\0';
+    if (!json || !json[0]) return -1;
+
+    const char *end = json + strlen(json);
+    const char *chart = NULL, *chart_end = NULL;
+    if (json_obj_find_member(json, end, "chart", &chart, &chart_end) != 0 || *chart != '{') return -1;
+    const char *res = NULL, *res_end = NULL;
+    if (json_obj_find_member(chart, chart_end, "result", &res, &res_end) != 0 || *res != '[') return -1;
+    const char *p = res + 1;
+    skip_ws_end(&p, res_end);
+    if (p >= res_end || *p != '{') return -1;
+    const char *r0_end = json_skip_value(p, res_end);
+    if (!r0_end) return -1;
+    const char *meta = NULL, *meta_end = NULL;
+    if (json_obj_find_member(p, r0_end, "meta", &meta, &meta_end) != 0 || *meta != '{') return -1;
+
+    double price = 0.0, prev = 0.0, pct = 0.0;
+    if (json_obj_get_num(meta, meta_end, "regularMarketPrice", &price) != 0 || price <= 0.0) return -1;
+    int has_prev = (json_obj_get_num(meta, meta_end, "chartPreviousClose", &prev) == 0 && prev > 0.0);
+    if (!has_prev) has_prev = (json_obj_get_num(meta, meta_end, "previousClose", &prev) == 0 && prev > 0.0);
+    int has_pct = (json_obj_get_num(meta, meta_end, "regularMarketChangePercent", &pct) == 0);
+
+    char sym[24], name[96], ccy[12], mstate[24];
+    sym[0] = name[0] = ccy[0] = mstate[0] = '\0';
+    json_obj_get_str(meta, meta_end, "symbol", sym, sizeof(sym));
+    if (json_obj_get_str(meta, meta_end, "shortName", name, sizeof(name)) != 0 || !name[0]) {
+        json_obj_get_str(meta, meta_end, "longName", name, sizeof(name));
+    }
+    json_obj_get_str(meta, meta_end, "currency", ccy, sizeof(ccy));
+    json_obj_get_str(meta, meta_end, "marketState", mstate, sizeof(mstate));
+
+    if (!sym[0] && fallback_sym) snprintf(sym, sizeof(sym), "%s", fallback_sym);
+    if (!name[0] && fallback_name) snprintf(name, sizeof(name), "%s", fallback_name);
+    if (!ccy[0]) snprintf(ccy, sizeof(ccy), "USD");
+
+    /* 1. For INDEX (e.g. ^GSPC, ^IXIC, ^DJI), omit '$' and currency suffix. */
+    char itype[24];
+    itype[0] = '\0';
+    json_obj_get_str(meta, meta_end, "instrumentType", itype, sizeof(itype));
+    int is_index = (strcasecmp(itype, "INDEX") == 0 || sym[0] == '^');
+
+    const char *csign = (!is_index && strcmp(ccy, "USD") == 0) ? "$" : "";
+    const char *ccy_sfx = is_index ? "" : ccy;
+    const char *ccy_sp = is_index ? "" : " ";
+    char pbuf[32], prevbuf[32], dbuf[32];
+    fmt_money_commas(price, 2, pbuf, sizeof(pbuf));
+
+    char chg[96];
+    chg[0] = '\0';
+    if (has_prev) {
+        double diff = price - prev;
+        if (!has_pct) pct = (diff / prev) * 100.0;
+        fmt_money_commas(fabs(diff), 2, dbuf, sizeof(dbuf));
+        fmt_money_commas(prev, 2, prevbuf, sizeof(prevbuf));
+        snprintf(chg, sizeof(chg), ", %s%s%s (%+.2f%%) vs prev close %s%s",
+                 (diff >= 0.0) ? "+" : "-", csign, dbuf, pct, csign, prevbuf);
+    } else if (has_pct) {
+        snprintf(chg, sizeof(chg), " (%+.2f%%)", pct);
+    }
+
+    char state_s[40];
+    state_s[0] = '\0';
+    if (mstate[0]) snprintf(state_s, sizeof(state_s), " [%s]", mstate);
+
+    if (out_title && title_cap > 0) {
+        if (name[0] && strcasecmp(name, sym) != 0) snprintf(out_title, title_cap, "%s (%s)", name, sym);
+        else snprintf(out_title, title_cap, "%s", sym);
+    }
+    if (out_snippet && snip_cap > 0) {
+        if (name[0] && strcasecmp(name, sym) != 0) {
+            snprintf(out_snippet, snip_cap, "%s (%s): %s%s%s%s%s%s%s%s.",
+                     sym, name, csign, pbuf, ccy_sp, ccy_sfx, chg,
+                     (today && today[0]) ? " as of " : "",
+                     (today && today[0]) ? today : "",
+                     state_s);
+        } else {
+            snprintf(out_snippet, snip_cap, "%s: %s%s%s%s%s%s%s%s.",
+                     sym, csign, pbuf, ccy_sp, ccy_sfx, chg,
+                     (today && today[0]) ? " as of " : "",
+                     (today && today[0]) ? today : "",
+                     state_s);
+        }
+    }
+    return 0;
+}
+
+static int try_yahoo_stock(
+    const char *sym,
+    const char *name,
+    const char *today,
+    int timeout_ms,
+    char *resp,
+    size_t resp_cap,
+    char *out_source,
+    size_t src_cap,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap
+) {
+    char senc[48], url[256];
+    tool_url_encode(sym, senc, sizeof(senc));
+    snprintf(url, sizeof(url), "https://query1.finance.yahoo.com/v8/finance/chart/%s?range=1d&interval=1d", senc);
+    int status = 0;
+    int rc = https_get_curl(url, timeout_ms, &status, resp, resp_cap);
+    if (rc == -2) return -2;
+    if (rc == 0 && status == 200 &&
+        tool_parse_yahoo_chart(resp, sym, name, today, out_title, title_cap, out_snippet, snip_cap) == 0) {
+        if (out_source && src_cap > 0) snprintf(out_source, src_cap, "yahoo_finance");
+        return 0;
+    }
+    return -1;
+}
+
+/* --- A2. Live World & Tech News Headlines (Zero-Key RSS/Atom) --- */
+
+int tool_classify_news_query(const char *query) {
+    if (!query || !query[0]) return 0;
+    if (ci_strstr(query, "tech news") != NULL ||
+        ci_strstr(query, "technology news") != NULL ||
+        ci_strstr(query, "ars technica") != NULL ||
+        tool_is_hn_query(query)) {
+        return 2;
+    }
+    static const char *kGeneral[] = {
+        "in the news", "latest news", "world news", "top news",
+        "breaking news", "news today", "today's news", "todays news",
+        "current news", "top headlines", "headlines today", "latest headlines",
+        "world headlines", "news headlines", "daily news",
+        "what is the news", "whats the news", "what's the news",
+        "today's headlines", "todays headlines", "morning news",
+        NULL
+    };
+    for (int i = 0; kGeneral[i]; i++) {
+        if (ci_strstr(query, kGeneral[i]) != NULL) return 1;
+    }
+    if (strcasecmp(query, "news") == 0 || strcasecmp(query, "headlines") == 0) return 1;
+    return 0;
+}
+
+static size_t decode_xml_entities_and_clean(const char *src, size_t len, char *dst, size_t dst_cap) {
+    if (!dst || dst_cap == 0) return 0;
+    size_t w = 0;
+    int last_sp = 1;
+    for (size_t i = 0; i < len && w + 1 < dst_cap; ) {
+        char ch = src[i];
+        if (ch == '&') {
+            const char *semi = (const char *)memchr(src + i, ';', (len - i < 12) ? (len - i) : 12);
+            if (semi) {
+                size_t elen = (size_t)(semi - (src + i) - 1);
+                const char *ent = src + i + 1;
+                char rep = 0;
+                if (elen == 3 && strncasecmp(ent, "amp", 3) == 0) rep = '&';
+                else if (elen == 4 && strncasecmp(ent, "quot", 4) == 0) rep = '"';
+                else if (elen == 4 && strncasecmp(ent, "apos", 4) == 0) rep = '\'';
+                else if (elen == 2 && strncasecmp(ent, "lt", 2) == 0) rep = '<';
+                else if (elen == 2 && strncasecmp(ent, "gt", 2) == 0) rep = '>';
+                else if (elen == 4 && strncasecmp(ent, "nbsp", 4) == 0) rep = ' ';
+                else if (elen >= 2 && ent[0] == '#') {
+                    unsigned long cp = 0;
+                    if (ent[1] == 'x' || ent[1] == 'X') cp = strtoul(ent + 2, NULL, 16);
+                    else cp = strtoul(ent + 1, NULL, 10);
+                    if (cp >= 0x20u && cp <= 0x7Eu) rep = (char)cp;
+                    else if (cp == 0x2018u || cp == 0x2019u) rep = '\'';
+                    else if (cp == 0x201Cu || cp == 0x201Du) rep = '"';
+                    else if (cp == 0x2013u || cp == 0x2014u) rep = '-';
+                    else if (cp == 0x00A0u) rep = ' ';
+                    else if (cp == 0x2026u) {
+                        if (w + 4 < dst_cap) {
+                            dst[w++] = '.'; dst[w++] = '.'; dst[w++] = '.';
+                            last_sp = 0;
+                        }
+                        i = (size_t)(semi - src) + 1;
+                        continue;
+                    }
+                }
+                if (rep) {
+                    if (isspace((unsigned char)rep)) {
+                        if (!last_sp) { dst[w++] = ' '; last_sp = 1; }
+                    } else {
+                        dst[w++] = rep; last_sp = 0;
+                    }
+                    i = (size_t)(semi - src) + 1;
+                    continue;
+                }
+            }
+        }
+        if (ch == '\r' || ch == '\n' || ch == '\t' || ch == ' ') {
+            if (!last_sp) { dst[w++] = ' '; last_sp = 1; }
+            i++;
+            continue;
+        }
+        dst[w++] = ch;
+        last_sp = 0;
+        i++;
+    }
+    while (w > 0 && dst[w - 1] == ' ') w--;
+    dst[w] = '\0';
+    return w;
+}
+
+static const char *find_tag_open(const char *s, const char *end, const char *tag) {
+    size_t tl = strlen(tag);
+    const char *p = s;
+    while (p < end && (p = strchr(p, '<')) != NULL && p < end) {
+        if ((size_t)(end - p) > tl + 1 && strncasecmp(p + 1, tag, tl) == 0) {
+            char next = p[1 + tl];
+            if (next == '>' || next == ' ' || next == '\t' || next == '\r' || next == '\n') {
+                return p;
+            }
+        }
+        p++;
+    }
+    return NULL;
+}
+
+int tool_parse_rss_headlines(
+    const char *xml,
+    int max_items,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap
+) {
+    if (out_title && title_cap > 0) out_title[0] = '\0';
+    if (out_snippet && snip_cap > 0) out_snippet[0] = '\0';
+    if (!xml || !xml[0]) return -1;
+    if (max_items <= 0 || max_items > 4) max_items = 4;
+
+    size_t xlen = strlen(xml);
+    const char *end = xml + xlen;
+    const char *cur = xml;
+    char buf[512];
+    size_t w = 0;
+    int count = 0;
+
+    while (count < max_items && cur < end) {
+        const char *item = find_tag_open(cur, end, "item");
+        const char *close_tag = "</item>";
+        if (!item) {
+            item = find_tag_open(cur, end, "entry");
+            close_tag = "</entry>";
+        }
+        if (!item) break;
+        const char *item_gt = strchr(item, '>');
+        if (!item_gt || item_gt >= end) break;
+        const char *item_end = ci_strstr(item_gt + 1, close_tag);
+        if (!item_end || item_end > end) item_end = end;
+
+        const char *t_open = find_tag_open(item_gt + 1, item_end, "title");
+        if (t_open) {
+            const char *t_gt = strchr(t_open, '>');
+            if (t_gt && t_gt < item_end) {
+                const char *t_close = ci_strstr(t_gt + 1, "</title>");
+                if (t_close && t_close <= item_end) {
+                    const char *vs = t_gt + 1;
+                    const char *ve = t_close;
+                    while (vs < ve && isspace((unsigned char)*vs)) vs++;
+                    if ((size_t)(ve - vs) >= 9 && strncmp(vs, "<![CDATA[", 9) == 0) {
+                        vs += 9;
+                        const char *ce = strstr(vs, "]]>");
+                        if (ce && ce < ve) ve = ce;
+                    }
+                    char h[180];
+                    if (decode_xml_entities_and_clean(vs, (size_t)(ve - vs), h, sizeof(h)) > 0) {
+                        int n = snprintf(buf + w, sizeof(buf) - w, "%s%d. %s",
+                                         (count > 0) ? "; " : "", count + 1, h);
+                        if (n > 0 && (size_t)n < sizeof(buf) - w) {
+                            w += (size_t)n;
+                            count++;
+                        }
+                    }
+                }
+            }
+        }
+        cur = (item_end < end) ? item_end + strlen(close_tag) : end;
+    }
+
+    if (count == 0) return -1;
+    if (out_title && title_cap > 0) snprintf(out_title, title_cap, "Top News Headlines");
+    if (out_snippet && snip_cap > 0) {
+        size_t lim = WEB_SEARCH_SNIPPET_MAX;
+        if (lim >= snip_cap) lim = snip_cap - 1;
+        size_t blen = strlen(buf);
+        if (blen <= lim) {
+            memcpy(out_snippet, buf, blen + 1);
+        } else {
+            size_t cut = lim;
+            while (cut > 0 && ((unsigned char)buf[cut] & 0xC0u) == 0x80u) cut--;
+            size_t sp = cut;
+            while (sp > lim / 2 && buf[sp] != ' ') sp--;
+            if (sp > lim / 2) cut = sp;
+            memcpy(out_snippet, buf, cut);
+            out_snippet[cut] = '\0';
+        }
+    }
+    return 0;
+}
+
+static int try_rss_news(
+    int kind,
+    int timeout_ms,
+    char *out_source,
+    size_t src_cap,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap
+) {
+    const size_t rss_cap = 131072u;
+    char *rbuf = (char *)malloc(rss_cap);
+    if (!rbuf) return -1;
+
+    static const char *kGeneralFeeds[] = {
+        "https://feeds.npr.org/1001/rss.xml",
+        "https://feeds.bbci.co.uk/news/world/rss.xml",
+        NULL
+    };
+    static const char *kTechFeeds[] = {
+        "https://feeds.arstechnica.com/arstechnica/technology-lab",
+        NULL
+    };
+    const char **feeds = (kind == 2) ? kTechFeeds : kGeneralFeeds;
+    int ret = -1;
+    int64_t dl = tools_now_ms() + timeout_ms;
+    for (int i = 0; feeds[i]; i++) {
+        int64_t rem = dl - tools_now_ms();
+        if (rem < 300) break;
+        int status = 0;
+        int rc = https_get_curl_cap(feeds[i], (int)(rem < 1800 ? rem : 1800),
+                                    rss_cap - 64u, &status, rbuf, rss_cap);
+        if (rc == -2) { ret = -2; break; }
+        if (rc == 0 && status == 200 &&
+            tool_parse_rss_headlines(rbuf, 4, out_title, title_cap, out_snippet, snip_cap) == 0) {
+            if (out_source && src_cap > 0) snprintf(out_source, src_cap, "news_rss");
+            ret = 0;
+            break;
+        }
+    }
+    free(rbuf);
+    return ret;
+}
+
+/* --- A3. Open-Meteo 5-Day Forecast + Air Quality / UV / Sunrise/Sunset --- */
+
+static int json_array_get_num_at(const char *obj, const char *obj_end, const char *key, int idx, double *out) {
+    const char *arr = NULL, *arr_end = NULL;
+    if (json_obj_find_member(obj, obj_end, key, &arr, &arr_end) != 0 || *arr != '[') return -1;
+    const char *p = arr + 1;
+    for (int i = 0; i <= idx; i++) {
+        skip_ws_end(&p, arr_end);
+        if (i > 0) {
+            if (p >= arr_end || *p != ',') return -1;
+            p++;
+            skip_ws_end(&p, arr_end);
+        }
+        if (p >= arr_end || *p == ']') return -1;
+        if (i == idx) {
+            char *ep = NULL;
+            double v = strtod(p, &ep);
+            if (ep == p || ep > arr_end || !isfinite(v)) return -1;
+            if (out) *out = v;
+            return 0;
+        }
+        p = json_skip_value(p, arr_end);
+        if (!p) return -1;
+    }
+    return -1;
+}
+
+static int json_array_get_str_at(const char *obj, const char *obj_end, const char *key, int idx, char *out, size_t out_cap) {
+    if (out && out_cap > 0) out[0] = '\0';
+    const char *arr = NULL, *arr_end = NULL;
+    if (json_obj_find_member(obj, obj_end, key, &arr, &arr_end) != 0 || *arr != '[') return -1;
+    const char *p = arr + 1;
+    for (int i = 0; i <= idx; i++) {
+        skip_ws_end(&p, arr_end);
+        if (i > 0) {
+            if (p >= arr_end || *p != ',') return -1;
+            p++;
+            skip_ws_end(&p, arr_end);
+        }
+        if (p >= arr_end || *p == ']') return -1;
+        if (i == idx) {
+            return json_parse_string_adv(&p, out, out_cap);
+        }
+        p = json_skip_value(p, arr_end);
+        if (!p) return -1;
+    }
+    return -1;
+}
+
+static const char *aqi_category(int aqi) {
+    if (aqi <= 50) return "Good";
+    if (aqi <= 100) return "Moderate";
+    if (aqi <= 150) return "Unhealthy for Sensitive Groups";
+    if (aqi <= 200) return "Unhealthy";
+    if (aqi <= 300) return "Very Unhealthy";
+    return "Hazardous";
+}
+
+int tool_match_weather_query(const char *query, char *out_location, size_t loc_cap, int *out_want_aqi) {
+    if (out_location && loc_cap > 0) out_location[0] = '\0';
+    if (out_want_aqi) *out_want_aqi = 0;
+    if (!query || !query[0]) return 0;
+
+    int is_aqi = (ci_strstr(query, "air quality") != NULL ||
+                  ci_find_word(query, "aqi", 0) != NULL ||
+                  ci_strstr(query, "pm2.5") != NULL ||
+                  ci_find_word(query, "pm25", 0) != NULL ||
+                  ci_find_word(query, "pm10", 0) != NULL);
+    int is_ext = (ci_find_word(query, "forecast", 0) != NULL ||
+                  ci_strstr(query, "5 day") != NULL ||
+                  ci_strstr(query, "5-day") != NULL ||
+                  ci_strstr(query, "five day") != NULL ||
+                  ci_find_word(query, "sunrise", 0) != NULL ||
+                  ci_find_word(query, "sunset", 0) != NULL ||
+                  ci_strstr(query, "uv index") != NULL ||
+                  ci_strstr(query, "uv rating") != NULL ||
+                  ci_strstr(query, "uv in ") != NULL ||
+                  (ci_find_word(query, "weather", 0) != NULL &&
+                   (ci_find_word(query, "tomorrow", 0) != NULL ||
+                    ci_strstr(query, "this week") != NULL ||
+                    ci_strstr(query, "next week") != NULL)));
+    if (!is_aqi && !is_ext) return 0;
+
+    const char *loc = NULL;
+    static const char *kPreps[] = {" in ", " for ", " at ", NULL};
+    for (int i = 0; kPreps[i]; i++) {
+        const char *hit = ci_strstr(query, kPreps[i]);
+        if (hit) { loc = hit + strlen(kPreps[i]); break; }
+    }
+    if (!loc || !loc[0]) return 0;
+
+    char tmp[128];
+    snprintf(tmp, sizeof(tmp), "%s", loc);
+    /* Trim trailing time/noise clauses. */
+    static const char *kNoise[] = {
+        " tomorrow", " today", " tonight", " this week", " next week",
+        " right now", " please", " celsius", " fahrenheit", NULL
+    };
+    for (int i = 0; kNoise[i]; i++) {
+        const char *np = ci_strstr(tmp, kNoise[i]);
+        if (np) tmp[np - tmp] = '\0';
+    }
+    trim_place_inplace(tmp);
+    if (!tmp[0]) return 0;
+
+    char norm[128];
+    normalize_place_abbrev(tmp, norm, sizeof(norm));
+    if (out_location && loc_cap > 0) snprintf(out_location, loc_cap, "%s", norm);
+    if (out_want_aqi) *out_want_aqi = is_aqi;
+    return 1;
+}
+
+int tool_parse_open_meteo_aqi(
+    const char *json,
+    const char *location,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap
+) {
+    if (out_title && title_cap > 0) out_title[0] = '\0';
+    if (out_snippet && snip_cap > 0) out_snippet[0] = '\0';
+    if (!json || !json[0]) return -1;
+
+    const char *end = json + strlen(json);
+    const char *cur = NULL, *cur_end = NULL;
+    if (json_obj_find_member(json, end, "current", &cur, &cur_end) != 0 || *cur != '{') return -1;
+
+    double aqi = 0.0, pm25 = -1.0, pm10 = -1.0;
+    if (json_obj_get_num(cur, cur_end, "us_aqi", &aqi) != 0) return -1;
+    json_obj_get_num(cur, cur_end, "pm2_5", &pm25);
+    json_obj_get_num(cur, cur_end, "pm10", &pm10);
+
+    int iaqi = (int)llround(aqi);
+    const char *cat = aqi_category(iaqi);
+    const char *loc = (location && location[0]) ? location : "Location";
+
+    if (out_title && title_cap > 0) snprintf(out_title, title_cap, "%s Air Quality", loc);
+    if (out_snippet && snip_cap > 0) {
+        if (pm25 >= 0.0 && pm10 >= 0.0) {
+            snprintf(out_snippet, snip_cap,
+                     "%s air quality: US AQI %d (%s), PM2.5 %.1f ug/m3, PM10 %.1f ug/m3.",
+                     loc, iaqi, cat, pm25, pm10);
+        } else {
+            snprintf(out_snippet, snip_cap, "%s air quality: US AQI %d (%s).", loc, iaqi, cat);
+        }
+    }
+    return 0;
+}
+
+int tool_parse_open_meteo_forecast_summary(
+    const char *json,
+    const char *location,
+    int use_c,
+    const char *query,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap
+) {
+    if (out_title && title_cap > 0) out_title[0] = '\0';
+    if (out_snippet && snip_cap > 0) out_snippet[0] = '\0';
+    if (!json || !json[0]) return -1;
+
+    const char *end = json + strlen(json);
+    const char *daily = NULL, *daily_end = NULL;
+    if (json_obj_find_member(json, end, "daily", &daily, &daily_end) != 0 || *daily != '{') return -1;
+
+    const char *loc = (location && location[0]) ? location : "Location";
+    const char *u = use_c ? "C" : "F";
+    char sr0[32], ss0[32];
+    sr0[0] = ss0[0] = '\0';
+    json_array_get_str_at(daily, daily_end, "sunrise", 0, sr0, sizeof(sr0));
+    json_array_get_str_at(daily, daily_end, "sunset", 0, ss0, sizeof(ss0));
+    const char *sr_hhmm = strchr(sr0, 'T');
+    sr_hhmm = sr_hhmm ? sr_hhmm + 1 : sr0;
+    const char *ss_hhmm = strchr(ss0, 'T');
+    ss_hhmm = ss_hhmm ? ss_hhmm + 1 : ss0;
+
+    double uv0 = -1.0;
+    json_array_get_num_at(daily, daily_end, "uv_index_max", 0, &uv0);
+
+    int want_sun = (query && (ci_find_word(query, "sunrise", 0) || ci_find_word(query, "sunset", 0)));
+    int want_uv = (query && (ci_strstr(query, "uv") != NULL));
+    int want_tom = (query && ci_find_word(query, "tomorrow", 0) != NULL);
+
+    if (out_title && title_cap > 0) snprintf(out_title, title_cap, "%s Forecast", loc);
+
+    if (want_sun && (sr_hhmm[0] || ss_hhmm[0])) {
+        if (out_snippet && snip_cap > 0) {
+            char d0[16] = "";
+            json_array_get_str_at(daily, daily_end, "time", 0, d0, sizeof(d0));
+            snprintf(out_snippet, snip_cap, "%s (%s local time): Sunrise %s, Sunset %s.",
+                     loc, d0[0] ? d0 : "today", sr_hhmm[0] ? sr_hhmm : "n/a", ss_hhmm[0] ? ss_hhmm : "n/a");
+        }
+        return 0;
+    }
+
+    if (want_uv && uv0 >= 0.0) {
+        const char *lvl = (uv0 < 3.0) ? "Low" : (uv0 < 6.0) ? "Moderate" : (uv0 < 8.0) ? "High" : (uv0 < 11.0) ? "Very High" : "Extreme";
+        if (out_snippet && snip_cap > 0) {
+            snprintf(out_snippet, snip_cap, "%s max UV index today: %.1f (%s).", loc, uv0, lvl);
+        }
+        return 0;
+    }
+
+    char out[448];
+    size_t w = 0;
+    if (want_tom) {
+        char dt[16] = "";
+        double hi = 0.0, lo = 0.0, pp = 0.0, uv = -1.0;
+        if (json_array_get_str_at(daily, daily_end, "time", 1, dt, sizeof(dt)) == 0 &&
+            json_array_get_num_at(daily, daily_end, "temperature_2m_max", 1, &hi) == 0 &&
+            json_array_get_num_at(daily, daily_end, "temperature_2m_min", 1, &lo) == 0) {
+            json_array_get_num_at(daily, daily_end, "precipitation_probability_max", 1, &pp);
+            json_array_get_num_at(daily, daily_end, "uv_index_max", 1, &uv);
+            double hi_v = use_c ? hi : (hi * 9.0 / 5.0 + 32.0);
+            double lo_v = use_c ? lo : (lo * 9.0 / 5.0 + 32.0);
+            snprintf(out, sizeof(out), "%s tomorrow (%s): High %.0f%s, Low %.0f%s, precip %.0f%%%s",
+                     loc, dt, hi_v, u, lo_v, u, pp, uv >= 0.0 ? "" : ".");
+            if (uv >= 0.0) {
+                size_t l = strlen(out);
+                snprintf(out + l, sizeof(out) - l, ", max UV %.1f.", uv);
+            }
+            if (out_snippet && snip_cap > 0) tool_clean_and_truncate_snippet(out, out_snippet, snip_cap, snip_cap - 1);
+            return 0;
+        }
+    }
+
+    int count = 0;
+    for (int i = 0; i < 5; i++) {
+        char dt[16] = "";
+        double hi = 0.0, lo = 0.0, pp = 0.0;
+        if (json_array_get_str_at(daily, daily_end, "time", i, dt, sizeof(dt)) != 0 ||
+            json_array_get_num_at(daily, daily_end, "temperature_2m_max", i, &hi) != 0 ||
+            json_array_get_num_at(daily, daily_end, "temperature_2m_min", i, &lo) != 0) {
+            break;
+        }
+        json_array_get_num_at(daily, daily_end, "precipitation_probability_max", i, &pp);
+        double hi_v = use_c ? hi : (hi * 9.0 / 5.0 + 32.0);
+        double lo_v = use_c ? lo : (lo * 9.0 / 5.0 + 32.0);
+        const char *md = (strlen(dt) >= 10) ? dt + 5 : dt;
+        int n = snprintf(out + w, sizeof(out) - w, "%s%s: %.0f-%.0f%s %.0f%%",
+                         (count > 0) ? "; " : "", md, lo_v, hi_v, u, pp);
+        if (n <= 0 || (size_t)n >= sizeof(out) - w) break;
+        w += (size_t)n;
+        count++;
+    }
+    if (count == 0) return -1;
+    if (sr_hhmm[0] && ss_hhmm[0]) {
+        snprintf(out + w, sizeof(out) - w, " | Sun %s-%s", sr_hhmm, ss_hhmm);
+        w = strlen(out);
+    }
+    if (uv0 >= 0.0) {
+        snprintf(out + w, sizeof(out) - w, " | UV %.1f", uv0);
+    }
+    if (out_snippet && snip_cap > 0) {
+        size_t lim = WEB_SEARCH_SNIPPET_MAX;
+        if (lim >= snip_cap) lim = snip_cap - 1;
+        tool_clean_and_truncate_snippet(out, out_snippet, snip_cap, lim);
+    }
+    return 0;
+}
+
+static int try_open_meteo_extended(
+    const char *qclean,
+    const char *location,
+    int want_aqi,
+    int64_t deadline,
+    char *resp,
+    size_t resp_cap,
+    char *out_source,
+    size_t src_cap,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap
+) {
+    int64_t rem = deadline - tools_now_ms();
+    if (rem < 350) return -1;
+    int step_ms = (int)(rem < 1500 ? rem : 1500);
+
+    double lat = 0.0, lon = 0.0;
+    char name[96], ctry[96];
+    if (fetch_geocode_city(location, step_ms, resp, resp_cap, &lat, &lon,
+                           name, sizeof(name), ctry, sizeof(ctry)) != 0) {
+        return -1;
+    }
+
+    rem = deadline - tools_now_ms();
+    if (rem < 350) return -1;
+    step_ms = (int)(rem < 1500 ? rem : 1500);
+    char path[384];
+    int status = 0;
+
+    if (want_aqi) {
+        snprintf(path, sizeof(path),
+                 "/v1/air-quality?latitude=%.4f&longitude=%.4f&current=us_aqi,pm2_5,pm10",
+                 lat, lon);
+        if (biscuit_http_request("air-quality-api.open-meteo.com", "80", "GET", path,
+                                 NULL, NULL, step_ms, &status, resp, resp_cap) == 0 &&
+            status == 200 &&
+            tool_parse_open_meteo_aqi(resp, name, out_title, title_cap, out_snippet, snip_cap) == 0) {
+            if (out_source && src_cap > 0) snprintf(out_source, src_cap, "open-meteo-aqi");
+            return 0;
+        }
+        return -1;
+    }
+
+    int use_c = (ci_find_word(qclean, "celsius", 0) != NULL ||
+                 ci_find_word(qclean, "metric", 0) != NULL);
+    snprintf(path, sizeof(path),
+             "/v1/forecast?latitude=%.4f&longitude=%.4f"
+             "&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,uv_index_max,sunrise,sunset"
+             "&forecast_days=5&timezone=auto",
+             lat, lon);
+    if (biscuit_http_request("api.open-meteo.com", "80", "GET", path,
+                             NULL, NULL, step_ms, &status, resp, resp_cap) == 0 &&
+        status == 200 &&
+        tool_parse_open_meteo_forecast_summary(resp, name, use_c, qclean,
+                                               out_title, title_cap, out_snippet, snip_cap) == 0) {
+        if (out_source && src_cap > 0) snprintf(out_source, src_cap, "open-meteo");
+        return 0;
+    }
+    return -1;
+}
+
+/* --- A4. Public Holidays + Deterministic C Calendar & Date Math --- */
+
+/* Exact Gregorian civil date -> days since 1970-01-01 (Howard Hinnant's formula). */
+static int64_t days_from_civil(int y, int m, int d) {
+    y -= (m <= 2) ? 1 : 0;
+    int64_t era = (y >= 0 ? y : y - 399) / 400;
+    int64_t yoe = (int64_t)y - era * 400;
+    int64_t doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+
+static int nth_weekday_of_month(int y, int m, int target_dow, int n) {
+    int w1 = dow_sakamoto(y, m, 1);
+    int first = 1 + ((target_dow - w1 + 7) % 7);
+    return first + (n - 1) * 7;
+}
+
+static int last_weekday_of_month(int y, int m, int target_dow) {
+    int dm = days_in_month(y, m);
+    int wl = dow_sakamoto(y, m, dm);
+    return dm - ((wl - target_dow + 7) % 7);
+}
+
+/* Anonymous Gregorian Computus for Western Easter Sunday. */
+static void compute_easter(int y, int *out_m, int *out_d) {
+    int a = y % 19;
+    int b = y / 100;
+    int c = y % 100;
+    int d = b / 4;
+    int e = b % 4;
+    int f = (b + 8) / 25;
+    int g = (b - f + 1) / 3;
+    int h = (19 * a + b - d - g + 15) % 30;
+    int i = c / 4;
+    int k = c % 4;
+    int l = (32 + 2 * e + 2 * i - h - k) % 7;
+    int m = (a + 11 * h + 22 * l) / 451;
+    *out_m = (h + l - 7 * m + 114) / 31;
+    *out_d = ((h + l - 7 * m + 114) % 31) + 1;
+}
+
+static const char *weekday_name(int dow) {
+    static const char *kW[7] = {"Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"};
+    return kW[(dow >= 0 && dow < 7) ? dow : 0];
+}
+
+static const char *month_name_full(int m) {
+    static const char *kM[12] = {
+        "January","February","March","April","May","June",
+        "July","August","September","October","November","December"
+    };
+    return (m >= 1 && m <= 12) ? kM[m - 1] : "Unknown";
+}
+
+/* Resolve deterministic US/common holiday date for a given year. */
+static int resolve_known_holiday_date(const char *query, int y, int *out_m, int *out_d, const char **out_label) {
+    if (ci_strstr(query, "christmas eve") != NULL) { *out_m = 12; *out_d = 24; *out_label = "Christmas Eve"; return 1; }
+    if (ci_strstr(query, "christmas") != NULL || ci_strstr(query, "xmas") != NULL) { *out_m = 12; *out_d = 25; *out_label = "Christmas Day"; return 1; }
+    if (ci_strstr(query, "new year's eve") != NULL || ci_strstr(query, "new years eve") != NULL) { *out_m = 12; *out_d = 31; *out_label = "New Year's Eve"; return 1; }
+    if (ci_strstr(query, "new year") != NULL) { *out_m = 1; *out_d = 1; *out_label = "New Year's Day"; return 1; }
+    if (ci_strstr(query, "halloween") != NULL) { *out_m = 10; *out_d = 31; *out_label = "Halloween"; return 1; }
+    if (ci_strstr(query, "valentine") != NULL) { *out_m = 2; *out_d = 14; *out_label = "Valentine's Day"; return 1; }
+    if (ci_strstr(query, "thanksgiving") != NULL) { *out_m = 11; *out_d = nth_weekday_of_month(y, 11, 4, 4); *out_label = "Thanksgiving"; return 1; }
+    if (ci_strstr(query, "memorial day") != NULL) { *out_m = 5; *out_d = last_weekday_of_month(y, 5, 1); *out_label = "Memorial Day"; return 1; }
+    if (ci_strstr(query, "labor day") != NULL || ci_strstr(query, "labour day") != NULL) { *out_m = 9; *out_d = nth_weekday_of_month(y, 9, 1, 1); *out_label = "Labor Day"; return 1; }
+    if (ci_strstr(query, "mlk") != NULL || ci_strstr(query, "martin luther king") != NULL) { *out_m = 1; *out_d = nth_weekday_of_month(y, 1, 1, 3); *out_label = "Martin Luther King, Jr. Day"; return 1; }
+    if (ci_strstr(query, "presidents day") != NULL || ci_strstr(query, "president's day") != NULL || ci_strstr(query, "washington's birthday") != NULL) {
+        *out_m = 2; *out_d = nth_weekday_of_month(y, 2, 1, 3); *out_label = "Presidents' Day"; return 1;
+    }
+    if (ci_strstr(query, "juneteenth") != NULL) { *out_m = 6; *out_d = 19; *out_label = "Juneteenth"; return 1; }
+    if (ci_strstr(query, "independence day") != NULL || ci_strstr(query, "fourth of july") != NULL ||
+        ci_strstr(query, "4th of july") != NULL || ci_strstr(query, "july 4") != NULL || ci_strstr(query, "july 4th") != NULL) {
+        *out_m = 7; *out_d = 4; *out_label = "Independence Day"; return 1;
+    }
+    if (ci_strstr(query, "veterans day") != NULL || ci_strstr(query, "veteran's day") != NULL) { *out_m = 11; *out_d = 11; *out_label = "Veterans Day"; return 1; }
+    if (ci_strstr(query, "columbus day") != NULL || ci_strstr(query, "indigenous peoples") != NULL) { *out_m = 10; *out_d = nth_weekday_of_month(y, 10, 1, 2); *out_label = "Columbus Day"; return 1; }
+    if (ci_strstr(query, "easter") != NULL) { compute_easter(y, out_m, out_d); *out_label = "Easter Sunday"; return 1; }
+    if (ci_strstr(query, "good friday") != NULL) {
+        int em = 0, ed = 0; compute_easter(y, &em, &ed);
+        int64_t gf = days_from_civil(y, em, ed) - 2;
+        int64_t jan1 = days_from_civil(y, 1, 1);
+        int doy = (int)(gf - jan1) + 1;
+        for (int mm = 1; mm <= 12; mm++) {
+            int dm = days_in_month(y, mm);
+            if (doy <= dm) { *out_m = mm; *out_d = doy; *out_label = "Good Friday"; return 1; }
+            doy -= dm;
+        }
+    }
+    return 0;
+}
+
+static int parse_calendar_date_in_text(const char *text, int *out_y, int *out_m, int *out_d, int *out_has_year) {
+    if (out_has_year) *out_has_year = 0;
+    /* 1. Try ISO YYYY-MM-DD */
+    for (const char *p = text; *p; p++) {
+        if (isdigit((unsigned char)p[0]) && tool_parse_iso_date(p, out_y, out_m, out_d) == 0) {
+            if (out_has_year) *out_has_year = 1;
+            return 0;
+        }
+    }
+    /* 2. Try "Month Day[, Year]" */
+    for (const char *p = text; *p; p++) {
+        if (!isalpha((unsigned char)*p)) continue;
+        if (p > text && isalpha((unsigned char)p[-1])) continue;
+        const char *q = p;
+        int m = parse_month_name(&q);
+        if (m <= 0) continue;
+        while (*q == ' ' || *q == '\t') q++;
+        if (!isdigit((unsigned char)*q)) continue;
+        char *ep = NULL;
+        long d = strtol(q, &ep, 10);
+        if (d < 1 || d > 31) continue;
+        q = ep;
+        if (strncasecmp(q, "st", 2) == 0 || strncasecmp(q, "nd", 2) == 0 ||
+            strncasecmp(q, "rd", 2) == 0 || strncasecmp(q, "th", 2) == 0) q += 2;
+        int y = 0, hy = 0;
+        while (*q == ' ' || *q == ',' || *q == '\t') q++;
+        if (isdigit((unsigned char)q[0]) && isdigit((unsigned char)q[1]) &&
+            isdigit((unsigned char)q[2]) && isdigit((unsigned char)q[3]) &&
+            !isdigit((unsigned char)q[4])) {
+            y = (q[0]-'0')*1000 + (q[1]-'0')*100 + (q[2]-'0')*10 + (q[3]-'0');
+            hy = 1;
+        }
+        if (hy && d > days_in_month(y, m)) continue;
+        if (!hy && d > days_in_month(2024, m)) continue;
+        *out_m = m; *out_d = (int)d; *out_y = y;
+        if (out_has_year) *out_has_year = hy;
+        return 0;
+    }
+    return -1;
+}
+
+int tool_try_calendar_query(
+    const char *query,
+    int today_y,
+    int today_m,
+    int today_d,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap
+) {
+    if (out_title && title_cap > 0) out_title[0] = '\0';
+    if (out_snippet && snip_cap > 0) out_snippet[0] = '\0';
+    if (!query || !query[0] || today_y < 1970) return 0;
+
+    int is_countdown = (ci_strstr(query, "days until") != NULL ||
+                        ci_strstr(query, "days till") != NULL ||
+                        ci_strstr(query, "days to ") != NULL ||
+                        ci_strstr(query, "days left until") != NULL);
+    int is_dow = (ci_strstr(query, "day of the week") != NULL ||
+                  ci_strstr(query, "what day was") != NULL ||
+                  ci_strstr(query, "what day is") != NULL ||
+                  ci_strstr(query, "what day will") != NULL);
+    if (!is_countdown && !is_dow) return 0;
+
+    int y = 0, m = 0, d = 0, has_year = 0;
+    const char *hol_lbl = NULL;
+
+    if (is_countdown) {
+        int qyears[4];
+        int ny = extract_query_years(query, qyears);
+        int target_y = (ny > 0) ? qyears[0] : today_y;
+        int got = 0;
+        if (resolve_known_holiday_date(query, target_y, &m, &d, &hol_lbl)) {
+            y = target_y;
+            got = 1;
+            if (ny == 0 && days_from_civil(y, m, d) < days_from_civil(today_y, today_m, today_d)) {
+                y = today_y + 1;
+                resolve_known_holiday_date(query, y, &m, &d, &hol_lbl);
+            }
+        } else if (parse_calendar_date_in_text(query, &y, &m, &d, &has_year) == 0) {
+            if (!has_year) {
+                y = today_y;
+                if (days_from_civil(y, m, d) < days_from_civil(today_y, today_m, today_d)) {
+                    y = today_y + 1;
+                }
+            }
+            got = 1;
+        }
+        if (!got) return 0;
+        int64_t diff = days_from_civil(y, m, d) - days_from_civil(today_y, today_m, today_d);
+        int dw = dow_sakamoto(y, m, d);
+        const char *label = hol_lbl ? hol_lbl : month_name_full(m);
+        if (out_title && title_cap > 0) {
+            if (hol_lbl) snprintf(out_title, title_cap, "Countdown to %s", hol_lbl);
+            else snprintf(out_title, title_cap, "Countdown to %s %d, %d", month_name_full(m), d, y);
+        }
+        if (out_snippet && snip_cap > 0) {
+            if (diff == 0) {
+                snprintf(out_snippet, snip_cap, "%s is today (%s, %s %d, %d).",
+                         label, weekday_name(dw), month_name_full(m), d, y);
+            } else if (diff > 0) {
+                snprintf(out_snippet, snip_cap, "%lld %s until %s%s (%s, %s %d, %d; from %04d-%02d-%02d).",
+                         (long long)diff, (diff == 1) ? "day" : "days",
+                         hol_lbl ? hol_lbl : "", hol_lbl ? "" : "target date",
+                         weekday_name(dw), month_name_full(m), d, y,
+                         today_y, today_m, today_d);
+            } else {
+                snprintf(out_snippet, snip_cap, "%s %d, %d (%s) was %lld %s ago (as of %04d-%02d-%02d).",
+                         month_name_full(m), d, y, weekday_name(dw),
+                         (long long)(-diff), (-diff == 1) ? "day" : "days",
+                         today_y, today_m, today_d);
+            }
+        }
+        return 1;
+    }
+
+    /* Day of week lookup */
+    if (parse_calendar_date_in_text(query, &y, &m, &d, &has_year) == 0) {
+        if (!has_year) y = today_y;
+        int dw = dow_sakamoto(y, m, d);
+        if (out_title && title_cap > 0) snprintf(out_title, title_cap, "%s %d, %d", month_name_full(m), d, y);
+        if (out_snippet && snip_cap > 0) {
+            snprintf(out_snippet, snip_cap, "%s %d, %d (%04d-%02d-%02d) %s a %s.",
+                     month_name_full(m), d, y, y, m, d,
+                     (days_from_civil(y, m, d) < days_from_civil(today_y, today_m, today_d)) ? "was" : "is",
+                     weekday_name(dw));
+        }
+        return 1;
+    }
+    return 0;
+}
+
+int tool_match_holiday_query(
+    const char *query,
+    int today_y,
+    int today_m,
+    int today_d,
+    char *out_name,
+    size_t name_cap,
+    int *out_year,
+    char out_cc[4]
+) {
+    if (out_name && name_cap > 0) out_name[0] = '\0';
+    if (out_year) *out_year = today_y;
+    if (out_cc) snprintf(out_cc, 4, "US");
+    if (!query || !query[0]) return 0;
+
+    int has_when = (ci_strstr(query, "when is") != NULL ||
+                    ci_strstr(query, "what date is") != NULL ||
+                    ci_strstr(query, "date of") != NULL);
+    if (!has_when) return 0;
+
+    static const struct { const char *kw; const char *canon; const char *cc; } kHols[] = {
+        {"thanksgiving", "Thanksgiving", "US"},
+        {"memorial day", "Memorial Day", "US"},
+        {"labor day", "Labor Day", "US"},
+        {"labour day", "Labour Day", "GB"},
+        {"martin luther king", "Martin Luther King", "US"},
+        {"mlk day", "Martin Luther King", "US"},
+        {"presidents day", "Presidents Day", "US"},
+        {"president's day", "Presidents Day", "US"},
+        {"juneteenth", "Juneteenth", "US"},
+        {"independence day", "Independence Day", "US"},
+        {"veterans day", "Veterans Day", "US"},
+        {"columbus day", "Columbus Day", "US"},
+        {"easter", "Easter", "US"},
+        {"good friday", "Good Friday", "US"},
+        {"christmas", "Christmas", "US"},
+        {"new year", "New Year", "US"},
+        {"boxing day", "Boxing Day", "GB"},
+        {"canada day", "Canada Day", "CA"},
+        {"bastille day", "Bastille Day", "FR"},
+        {"anzac day", "Anzac Day", "AU"},
+        {NULL, NULL, NULL}
+    };
+
+    const char *canon = NULL;
+    const char *cc = "US";
+    for (int i = 0; kHols[i].kw; i++) {
+        if (ci_strstr(query, kHols[i].kw) != NULL) {
+            canon = kHols[i].canon;
+            cc = kHols[i].cc;
+            break;
+        }
+    }
+    if (!canon) return 0;
+
+    if (ci_strstr(query, "in canada") != NULL) cc = "CA";
+    else if (ci_strstr(query, "in the uk") != NULL || ci_strstr(query, "in uk") != NULL ||
+             ci_strstr(query, "in britain") != NULL) cc = "GB";
+    else if (ci_strstr(query, "in australia") != NULL) cc = "AU";
+    else if (ci_strstr(query, "in france") != NULL) cc = "FR";
+    else if (ci_strstr(query, "in germany") != NULL) cc = "DE";
+
+    int qyears[4];
+    int ny = extract_query_years(query, qyears);
+    int yr = (ny > 0) ? qyears[0] : today_y;
+    if (ny == 0) {
+        int m = 0, d = 0;
+        const char *lbl = NULL;
+        if (resolve_known_holiday_date(query, today_y, &m, &d, &lbl) &&
+            days_from_civil(today_y, m, d) < days_from_civil(today_y, today_m, today_d)) {
+            yr = today_y + 1;
+        }
+    }
+    if (out_name && name_cap > 0) snprintf(out_name, name_cap, "%s", canon);
+    if (out_year) *out_year = yr;
+    if (out_cc) snprintf(out_cc, 4, "%s", cc);
+    return 1;
+}
+
+int tool_parse_nager_holidays(
+    const char *json,
+    const char *holiday_query,
+    int year,
+    const char *cc,
+    int today_y,
+    int today_m,
+    int today_d,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap
+) {
+    if (out_title && title_cap > 0) out_title[0] = '\0';
+    if (out_snippet && snip_cap > 0) out_snippet[0] = '\0';
+    if (!json || !holiday_query || !holiday_query[0]) return -1;
+
+    const char *p = json;
+    const char *end = json + strlen(json);
+    skip_ws_end(&p, end);
+    if (p >= end || *p != '[') return -1;
+    p++;
+
+    for (;;) {
+        skip_ws_end(&p, end);
+        if (p < end && *p == ',') { p++; skip_ws_end(&p, end); }
+        if (p >= end || *p != '{') break;
+        const char *oe = json_skip_value(p, end);
+        if (!oe) break;
+
+        char dstr[24], name[96], lname[96];
+        dstr[0] = name[0] = lname[0] = '\0';
+        json_obj_get_str(p, oe, "date", dstr, sizeof(dstr));
+        json_obj_get_str(p, oe, "name", name, sizeof(name));
+        json_obj_get_str(p, oe, "localName", lname, sizeof(lname));
+
+        if (dstr[0] && (ci_strstr(name, holiday_query) != NULL ||
+                        ci_strstr(lname, holiday_query) != NULL)) {
+            int hy = 0, hm = 0, hd = 0;
+            if (tool_parse_iso_date(dstr, &hy, &hm, &hd) == 0) {
+                int dw = dow_sakamoto(hy, hm, hd);
+                int64_t diff = days_from_civil(hy, hm, hd) - days_from_civil(today_y, today_m, today_d);
+                const char *disp = name[0] ? name : lname;
+                if (out_title && title_cap > 0) snprintf(out_title, title_cap, "%s %d", disp, hy ? hy : year);
+                if (out_snippet && snip_cap > 0) {
+                    if (diff >= 0 && today_y >= 1970) {
+                        snprintf(out_snippet, snip_cap,
+                                 "%s (%s) is on %s, %s %d, %d (%s; %lld %s away).",
+                                 disp, cc ? cc : "US", weekday_name(dw),
+                                 month_name_full(hm), hd, hy, dstr,
+                                 (long long)diff, (diff == 1) ? "day" : "days");
+                    } else {
+                        snprintf(out_snippet, snip_cap,
+                                 "%s (%s) is on %s, %s %d, %d (%s).",
+                                 disp, cc ? cc : "US", weekday_name(dw),
+                                 month_name_full(hm), hd, hy, dstr);
+                    }
+                }
+                return 0;
+            }
+        }
+        p = oe;
+    }
+    return -1;
+}
+
+static int try_holiday_lookup(
+    const char *qclean,
+    int today_y,
+    int today_m,
+    int today_d,
+    int timeout_ms,
+    char *resp,
+    size_t resp_cap,
+    char *out_source,
+    size_t src_cap,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap
+) {
+    char hname[64], cc[4];
+    int yr = today_y;
+    if (!tool_match_holiday_query(qclean, today_y, today_m, today_d, hname, sizeof(hname), &yr, cc)) {
+        return 0;
+    }
+    char url[160];
+    snprintf(url, sizeof(url), "https://date.nager.at/api/v3/PublicHolidays/%d/%s", yr, cc);
+    int status = 0;
+    if (https_get_curl(url, timeout_ms, &status, resp, resp_cap) == 0 && status == 200 &&
+        tool_parse_nager_holidays(resp, hname, yr, cc, today_y, today_m, today_d,
+                                  out_title, title_cap, out_snippet, snip_cap) == 0) {
+        if (out_source && src_cap > 0) snprintf(out_source, src_cap, "nager_date");
+        return 1;
+    }
+    /* Deterministic local fallback for US holidays & Easter. */
+    int m = 0, d = 0;
+    const char *lbl = NULL;
+    if (resolve_known_holiday_date(qclean, yr, &m, &d, &lbl)) {
+        int dw = dow_sakamoto(yr, m, d);
+        int64_t diff = days_from_civil(yr, m, d) - days_from_civil(today_y, today_m, today_d);
+        if (out_source && src_cap > 0) snprintf(out_source, src_cap, "calendar");
+        if (out_title && title_cap > 0) snprintf(out_title, title_cap, "%s %d", lbl, yr);
+        if (out_snippet && snip_cap > 0) {
+            if (diff >= 0 && today_y >= 1970) {
+                snprintf(out_snippet, snip_cap,
+                         "%s is on %s, %s %d, %d (%04d-%02d-%02d; %lld %s away).",
+                         lbl, weekday_name(dw), month_name_full(m), d, yr, yr, m, d,
+                         (long long)diff, (diff == 1) ? "day" : "days");
+            } else {
+                snprintf(out_snippet, snip_cap,
+                         "%s is on %s, %s %d, %d (%04d-%02d-%02d).",
+                         lbl, weekday_name(dw), month_name_full(m), d, yr, yr, m, d);
+            }
+        }
+        return 1;
+    }
+    return 0;
+}
+
+/* --- A5a. Officeholder Country/QID Matcher (Wikidata P35/P6) --- */
+
+int tool_match_officeholder_query(
+    const char *query,
+    char *out_country,
+    size_t country_cap,
+    char *out_qid,
+    size_t qid_cap,
+    const char **out_prop,
+    const char **out_role
+) {
+    if (out_country && country_cap > 0) out_country[0] = '\0';
+    if (out_qid && qid_cap > 0) out_qid[0] = '\0';
+    const char *prop = "P35";
+    const char *role = "President";
+    if (!has_polity_office_intent(query, &prop, &role)) return 0;
+
+    const char *of = ci_strstr(query, " of ");
+    if (!of) return 0;
+    const char *raw = of + 4;
+    while (*raw == ' ' || *raw == '\t') raw++;
+    if (strncasecmp(raw, "the ", 4) == 0) raw += 4;
+    while (*raw == ' ' || *raw == '\t') raw++;
+
+    char ctry[96];
+    snprintf(ctry, sizeof(ctry), "%s", raw);
+    static const char *kTrail[] = {
+        " right now", " today", " currently", " at the moment", " now", NULL
+    };
+    for (int i = 0; kTrail[i]; i++) {
+        const char *tp = ci_strstr(ctry, kTrail[i]);
+        if (tp) ctry[tp - ctry] = '\0';
+    }
+    trim_place_inplace(ctry);
+    if (!ctry[0]) return 0;
+
+    /* Curated sovereign country fast-table (saves 1 HTTPS call + avoids disambiguation). */
+    static const struct { const char *alias; const char *name; const char *qid; } kCountries[] = {
+        {"us", "United States", "Q30"},
+        {"u.s.", "United States", "Q30"},
+        {"u.s", "United States", "Q30"},
+        {"usa", "United States", "Q30"},
+        {"u.s.a.", "United States", "Q30"},
+        {"america", "United States", "Q30"},
+        {"united states", "United States", "Q30"},
+        {"united states of america", "United States", "Q30"},
+        {"uk", "United Kingdom", "Q145"},
+        {"u.k.", "United Kingdom", "Q145"},
+        {"britain", "United Kingdom", "Q145"},
+        {"great britain", "United Kingdom", "Q145"},
+        {"united kingdom", "United Kingdom", "Q145"},
+        {"england", "United Kingdom", "Q145"},
+        {"france", "France", "Q142"},
+        {"canada", "Canada", "Q16"},
+        {"india", "India", "Q668"},
+        {"japan", "Japan", "Q17"},
+        {"germany", "Germany", "Q183"},
+        {"australia", "Australia", "Q408"},
+        {"italy", "Italy", "Q38"},
+        {"spain", "Spain", "Q29"},
+        {"brazil", "Brazil", "Q155"},
+        {"mexico", "Mexico", "Q96"},
+        {"russia", "Russia", "Q159"},
+        {"china", "China", "Q148"},
+        {"south korea", "South Korea", "Q884"},
+        {"ukraine", "Ukraine", "Q212"},
+        {"israel", "Israel", "Q801"},
+        {"poland", "Poland", "Q36"},
+        {"netherlands", "Netherlands", "Q55"},
+        {"sweden", "Sweden", "Q34"},
+        {"norway", "Norway", "Q20"},
+        {"ireland", "Ireland", "Q27"},
+        {"new zealand", "New Zealand", "Q664"},
+        {"argentina", "Argentina", "Q414"},
+        {"turkey", "Turkey", "Q43"},
+        {NULL, NULL, NULL}
+    };
+    const char *matched_name = NULL;
+    const char *matched_qid = "";
+    for (int i = 0; kCountries[i].alias; i++) {
+        if (strcasecmp(ctry, kCountries[i].alias) == 0) {
+            matched_name = kCountries[i].name;
+            matched_qid = kCountries[i].qid;
+            break;
+        }
+    }
+    if (out_country && country_cap > 0) snprintf(out_country, country_cap, "%s", matched_name ? matched_name : ctry);
+    if (out_qid && qid_cap > 0) snprintf(out_qid, qid_cap, "%s", matched_qid);
+    if (out_prop) *out_prop = prop;
+    if (out_role) *out_role = role;
+    return 1;
+}
+
+/* --- A5b. Deterministic Bill-Split & Tip Calculator Fast-Path --- */
+
+static int parse_number_after_opt_dollar(const char *s, double *out_val, const char **out_end) {
+    while (*s && isspace((unsigned char)*s)) s++;
+    if (*s == '$') s++;
+    while (*s && isspace((unsigned char)*s)) s++;
+    if (!isdigit((unsigned char)*s) && *s != '.') return -1;
+    char *ep = NULL;
+    double v = strtod(s, &ep);
+    if (ep == s || !isfinite(v) || v < 0.0) return -1;
+    if (out_val) *out_val = v;
+    if (out_end) *out_end = ep;
+    return 0;
+}
+
+int tool_try_bill_split(
+    const char *query,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap
+) {
+    if (out_title && title_cap > 0) out_title[0] = '\0';
+    if (out_snippet && snip_cap > 0) out_snippet[0] = '\0';
+    if (!query || !query[0]) return 0;
+
+    int is_split = (ci_find_word(query, "split", 0) != NULL);
+    int is_tip = (ci_find_word(query, "tip", 0) != NULL);
+    if (!is_split && !is_tip) return 0;
+
+    double subtotal = 0.0, tip_pct = 0.0;
+    int people = 1;
+    int got_amt = 0, got_tip = 0, got_people = 0;
+
+    /* 1. Extract bill amount: prefer "$X", else number after "on " / "split " / before "dollars". */
+    const char *dlr = strchr(query, '$');
+    if (dlr && parse_number_after_opt_dollar(dlr, &subtotal, NULL) == 0 && subtotal > 0.0) {
+        got_amt = 1;
+    } else if (is_tip && ci_strstr(query, "on ") != NULL) {
+        const char *op = ci_strstr(query, "on ") + 3;
+        if (parse_number_after_opt_dollar(op, &subtotal, NULL) == 0 && subtotal > 0.0) got_amt = 1;
+    } else if (is_split) {
+        const char *sp = ci_find_word(query, "split", 0) + 5;
+        while (*sp && !isdigit((unsigned char)*sp) && *sp != '$') sp++;
+        if (parse_number_after_opt_dollar(sp, &subtotal, NULL) == 0 && subtotal > 0.0) got_amt = 1;
+    }
+    if (!got_amt || subtotal <= 0.0 || subtotal > 1e7) return 0;
+
+    /* 2. Extract tip percentage: "<num>%" or "<num> percent". */
+    for (const char *p = query; *p; p++) {
+        if (!isdigit((unsigned char)*p)) continue;
+        char *ep = NULL;
+        double v = strtod(p, &ep);
+        if (ep == p || !isfinite(v) || v < 0.0 || v > 200.0) continue;
+        const char *q = ep;
+        while (*q == ' ' || *q == '\t') q++;
+        if (*q == '%' || strncasecmp(q, "percent", 7) == 0) {
+            tip_pct = v;
+            got_tip = 1;
+            break;
+        }
+        p = ep - 1;
+    }
+
+    /* 3. Extract people count: "<N> ways|people|friends|guests" or "between/among <N>". */
+    if (is_split) {
+        const char *bet = ci_find_word(query, "between", 0);
+        if (!bet) bet = ci_find_word(query, "among", 0);
+        if (bet) {
+            const char *q = bet;
+            while (*q && !isdigit((unsigned char)*q)) q++;
+            char *ep = NULL;
+            long n = strtol(q, &ep, 10);
+            if (ep > q && n >= 1 && n <= 1000) { people = (int)n; got_people = 1; }
+        }
+        if (!got_people) {
+            const char *units[] = {"ways", "way", "people", "persons", "friends", "guests", "diners", NULL};
+            for (int u = 0; units[u] && !got_people; u++) {
+                const char *hp = ci_find_word(query, units[u], 0);
+                if (!hp) continue;
+                const char *e = hp;
+                while (e > query && isspace((unsigned char)e[-1])) e--;
+                const char *s = e;
+                while (s > query && isdigit((unsigned char)s[-1])) s--;
+                if (s < e) {
+                    int n = atoi(s);
+                    if (n >= 1 && n <= 1000) { people = n; got_people = 1; }
+                }
+            }
+        }
+        if (!got_people) return 0;
+    } else if (!got_tip) {
+        return 0;
+    }
+
+    double tip_amt = subtotal * (tip_pct / 100.0);
+    double total = subtotal + tip_amt;
+    double per_person = total / (double)people;
+    char sb[32], tb[32], totb[32], ppb[32], pctb[24];
+    fmt_money_commas(subtotal, 2, sb, sizeof(sb));
+    fmt_money_commas(tip_amt, 2, tb, sizeof(tb));
+    fmt_money_commas(total, 2, totb, sizeof(totb));
+    fmt_money_commas(per_person, 2, ppb, sizeof(ppb));
+    fmt_dec_trimmed(tip_pct, 2, pctb, sizeof(pctb));
+
+    if (is_split) {
+        if (out_title && title_cap > 0) snprintf(out_title, title_cap, "Bill Split (%d ways)", people);
+        if (out_snippet && snip_cap > 0) {
+            snprintf(out_snippet, snip_cap,
+                     "Subtotal: $%s, Tip (%s%%): $%s, Total: $%s, Per person (%d): $%s.",
+                     sb, pctb, tb, totb, people, ppb);
+        }
+    } else {
+        if (out_title && title_cap > 0) snprintf(out_title, title_cap, "Tip Calculator (%s%%)", pctb);
+        if (out_snippet && snip_cap > 0) {
+            snprintf(out_snippet, snip_cap, "Subtotal: $%s, Tip (%s%%): $%s, Total: $%s.",
+                     sb, pctb, tb, totb);
+        }
+    }
+    return 1;
+}
+
+/* --- A5c. 0ms Local Dev Utilities (Base Convert, Base64, SHA-256) --- */
+
+static const char kB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+static int b64_val(unsigned char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+static size_t base64_encode(const unsigned char *in, size_t len, char *out, size_t cap) {
+    size_t w = 0;
+    for (size_t i = 0; i < len && w + 5 < cap; i += 3) {
+        uint32_t n = ((uint32_t)in[i] << 16) |
+                     ((i + 1 < len) ? ((uint32_t)in[i + 1] << 8) : 0u) |
+                     ((i + 2 < len) ? (uint32_t)in[i + 2] : 0u);
+        out[w++] = kB64[(n >> 18) & 63u];
+        out[w++] = kB64[(n >> 12) & 63u];
+        out[w++] = (i + 1 < len) ? kB64[(n >> 6) & 63u] : '=';
+        out[w++] = (i + 2 < len) ? kB64[n & 63u] : '=';
+    }
+    out[w] = '\0';
+    return w;
+}
+
+static int base64_decode(const char *in, unsigned char *out, size_t cap, size_t *out_len) {
+    size_t ilen = strlen(in);
+    if (ilen == 0 || (ilen % 4) != 0) return -1;
+    size_t w = 0;
+    for (size_t i = 0; i < ilen; i += 4) {
+        int a = b64_val((unsigned char)in[i]);
+        int b = b64_val((unsigned char)in[i + 1]);
+        int c = (in[i + 2] == '=') ? -2 : b64_val((unsigned char)in[i + 2]);
+        int d = (in[i + 3] == '=') ? -2 : b64_val((unsigned char)in[i + 3]);
+        if (a < 0 || b < 0 || c == -1 || d == -1) return -1;
+        if (c == -2 && d != -2) return -1;
+        uint32_t n = ((uint32_t)a << 18) | ((uint32_t)b << 12) |
+                     ((c >= 0 ? (uint32_t)c : 0u) << 6) |
+                     (d >= 0 ? (uint32_t)d : 0u);
+        if (w + 1 >= cap) return -1;
+        out[w++] = (unsigned char)((n >> 16) & 0xFFu);
+        if (c >= 0) {
+            if (w + 1 >= cap) return -1;
+            out[w++] = (unsigned char)((n >> 8) & 0xFFu);
+        }
+        if (d >= 0) {
+            if (w + 1 >= cap) return -1;
+            out[w++] = (unsigned char)(n & 0xFFu);
+        }
+    }
+    out[w] = '\0';
+    if (out_len) *out_len = w;
+    return 0;
+}
+
+static uint32_t rotr32(uint32_t x, uint32_t n) { return (x >> n) | (x << (32u - n)); }
+
+static void sha256_hex(const unsigned char *data, size_t len, char out_hex[65]) {
+    static const uint32_t K[64] = {
+        0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+        0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+        0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+        0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+        0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+        0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+        0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+        0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+    };
+    uint32_t H[8] = {
+        0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
+        0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u
+    };
+    size_t padded_len = ((len + 9u + 63u) / 64u) * 64u;
+    unsigned char block[64];
+    uint32_t W[64];
+    for (size_t off = 0; off < padded_len; off += 64u) {
+        for (size_t i = 0; i < 64u; i++) {
+            size_t idx = off + i;
+            if (idx < len) block[i] = data[idx];
+            else if (idx == len) block[i] = 0x80u;
+            else if (idx >= padded_len - 8u) {
+                uint64_t bitlen = (uint64_t)len * 8u;
+                size_t shift = (padded_len - 1u - idx) * 8u;
+                block[i] = (unsigned char)((bitlen >> shift) & 0xFFu);
+            } else {
+                block[i] = 0;
+            }
+        }
+        for (int i = 0; i < 16; i++) {
+            W[i] = ((uint32_t)block[i*4] << 24) | ((uint32_t)block[i*4+1] << 16) |
+                   ((uint32_t)block[i*4+2] << 8) | (uint32_t)block[i*4+3];
+        }
+        for (int i = 16; i < 64; i++) {
+            uint32_t s0 = rotr32(W[i-15], 7) ^ rotr32(W[i-15], 18) ^ (W[i-15] >> 3);
+            uint32_t s1 = rotr32(W[i-2], 17) ^ rotr32(W[i-2], 19) ^ (W[i-2] >> 10);
+            W[i] = W[i-16] + s0 + W[i-7] + s1;
+        }
+        uint32_t a=H[0], b=H[1], c=H[2], d=H[3], e=H[4], f=H[5], g=H[6], h=H[7];
+        for (int i = 0; i < 64; i++) {
+            uint32_t S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+            uint32_t ch = (e & f) ^ ((~e) & g);
+            uint32_t t1 = h + S1 + ch + K[i] + W[i];
+            uint32_t S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            uint32_t t2 = S0 + maj;
+            h=g; g=f; f=e; e=d+t1; d=c; c=b; b=a; a=t1+t2;
+        }
+        H[0]+=a; H[1]+=b; H[2]+=c; H[3]+=d; H[4]+=e; H[5]+=f; H[6]+=g; H[7]+=h;
+    }
+    for (int i = 0; i < 8; i++) snprintf(out_hex + i * 8, 9, "%08x", H[i]);
+    out_hex[64] = '\0';
+}
+
+int tool_try_dev_util(
+    const char *query,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap
+) {
+    if (out_title && title_cap > 0) out_title[0] = '\0';
+    if (out_snippet && snip_cap > 0) out_snippet[0] = '\0';
+    if (!query || !query[0]) return 0;
+
+    /* 1. Base64 encode/decode */
+    if (ci_strstr(query, "base64 encode ") != NULL || ci_strstr(query, "b64 encode ") != NULL) {
+        const char *p = ci_strstr(query, "encode ") + 7;
+        char payload[200];
+        snprintf(payload, sizeof(payload), "%s", p);
+        trim_quotes_and_ws(payload);
+        if (!payload[0]) return 0;
+        char enc[320];
+        base64_encode((const unsigned char *)payload, strlen(payload), enc, sizeof(enc));
+        if (out_title && title_cap > 0) snprintf(out_title, title_cap, "Base64 Encode");
+        if (out_snippet && snip_cap > 0) snprintf(out_snippet, snip_cap, "base64(\"%s\") = %s", payload, enc);
+        return 1;
+    }
+    if (ci_strstr(query, "base64 decode ") != NULL || ci_strstr(query, "b64 decode ") != NULL) {
+        const char *p = ci_strstr(query, "decode ") + 7;
+        char payload[256];
+        snprintf(payload, sizeof(payload), "%s", p);
+        trim_quotes_and_ws(payload);
+        unsigned char dec[200];
+        size_t dlen = 0;
+        if (!payload[0] || base64_decode(payload, dec, sizeof(dec), &dlen) != 0) return 0;
+        for (size_t i = 0; i < dlen; i++) {
+            if (dec[i] < 0x20u && dec[i] != '\t' && dec[i] != '\n') return 0;
+        }
+        if (out_title && title_cap > 0) snprintf(out_title, title_cap, "Base64 Decode");
+        if (out_snippet && snip_cap > 0) snprintf(out_snippet, snip_cap, "base64_decode(\"%s\") = %s", payload, (char *)dec);
+        return 1;
+    }
+
+    /* 2. SHA-256 */
+    if (ci_strstr(query, "sha256") != NULL || ci_strstr(query, "sha-256") != NULL) {
+        const char *p = ci_strstr(query, " of ");
+        if (p) p += 4;
+        else {
+            p = ci_strstr(query, "sha256");
+            if (p) p += 6;
+            else { p = ci_strstr(query, "sha-256"); if (p) p += 7; }
+        }
+        if (!p) return 0;
+        while (*p == ' ' || *p == '\t' || *p == ':') p++;
+        if (strncasecmp(p, "hash ", 5) == 0) p += 5;
+        char payload[200];
+        snprintf(payload, sizeof(payload), "%s", p);
+        trim_quotes_and_ws(payload);
+        if (!payload[0]) return 0;
+        char hex[65];
+        sha256_hex((const unsigned char *)payload, strlen(payload), hex);
+        if (out_title && title_cap > 0) snprintf(out_title, title_cap, "SHA-256");
+        if (out_snippet && snip_cap > 0) snprintf(out_snippet, snip_cap, "SHA-256(\"%s\") = %s", payload, hex);
+        return 1;
+    }
+
+    /* 3. Strict integer base conversions: "[convert] <num> to|in hex|binary|octal|decimal" */
+    const char *s = query;
+    while (*s && isspace((unsigned char)*s)) s++;
+    if (strncasecmp(s, "convert ", 8) == 0) s += 8;
+    while (*s && isspace((unsigned char)*s)) s++;
+    int src_base = 10;
+    const char *num_s = s;
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) { src_base = 16; num_s = s + 2; }
+    else if (s[0] == '0' && (s[1] == 'b' || s[1] == 'B')) { src_base = 2; num_s = s + 2; }
+    else if (s[0] == '0' && (s[1] == 'o' || s[1] == 'O')) { src_base = 8; num_s = s + 2; }
+
+    char *ep = NULL;
+    errno = 0;
+    unsigned long long val = strtoull(num_s, &ep, src_base);
+    if (ep == num_s || errno == ERANGE) return 0;
+    const char *p = ep;
+    while (*p == ' ' || *p == '\t') p++;
+    if (strncasecmp(p, "to ", 3) == 0) p += 3;
+    else if (strncasecmp(p, "in ", 3) == 0) p += 3;
+    else return 0;
+    while (*p == ' ' || *p == '\t') p++;
+
+    char target[24];
+    size_t tl = 0;
+    while (*p && isalpha((unsigned char)*p) && tl + 1 < sizeof(target)) target[tl++] = (char)tolower((unsigned char)*p++);
+    target[tl] = '\0';
+    while (*p == ' ' || *p == '\t' || *p == '?') p++;
+    if (*p != '\0') return 0;
+
+    char in_tok[64];
+    size_t inl = (size_t)(ep - s);
+    if (inl >= sizeof(in_tok)) inl = sizeof(in_tok) - 1;
+    memcpy(in_tok, s, inl);
+    in_tok[inl] = '\0';
+
+    char res[80];
+    if (strcmp(target, "hex") == 0 || strcmp(target, "hexadecimal") == 0) {
+        snprintf(res, sizeof(res), "0x%llX", val);
+    } else if (strcmp(target, "bin") == 0 || strcmp(target, "binary") == 0) {
+        if (val == 0) snprintf(res, sizeof(res), "0b0");
+        else {
+            char bits[68];
+            int bi = 0;
+            unsigned long long tmp = val;
+            while (tmp > 0 && bi < 64) { bits[bi++] = (tmp & 1ULL) ? '1' : '0'; tmp >>= 1; }
+            res[0] = '0'; res[1] = 'b';
+            for (int i = 0; i < bi; i++) res[2 + i] = bits[bi - 1 - i];
+            res[2 + bi] = '\0';
+        }
+    } else if (strcmp(target, "oct") == 0 || strcmp(target, "octal") == 0) {
+        snprintf(res, sizeof(res), "0o%llo", val);
+    } else if (strcmp(target, "dec") == 0 || strcmp(target, "decimal") == 0) {
+        if (src_base == 10) return 0;
+        snprintf(res, sizeof(res), "%llu", val);
+    } else {
+        return 0;
+    }
+
+    if (out_title && title_cap > 0) snprintf(out_title, title_cap, "Base Conversion");
+    if (out_snippet && snip_cap > 0) snprintf(out_snippet, snip_cap, "%s in %s is %s.", in_tok, target, res);
+    return 1;
+}
+
 int tool_try_fast_path(
     const char *prompt,
     char *out_tool_name,
@@ -5598,11 +7586,38 @@ int tool_try_fast_path(
     char qclean[220];
     if (tool_sanitize_search_query(prompt, qclean, sizeof(qclean)) != 0) return 0;
 
-    /* 1. Deterministic unit conversion (0 ms, no network). */
+    /* 0. Multi-intent hardware/ring guard: never short-circuit chained ring/LED prompts. */
+    if (tool_has_hardware_ring_intent(qclean)) return 0;
+
+    /* 1. Deterministic 0ms local utilities (unit convert, bill split/tip, dev utils, calendar math). */
     if (tool_try_unit_convert(qclean, out_title, title_cap, out_snippet, snip_cap)) {
         if (out_tool_name && name_cap > 0) snprintf(out_tool_name, name_cap, "web_search");
         if (out_query && q_cap > 0) snprintf(out_query, q_cap, "%s", qclean);
         if (out_source && src_cap > 0) snprintf(out_source, src_cap, "unit-convert");
+        return 1;
+    }
+    if (tool_try_bill_split(qclean, out_title, title_cap, out_snippet, snip_cap)) {
+        if (out_tool_name && name_cap > 0) snprintf(out_tool_name, name_cap, "calculate");
+        if (out_query && q_cap > 0) snprintf(out_query, q_cap, "%s", qclean);
+        if (out_source && src_cap > 0) snprintf(out_source, src_cap, "bill-split");
+        return 1;
+    }
+    if (tool_try_dev_util(qclean, out_title, title_cap, out_snippet, snip_cap)) {
+        if (out_tool_name && name_cap > 0) snprintf(out_tool_name, name_cap, "calculate");
+        if (out_query && q_cap > 0) snprintf(out_query, q_cap, "%s", qclean);
+        if (out_source && src_cap > 0) snprintf(out_source, src_cap, "dev-util");
+        return 1;
+    }
+
+    char today[16];
+    tool_format_today_utc(today);
+    int ty = 0, tm = 0, td = 0;
+    tool_parse_iso_date(today, &ty, &tm, &td);
+
+    if (tool_try_calendar_query(qclean, ty, tm, td, out_title, title_cap, out_snippet, snip_cap)) {
+        if (out_tool_name && name_cap > 0) snprintf(out_tool_name, name_cap, "web_search");
+        if (out_query && q_cap > 0) snprintf(out_query, q_cap, "%s", qclean);
+        if (out_source && src_cap > 0) snprintf(out_source, src_cap, "calendar");
         return 1;
     }
 
@@ -5621,22 +7636,69 @@ int tool_try_fast_path(
         return 0;
     }
 
-    /* 3. Live crypto spot price -> Coinbase. */
+    /* 3. Live news headlines -> NPR/BBC RSS or HN Algolia. */
+    int news_kind = tool_classify_news_query(qclean);
+    if (news_kind > 0) {
+        if (news_kind == 2 && !ci_strstr(qclean, "ars technica")) {
+            const size_t hn_cap = 16384;
+            char *hbuf = (char *)malloc(hn_cap);
+            if (hbuf) {
+                int status = 0;
+                if (https_get_curl("https://hn.algolia.com/api/v1/search?tags=front_page&hitsPerPage=4",
+                                   2000, &status, hbuf, hn_cap) == 0 && status == 200 &&
+                    tool_parse_hn_frontpage(hbuf, out_title, title_cap, out_snippet, snip_cap) == 0) {
+                    free(hbuf);
+                    if (out_tool_name && name_cap > 0) snprintf(out_tool_name, name_cap, "web_search");
+                    if (out_query && q_cap > 0) snprintf(out_query, q_cap, "%s", qclean);
+                    if (out_source && src_cap > 0) snprintf(out_source, src_cap, "hackernews");
+                    return 1;
+                }
+                free(hbuf);
+            }
+        }
+        if (try_rss_news(news_kind, 2400, out_source, src_cap, out_title, title_cap, out_snippet, snip_cap) == 0) {
+            if (out_tool_name && name_cap > 0) snprintf(out_tool_name, name_cap, "web_search");
+            if (out_query && q_cap > 0) snprintf(out_query, q_cap, "%s", qclean);
+            return 1;
+        }
+        return 0;
+    }
+
+    /* 4. Live crypto (Coinbase), FX (ER-API), Stocks/ETFs/Indices (Yahoo),
+     *    Extended Weather/AQI (Open-Meteo), Public Holidays (Nager.Date),
+     *    and Current Officeholders (Wikidata P35/P6). */
     char crypto_sym[8], crypto_name[24];
     double fx_amt = 1.0;
     char fx_base[4], fx_target[4];
+    char stock_sym[16], stock_name[32];
+    char w_loc[96];
+    int w_aqi = 0;
+    char hol_name[64], hol_cc[4];
+    int hol_yr = ty;
+    char oh_ctry[96], oh_qid[24];
+    const char *oh_prop = NULL, *oh_role = NULL;
+
     int is_crypto = tool_match_crypto_query(qclean, crypto_sym, crypto_name);
     int is_fx = !is_crypto && tool_parse_fx_query(qclean, &fx_amt, fx_base, fx_target);
-    if (!is_crypto && !is_fx) return 0;
+    int is_stock = !is_crypto && !is_fx && tool_match_stock_query(qclean, stock_sym, stock_name);
+    int is_wext = !is_crypto && !is_fx && !is_stock && tool_match_weather_query(qclean, w_loc, sizeof(w_loc), &w_aqi);
+    int is_hol = !is_crypto && !is_fx && !is_stock && !is_wext &&
+                 tool_match_holiday_query(qclean, ty, tm, td, hol_name, sizeof(hol_name), &hol_yr, hol_cc);
+    int is_oh = !is_crypto && !is_fx && !is_stock && !is_wext && !is_hol &&
+                tool_match_officeholder_query(qclean, oh_ctry, sizeof(oh_ctry), oh_qid, sizeof(oh_qid), &oh_prop, &oh_role);
 
-    const size_t resp_cap = 16384;
+    if (!is_crypto && !is_fx && !is_stock && !is_wext && !is_hol && !is_oh) return 0;
+
+    /* Heap-allocate reusable 64 KiB HTTP buffer so large Wikidata P6/P35 claim sets (e.g. Q16=30KB) fit safely. */
+    const size_t resp_cap = 65536;
     char *resp = (char *)malloc(resp_cap);
     if (!resp) return 0;
 
-    char url[384], today[16];
+    char url[384];
     int status = 0, ok = 0;
+    int64_t dl = tools_now_ms() + 3400;
+
     if (is_crypto) {
-        tool_format_today_utc(today);
         snprintf(url, sizeof(url), "https://api.coinbase.com/v2/prices/%s-USD/spot", crypto_sym);
         if (https_get_curl(url, 2000, &status, resp, resp_cap) == 0 && status == 200 &&
             tool_parse_coinbase_spot(resp, crypto_sym, crypto_name, today,
@@ -5654,6 +7716,34 @@ int tool_try_fast_path(
             if (out_tool_name && name_cap > 0) snprintf(out_tool_name, name_cap, "web_search");
             if (out_query && q_cap > 0) snprintf(out_query, q_cap, "%s", qclean);
             if (out_source && src_cap > 0) snprintf(out_source, src_cap, "exchange-rate");
+            ok = 1;
+        }
+    } else if (is_stock) {
+        if (try_yahoo_stock(stock_sym, stock_name, today, 2200, resp, resp_cap,
+                            out_source, src_cap, out_title, title_cap, out_snippet, snip_cap) == 0) {
+            if (out_tool_name && name_cap > 0) snprintf(out_tool_name, name_cap, "web_search");
+            if (out_query && q_cap > 0) snprintf(out_query, q_cap, "%s", qclean);
+            ok = 1;
+        }
+    } else if (is_wext) {
+        if (try_open_meteo_extended(qclean, w_loc, w_aqi, dl, resp, resp_cap,
+                                    out_source, src_cap, out_title, title_cap, out_snippet, snip_cap) == 0) {
+            if (out_tool_name && name_cap > 0) snprintf(out_tool_name, name_cap, "web_search");
+            if (out_query && q_cap > 0) snprintf(out_query, q_cap, "%s", qclean);
+            ok = 1;
+        }
+    } else if (is_hol) {
+        if (try_holiday_lookup(qclean, ty, tm, td, 2000, resp, resp_cap,
+                               out_source, src_cap, out_title, title_cap, out_snippet, snip_cap) == 1) {
+            if (out_tool_name && name_cap > 0) snprintf(out_tool_name, name_cap, "web_search");
+            if (out_query && q_cap > 0) snprintf(out_query, q_cap, "%s", qclean);
+            ok = 1;
+        }
+    } else if (is_oh) {
+        if (try_wikidata_lookup(qclean, WD_KIND_OFFICEHOLDER, today, dl, resp, resp_cap,
+                                out_source, src_cap, out_title, title_cap, out_snippet, snip_cap) == 1) {
+            if (out_tool_name && name_cap > 0) snprintf(out_tool_name, name_cap, "web_search");
+            if (out_query && q_cap > 0) snprintf(out_query, q_cap, "%s", qclean);
             ok = 1;
         }
     }
@@ -5700,8 +7790,9 @@ int tool_web_search(
     if (timeout_ms <= 0 || timeout_ms > 3000) timeout_ms = 3000;
     int64_t deadline = tools_now_ms() + timeout_ms;
 
-    /* Heap-allocate reusable 32 KiB HTTP buffer to stay well inside musl's 128 KiB thread stack. */
-    const size_t resp_cap = 32768;
+    /* Heap-allocate reusable 64 KiB HTTP buffer to stay well inside musl's 128 KiB thread stack
+     * and fit full Wikidata officeholder claim arrays (e.g. Canada P6 ~30 KiB). */
+    const size_t resp_cap = 65536;
     char *resp = (char *)malloc(resp_cap);
     if (!resp) {
         if (err_buf && err_cap) snprintf(err_buf, err_cap, "out of memory");
@@ -5759,9 +7850,24 @@ int tool_web_search(
         goto done;
     }
 
-    /* 2. Local deterministic unit converter (0 ms, no network). */
+    /* 2. Local deterministic utilities (0 ms, no network). */
     if (tool_try_unit_convert(qclean, out_title, title_cap, out_snippet, snip_cap)) {
         if (out_source && src_cap) snprintf(out_source, src_cap, "unit-convert");
+        ret = 0;
+        goto done;
+    }
+    if (tool_try_bill_split(qclean, out_title, title_cap, out_snippet, snip_cap)) {
+        if (out_source && src_cap) snprintf(out_source, src_cap, "bill-split");
+        ret = 0;
+        goto done;
+    }
+    if (tool_try_dev_util(qclean, out_title, title_cap, out_snippet, snip_cap)) {
+        if (out_source && src_cap) snprintf(out_source, src_cap, "dev-util");
+        ret = 0;
+        goto done;
+    }
+    if (tool_try_calendar_query(qclean, today_y, today_m, today_d, out_title, title_cap, out_snippet, snip_cap)) {
+        if (out_source && src_cap) snprintf(out_source, src_cap, "calendar");
         ret = 0;
         goto done;
     }
@@ -5836,6 +7942,55 @@ int tool_web_search(
         goto done;
     }
 
+    /* 4b. Live stocks / ETFs / indices — Yahoo Finance Chart API. */
+    char stock_sym[16], stock_name[32];
+    if (tool_match_stock_query(qclean, stock_sym, stock_name)) {
+        int64_t srem = deadline - tools_now_ms();
+        if (srem >= 300) {
+            int yrc = try_yahoo_stock(stock_sym, stock_name, today,
+                                      (int)(srem < 2000 ? srem : 2000),
+                                      resp, resp_cap,
+                                      out_source, src_cap, out_title, title_cap,
+                                      out_snippet, snip_cap);
+            if (yrc == 0) { ret = 0; goto done; }
+            if (yrc == -2) {
+                if (err_buf && err_cap) snprintf(err_buf, err_cap, "https client unavailable");
+                goto done;
+            }
+        }
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "live stock quote unavailable");
+        goto done;
+    }
+
+    /* 4c. Public holidays — Nager.Date with deterministic US/Easter fallback. */
+    {
+        int64_t hrem = deadline - tools_now_ms();
+        if (hrem >= 300) {
+            int hrc = try_holiday_lookup(qclean, today_y, today_m, today_d,
+                                         (int)(hrem < 1800 ? hrem : 1800),
+                                         resp, resp_cap,
+                                         out_source, src_cap, out_title, title_cap,
+                                         out_snippet, snip_cap);
+            if (hrc == 1) { ret = 0; goto done; }
+        }
+    }
+
+    /* 4d. Extended weather (5-day forecast, tomorrow, UV, sunrise/sunset) & AQI — Open-Meteo. */
+    {
+        char w_loc[96];
+        int w_aqi = 0;
+        if (tool_match_weather_query(qclean, w_loc, sizeof(w_loc), &w_aqi)) {
+            if (try_open_meteo_extended(qclean, w_loc, w_aqi, deadline, resp, resp_cap,
+                                        out_source, src_cap, out_title, title_cap,
+                                        out_snippet, snip_cap) == 0) {
+                ret = 0;
+                goto done;
+            }
+            if (err_buf && err_cap) snprintf(err_buf, err_cap, "weather/aqi data unavailable");
+            goto done;
+        }
+    }
+
     /* 5. Live sports scores — ESPN public scoreboard. */
     char sp_sport[24], sp_league[16], sp_team[32];
     if (tool_match_sports_query(qclean, sp_sport, sp_league, sp_team)) {
@@ -5855,10 +8010,11 @@ int tool_web_search(
         goto done;
     }
 
-    /* 6. Live tech news — Hacker News Algolia front page. */
-    if (tool_is_hn_query(qclean)) {
+    /* 6. Live world & tech news — HN Algolia + NPR/BBC/Ars RSS. */
+    int news_kind = tool_classify_news_query(qclean);
+    if (news_kind == 2) {
         int64_t hrem = deadline - tools_now_ms();
-        if (hrem >= 300) {
+        if (hrem >= 300 && !ci_strstr(qclean, "ars technica")) {
             rc = https_get_curl("https://hn.algolia.com/api/v1/search?tags=front_page&hitsPerPage=4",
                                 (int)(hrem < 1800 ? hrem : 1800), &status, resp, resp_cap);
             if (rc == -2) {
@@ -5872,7 +8028,31 @@ int tool_web_search(
                 goto done;
             }
         }
-        if (err_buf && err_cap) snprintf(err_buf, err_cap, "hacker news unavailable");
+        int64_t rrem = deadline - tools_now_ms();
+        if (rrem >= 300) {
+            int rrc = try_rss_news(2, (int)(rrem < 1800 ? rrem : 1800),
+                                   out_source, src_cap, out_title, title_cap, out_snippet, snip_cap);
+            if (rrc == 0) { ret = 0; goto done; }
+            if (rrc == -2) {
+                if (err_buf && err_cap) snprintf(err_buf, err_cap, "https client unavailable");
+                goto done;
+            }
+        }
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "tech news unavailable");
+        goto done;
+    }
+    if (news_kind == 1) {
+        int64_t rrem = deadline - tools_now_ms();
+        if (rrem >= 300) {
+            int rrc = try_rss_news(1, (int)(rrem < 2200 ? rrem : 2200),
+                                   out_source, src_cap, out_title, title_cap, out_snippet, snip_cap);
+            if (rrc == 0) { ret = 0; goto done; }
+            if (rrc == -2) {
+                if (err_buf && err_cap) snprintf(err_buf, err_cap, "https client unavailable");
+                goto done;
+            }
+        }
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "news headlines unavailable");
         goto done;
     }
 
@@ -5925,10 +8105,11 @@ int tool_web_search(
         goto done;
     }
 
-    /* 9. Structured Wikidata lookup first for CEO, Founder, Population, and Capital. */
+    /* 9. Structured Wikidata lookup first for CEO, Founder, Population, Capital, and Officeholders. */
     wd_query_kind_t wd_kind = classify_wikidata_query(qclean);
     if (wd_kind == WD_KIND_CEO || wd_kind == WD_KIND_FOUNDER ||
-        wd_kind == WD_KIND_POPULATION || wd_kind == WD_KIND_CAPITAL) {
+        wd_kind == WD_KIND_POPULATION || wd_kind == WD_KIND_CAPITAL ||
+        wd_kind == WD_KIND_OFFICEHOLDER) {
         int wrc = try_wikidata_lookup(qclean, wd_kind, today, deadline, resp, resp_cap,
                                       out_source, src_cap, out_title, title_cap, out_snippet, snip_cap);
         if (wrc == 1) { ret = 0; goto done; }
@@ -6386,21 +8567,30 @@ static int tool_execute_core(
             use_c = 1;
         }
 
+        const size_t body_cap = 16384;
+        char *body = (char *)malloc(body_cap);
+        if (!body) {
+            snprintf(out_fg, out_fg_cap, TOK_SFR "response:get_weather{error:" TOK_ESC "out of memory" TOK_ESC ",ok:false}" TOK_EFR);
+            if (out_json && out_json_cap) snprintf(out_json, out_json_cap, "{\"ok\":false,\"error\":\"out of memory\"}");
+            return -1;
+        }
+
         char enc[256];
         url_encode(aloc->str_val, enc, sizeof(enc));
-        char path[384];
+        char path[512];
         snprintf(path, sizeof(path), "/v1/search?name=%s&count=1&format=json", enc);
 
         int status = 0;
-        char body[8192];
-        if (biscuit_http_request("geocoding-api.open-meteo.com", "80", "GET", path, NULL, NULL, 3000, &status, body, sizeof(body)) != 0 ||
+        if (biscuit_http_request("geocoding-api.open-meteo.com", "80", "GET", path, NULL, NULL, 3000, &status, body, body_cap) != 0 ||
             status != 200) {
+            free(body);
             snprintf(out_fg, out_fg_cap, TOK_SFR "response:get_weather{error:" TOK_ESC "geocoding unavailable" TOK_ESC ",ok:false}" TOK_EFR);
             if (out_json && out_json_cap) snprintf(out_json, out_json_cap, "{\"ok\":false,\"error\":\"geocoding unavailable\"}");
             return -1;
         }
         double lat = 0.0, lon = 0.0;
         if (biscuit_json_get_num(body, "latitude", &lat) != 0 || biscuit_json_get_num(body, "longitude", &lon) != 0) {
+            free(body);
             snprintf(out_fg, out_fg_cap, TOK_SFR "response:get_weather{error:" TOK_ESC "city not found" TOK_ESC ",ok:false}" TOK_EFR);
             if (out_json && out_json_cap) snprintf(out_json, out_json_cap, "{\"ok\":false,\"error\":\"city not found\"}");
             return -1;
@@ -6412,11 +8602,15 @@ static int tool_execute_core(
 
         snprintf(
             path, sizeof(path),
-            "/v1/forecast?latitude=%.4f&longitude=%.4f&current=temperature_2m,relative_humidity_2m,precipitation_probability,weather_code,wind_speed_10m",
+            "/v1/forecast?latitude=%.4f&longitude=%.4f"
+            "&current=temperature_2m,relative_humidity_2m,precipitation_probability,weather_code,wind_speed_10m"
+            "&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,uv_index_max,sunrise,sunset"
+            "&forecast_days=5&timezone=auto",
             lat, lon
         );
-        if (biscuit_http_request("api.open-meteo.com", "80", "GET", path, NULL, NULL, 3000, &status, body, sizeof(body)) != 0 ||
+        if (biscuit_http_request("api.open-meteo.com", "80", "GET", path, NULL, NULL, 3000, &status, body, body_cap) != 0 ||
             status != 200) {
+            free(body);
             snprintf(out_fg, out_fg_cap, TOK_SFR "response:get_weather{error:" TOK_ESC "forecast unavailable" TOK_ESC ",ok:false}" TOK_EFR);
             if (out_json && out_json_cap) snprintf(out_json, out_json_cap, "{\"ok\":false,\"error\":\"forecast unavailable\"}");
             return -1;
@@ -6428,6 +8622,7 @@ static int tool_execute_core(
 
         double temp_c = 0.0, hum = 0.0, precip = 0.0, wcode = 0.0, wind_kph = 0.0;
         if (biscuit_json_get_num(cur, "temperature_2m", &temp_c) != 0) {
+            free(body);
             snprintf(out_fg, out_fg_cap, TOK_SFR "response:get_weather{error:" TOK_ESC "invalid weather payload" TOK_ESC ",ok:false}" TOK_EFR);
             if (out_json && out_json_cap) snprintf(out_json, out_json_cap, "{\"ok\":false,\"error\":\"invalid weather payload\"}");
             return -1;
@@ -6437,9 +8632,17 @@ static int tool_execute_core(
         biscuit_json_get_num(cur, "weather_code", &wcode);
         biscuit_json_get_num(cur, "wind_speed_10m", &wind_kph);
 
+        char fc_title[96], fc_snip[320];
+        fc_title[0] = fc_snip[0] = '\0';
+        int has_fc = (tool_parse_open_meteo_forecast_summary(body, resolved_city, use_c, "",
+                                                             fc_title, sizeof(fc_title),
+                                                             fc_snip, sizeof(fc_snip)) == 0);
+        free(body);
+
         const char *cond = wmo_condition((int)llround(wcode));
-        char esc_city[192];
+        char esc_city[192], esc_fc[420];
         biscuit_json_escape(resolved_city, esc_city, sizeof(esc_city));
+        biscuit_json_escape(fc_snip, esc_fc, sizeof(esc_fc));
 
         if (use_c) {
             snprintf(
@@ -6447,14 +8650,16 @@ static int tool_execute_core(
                 TOK_SFR "response:get_weather{condition:" TOK_ESC "%s" TOK_ESC
                 ",humidity_pct:%d,location:" TOK_ESC "%s" TOK_ESC
                 ",precip_chance_pct:%d,temp:%.1f,units:" TOK_ESC "celsius" TOK_ESC
-                ",wind_kph:%.1f}" TOK_EFR,
-                cond, (int)llround(hum), resolved_city, (int)llround(precip), temp_c, wind_kph
+                ",wind_kph:%.1f%s%s%s}" TOK_EFR,
+                cond, (int)llround(hum), resolved_city, (int)llround(precip), temp_c, wind_kph,
+                has_fc ? ",forecast:" TOK_ESC : "", has_fc ? fc_snip : "", has_fc ? TOK_ESC : ""
             );
             if (out_json && out_json_cap) {
                 snprintf(out_json, out_json_cap,
                          "{\"ok\":true,\"location\":\"%s\",\"condition\":\"%s\",\"temp\":%.1f,\"units\":\"celsius\","
-                         "\"humidity_pct\":%d,\"wind_kph\":%.1f,\"precip_chance_pct\":%d}",
-                         esc_city, cond, temp_c, (int)llround(hum), wind_kph, (int)llround(precip));
+                         "\"humidity_pct\":%d,\"wind_kph\":%.1f,\"precip_chance_pct\":%d%s%s%s}",
+                         esc_city, cond, temp_c, (int)llround(hum), wind_kph, (int)llround(precip),
+                         has_fc ? ",\"forecast\":\"" : "", has_fc ? esc_fc : "", has_fc ? "\"" : "");
             }
         } else {
             double temp_f = temp_c * 9.0 / 5.0 + 32.0;
@@ -6464,14 +8669,16 @@ static int tool_execute_core(
                 TOK_SFR "response:get_weather{condition:" TOK_ESC "%s" TOK_ESC
                 ",humidity_pct:%d,location:" TOK_ESC "%s" TOK_ESC
                 ",precip_chance_pct:%d,temp:%.1f,units:" TOK_ESC "fahrenheit" TOK_ESC
-                ",wind_mph:%.1f}" TOK_EFR,
-                cond, (int)llround(hum), resolved_city, (int)llround(precip), temp_f, wind_mph
+                ",wind_mph:%.1f%s%s%s}" TOK_EFR,
+                cond, (int)llround(hum), resolved_city, (int)llround(precip), temp_f, wind_mph,
+                has_fc ? ",forecast:" TOK_ESC : "", has_fc ? fc_snip : "", has_fc ? TOK_ESC : ""
             );
             if (out_json && out_json_cap) {
                 snprintf(out_json, out_json_cap,
                          "{\"ok\":true,\"location\":\"%s\",\"condition\":\"%s\",\"temp\":%.1f,\"units\":\"fahrenheit\","
-                         "\"humidity_pct\":%d,\"wind_mph\":%.1f,\"precip_chance_pct\":%d}",
-                         esc_city, cond, temp_f, (int)llround(hum), wind_mph, (int)llround(precip));
+                         "\"humidity_pct\":%d,\"wind_mph\":%.1f,\"precip_chance_pct\":%d%s%s%s}",
+                         esc_city, cond, temp_f, (int)llround(hum), wind_mph, (int)llround(precip),
+                         has_fc ? ",\"forecast\":\"" : "", has_fc ? esc_fc : "", has_fc ? "\"" : "");
             }
         }
         return 0;

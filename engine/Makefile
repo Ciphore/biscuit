@@ -22,6 +22,7 @@ AARCH64_LDFLAGS := --target=aarch64-unknown-linux-musl --sysroot=$(CROSS_SYSROOT
 BUILD_DIR := build
 NATIVE_BIN := $(BUILD_DIR)/biscuit-llm
 TEST_BIN := $(BUILD_DIR)/test_engine
+TOOLS_TEST_BIN := $(BUILD_DIR)/test_tools
 ARM64_BIN := $(BUILD_DIR)/biscuit-llm-arm64
 
 .PHONY: all native aarch64 check-isa test clean
@@ -31,13 +32,16 @@ all: native aarch64
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
 
-native: $(NATIVE_BIN) $(TEST_BIN)
+native: $(NATIVE_BIN) $(TEST_BIN) $(TOOLS_TEST_BIN)
 
 $(NATIVE_BIN): $(SRCS) src/main.c $(HEADERS) | $(BUILD_DIR)
 	$(CC) $(NATIVE_CFLAGS) $(SRCS) src/main.c -o $@ $(NATIVE_LDFLAGS)
 
 $(TEST_BIN): $(SRCS) tests/test_engine.c $(HEADERS) | $(BUILD_DIR)
 	$(CC) $(NATIVE_CFLAGS) $(SRCS) tests/test_engine.c -o $@ $(NATIVE_LDFLAGS)
+
+$(TOOLS_TEST_BIN): src/tools.c tests/test_tools.c src/tools.h | $(BUILD_DIR)
+	$(CC) $(NATIVE_CFLAGS) src/tools.c tests/test_tools.c -o $@ $(NATIVE_LDFLAGS)
 
 aarch64: $(ARM64_BIN) check-isa
 
@@ -66,6 +70,7 @@ check-isa: $(ARM64_BIN)
 
 test: native
 	./$(TEST_BIN)
+	./$(TOOLS_TEST_BIN)
 	python3 tests/test_parity.py
 
 clean:

@@ -1589,6 +1589,159 @@ void fsm_reset(biscuit_fsm_t *f) {
     f->after_val = 0;
 }
 
+static uint32_t fsm_cap_close_token(const biscuit_fsm_t *f) {
+    int is_qwen = (f->tool_format != FSM_FMT_GEMMA_FG);
+    uint32_t fb = is_qwen
+        ? ((f->tc_end_id < f->vocab_size) ? f->tc_end_id : f->im_end_id)
+        : ((f->efc_id < f->vocab_size) ? f->efc_id : f->eos_id);
+    if (fb >= f->vocab_size) fb = f->eos_id;
+    return fb;
+}
+
+static uint32_t fsm_dead_fallback_token(const biscuit_fsm_t *f) {
+    int is_qwen = (f->tool_format != FSM_FMT_GEMMA_FG);
+    return is_qwen
+        ? ((f->state == FSM_CALL_CLOSE) ? f->tc_end_id : f->im_end_id)
+        : ((f->state == FSM_ESCAPE_STR) ? f->escape_id :
+           (f->state == FSM_CALL_CLOSE) ? f->efc_id : f->eos_id);
+}
+
+int fsm_peek_forced_token(const biscuit_fsm_t *fsm, uint32_t *out_tok) {
+    if (!fsm || !out_tok || fsm->vocab_size == 0) return 0;
+    if (fsm->state == FSM_FREE) return 0;
+
+    int is_qwen = (fsm->tool_format != FSM_FMT_GEMMA_FG);
+
+    if (fsm->max_call_tokens > 0 && fsm->call_tokens >= fsm->max_call_tokens && fsm_in_tool_call(fsm)) {
+        uint32_t fb = fsm_cap_close_token(fsm);
+        if (fb < fsm->vocab_size) {
+            *out_tok = fb;
+            return 1;
+        }
+        return 0;
+    }
+
+    if (fsm->state == FSM_CALL_CLOSE && !is_qwen) {
+        if (fsm->efc_id < fsm->vocab_size) {
+            *out_tok = fsm->efc_id;
+            return 1;
+        }
+        return 0;
+    }
+
+    if (fsm->state == FSM_DONE) {
+        uint32_t cands[3];
+        if (is_qwen) {
+            cands[0] = fsm->im_end_id;
+            cands[1] = fsm->eos_id;
+            cands[2] = fsm->tr_start_id;
+        } else {
+            cands[0] = fsm->sfr_id;
+            cands[1] = fsm->eot_id;
+            cands[2] = fsm->eos_id;
+        }
+        int found = 0;
+        uint32_t only_id = 0;
+        for (int i = 0; i < 3; i++) {
+            if (cands[i] >= fsm->vocab_size) continue;
+            if (found == 0) { only_id = cands[i]; found = 1; }
+            else if (only_id != cands[i]) return 0;
+        }
+        if (found == 1) { *out_tok = only_id; return 1; }
+        return 0;
+    }
+
+    if (fsm->state == FSM_ESCAPE_STR) {
+        const tool_arg_spec_t *as = &kTools[fsm->tool_idx].args[fsm->key_idx];
+        if (as->kind != ARG_STR_ENUM) {
+            int max_len = (fsm->tool_format == FSM_FMT_QWEN3_5_XML) ? 120 : 80;
+            if (as->kind == ARG_STR_COLOR) max_len = 80;
+            else if (as->kind == ARG_STR_EXPR) max_len = 120;
+            else if (as->kind == ARG_STR_TZ) max_len = 64;
+            int remain = max_len - fsm->esc_len;
+            if (remain > 0) return 0;
+
+            if (!is_qwen) {
+                if (fsm->escape_id < fsm->vocab_size) {
+                    *out_tok = fsm->escape_id;
+                    return 1;
+                }
+                return 0;
+            }
+            fsm_sim_t base_sim;
+            sim_from_fsm(&base_sim, fsm);
+            uint8_t qbuf[128];
+            int found = 0;
+            uint32_t only_id = 0;
+            for (uint32_t qi = 0; qi < fsm->num_quote_ids; qi++) {
+                uint32_t id = fsm->quote_ids[qi];
+                int blen = tok_piece_to_ascii_bytes(fsm->tok, id, qbuf, (int)sizeof(qbuf));
+                fsm_sim_t ts = base_sim;
+                if (blen > 0 && sim_step_token(&ts, fsm, id, qbuf, blen)) {
+                    if (found == 0) { only_id = id; found = 1; }
+                    else if (only_id != id) return 0;
+                }
+            }
+            if (found == 1) { *out_tok = only_id; return 1; }
+            uint32_t fb = fsm_cap_close_token(fsm);
+            if (fb < fsm->vocab_size) { *out_tok = fb; return 1; }
+            return 0;
+        }
+    }
+
+    int found = 0;
+    uint32_t only_id = 0;
+    fsm_sim_t base_sim;
+    sim_from_fsm(&base_sim, fsm);
+
+    uint32_t special_id = is_qwen ? fsm->tc_end_id : fsm->escape_id;
+    if (special_id < fsm->vocab_size) {
+        fsm_sim_t ts = base_sim;
+        if (sim_step_token(&ts, fsm, special_id, NULL, 0)) {
+            only_id = special_id;
+            found = 1;
+        }
+    }
+
+    uint32_t ci = 0;
+    uint32_t qi = 0;
+    uint32_t use_quotes = (is_qwen && fsm->state != FSM_CALL_CLOSE) ? fsm->num_quote_ids : 0u;
+    uint8_t qbuf[128];
+    while (ci < fsm->num_cand_syntax || qi < use_quotes) {
+        uint32_t cid = (ci < fsm->num_cand_syntax) ? fsm->cand_syntax_ids[ci] : UINT32_MAX;
+        uint32_t qid = (qi < use_quotes) ? fsm->quote_ids[qi] : UINT32_MAX;
+        uint32_t id = (cid <= qid) ? cid : qid;
+        int from_cand = (cid <= qid);
+        int from_quote = (qid <= cid);
+        if (from_cand) ci++;
+        if (from_quote) qi++;
+
+        fsm_sim_t ts = base_sim;
+        int ok = 0;
+        if (from_cand) {
+            ok = sim_step_token(&ts, fsm, id, fsm->cand_bytes + fsm->cand_off[ci - 1u], (int)fsm->cand_len[ci - 1u]);
+        } else {
+            int blen = tok_piece_to_ascii_bytes(fsm->tok, id, qbuf, (int)sizeof(qbuf));
+            if (blen > 0) ok = sim_step_token(&ts, fsm, id, qbuf, blen);
+        }
+        if (ok) {
+            if (found == 0) { only_id = id; found = 1; }
+            else if (only_id != id) return 0;
+        }
+    }
+
+    if (found == 1) {
+        *out_tok = only_id;
+        return 1;
+    }
+    uint32_t fb = fsm_dead_fallback_token(fsm);
+    if (fb < fsm->vocab_size) {
+        *out_tok = fb;
+        return 1;
+    }
+    return 0;
+}
+
 int fsm_apply_mask(const biscuit_fsm_t *f, float *logits) {
     int allowed = 0;
     int is_qwen = (f->tool_format != FSM_FMT_GEMMA_FG);
@@ -1612,10 +1765,7 @@ int fsm_apply_mask(const biscuit_fsm_t *f, float *logits) {
     }
 
     if (f->max_call_tokens > 0 && f->call_tokens >= f->max_call_tokens && fsm_in_tool_call(f)) {
-        uint32_t fb = is_qwen
-            ? ((f->tc_end_id < f->vocab_size) ? f->tc_end_id : f->im_end_id)
-            : ((f->efc_id < f->vocab_size) ? f->efc_id : f->eos_id);
-        if (fb >= f->vocab_size) fb = f->eos_id;
+        uint32_t fb = fsm_cap_close_token(f);
         for (uint32_t id = 0; id < f->vocab_size; id++) {
             if (id == fb) allowed++;
             else logits[id] = -INFINITY;
@@ -1674,8 +1824,7 @@ int fsm_apply_mask(const biscuit_fsm_t *f, float *logits) {
                     }
                 }
                 if (allowed == 0) {
-                    uint32_t fb = (f->tc_end_id < f->vocab_size) ? f->tc_end_id : f->im_end_id;
-                    if (fb >= f->vocab_size) fb = f->eos_id;
+                    uint32_t fb = fsm_cap_close_token(f);
                     if (fb < f->vocab_size) { logits[fb] = 0.0f; allowed = 1; }
                 }
                 return allowed;
@@ -1768,10 +1917,7 @@ int fsm_apply_mask(const biscuit_fsm_t *f, float *logits) {
 
     /* Dead-state safety net (should never happen on a normal vocab) */
     if (allowed == 0) {
-        uint32_t fb = is_qwen
-            ? ((f->state == FSM_CALL_CLOSE) ? f->tc_end_id : f->im_end_id)
-            : ((f->state == FSM_ESCAPE_STR) ? f->escape_id :
-               (f->state == FSM_CALL_CLOSE) ? f->efc_id : f->eos_id);
+        uint32_t fb = fsm_dead_fallback_token(f);
         if (fb < f->vocab_size) {
             logits[fb] = 0.0f;
             allowed = 1;

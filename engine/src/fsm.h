@@ -116,6 +116,11 @@ void fsm_reset(biscuit_fsm_t *f);
  * Invalid logits are set to -INFINITY. Returns number of allowed tokens. */
 int  fsm_apply_mask(const biscuit_fsm_t *f, float *logits);
 
+/* Returns 1 and sets *out_tok ONLY when a single token ID is guaranteed to be
+ * the sole legal token in the entire vocabulary for the current FSM state.
+ * Callers can skip the lm_head matvec on that step and emit *out_tok directly. */
+int  fsm_peek_forced_token(const biscuit_fsm_t *fsm, uint32_t *out_tok);
+
 /* Advance FSM state after a token is sampled/emitted. */
 void fsm_advance(biscuit_fsm_t *f, uint32_t token_id);
 

@@ -1350,24 +1350,14 @@ void vec_dn_gated_rms_norm(float *out, const float *o, const float *z, const flo
     }
 }
 
-void gated_delta_step_head(
-    float *o_h,
-    void *state_h,
-    int state_is_fp16,
+static inline void delta_l2norm_qk(
     const float *q_h,
     const float *k_h,
-    const float *v_h,
-    float decay,
-    float beta,
-    int k_dim,
-    int v_dim
+    float *qn,
+    float *kn,
+    int k_dim
 ) {
-    float qn[256];
-    float kn[256];
-    float kv_mem[256];
-    float delta[256];
-
-    /* 1. L2 normalize q_h (with k_dim^-0.5 scaling) and k_h in FP32 (eps = 1e-6). */
+    /* L2 normalize q_h (with k_dim^-0.5 scaling) and k_h in FP32 (eps = 1e-6). */
     float qss = 0.0f, kss = 0.0f;
     int i = 0;
 #if defined(__aarch64__)
@@ -1401,119 +1391,491 @@ void gated_delta_step_head(
         qn[i] = q_h[i] * q_scale;
         kn[i] = k_h[i] * k_scale;
     }
+}
 
-    memset(kv_mem, 0, (size_t)v_dim * sizeof(float));
-    memset(o_h, 0, (size_t)v_dim * sizeof(float));
+/* Column-blocked per-head state layout: [v_dim/8][k_dim][8] (tail [k_dim][v_dim%8] if needed).
+ * Each 8-column strip is 128*8*2B = 2 KiB (FP16) or 4 KiB (FP32), staying 100% resident
+ * in Cortex-A53's 32 KiB L1d across Pass 1, Pass 2, and all B tokens in chunked prefill. */
+void gated_delta_step_head(
+    float *o_h,
+    void *state_h,
+    int state_is_fp16,
+    const float *q_h,
+    const float *k_h,
+    const float *v_h,
+    float decay,
+    float beta,
+    int k_dim,
+    int v_dim
+) {
+    float qn[256];
+    float kn[256];
+    delta_l2norm_qk(q_h, k_h, qn, kn, k_dim);
 
+    int j = 0;
     if (!state_is_fp16) {
         float *S = (float *)state_h;
-        /* Pass 1 (read-only): kv_mem[j] = sum_i S[i, j] * kn[i].
-         * Equivalent to (S * decay)^T @ kn after multiplying kv_mem by decay. */
-        for (int ki = 0; ki < k_dim; ki++) {
-            float kv = kn[ki];
-            const float *sr = S + (size_t)ki * (size_t)v_dim;
-            int j = 0;
+        for (; j + 8 <= v_dim; j += 8) {
+            float *strip = S + (size_t)j * (size_t)k_dim;
 #if defined(__aarch64__)
-            float32x4_t vk = vdupq_n_f32(kv);
-            for (; j + 8 <= v_dim; j += 8) {
-                vst1q_f32(kv_mem + j,     vmlaq_f32(vld1q_f32(kv_mem + j),     vld1q_f32(sr + j),     vk));
-                vst1q_f32(kv_mem + j + 4, vmlaq_f32(vld1q_f32(kv_mem + j + 4), vld1q_f32(sr + j + 4), vk));
+            float32x4_t kv0 = vdupq_n_f32(0.0f);
+            float32x4_t kv1 = vdupq_n_f32(0.0f);
+            for (int ki = 0; ki < k_dim; ki++) {
+                const float *sp = strip + (size_t)ki * 8u;
+                float32x4_t vk = vdupq_n_f32(kn[ki]);
+                kv0 = vmlaq_f32(kv0, vld1q_f32(sp),     vk);
+                kv1 = vmlaq_f32(kv1, vld1q_f32(sp + 4), vk);
             }
-            for (; j + 4 <= v_dim; j += 4) {
-                vst1q_f32(kv_mem + j, vmlaq_f32(vld1q_f32(kv_mem + j), vld1q_f32(sr + j), vk));
-            }
-#endif
-            for (; j < v_dim; j++) kv_mem[j] += sr[j] * kv;
-        }
-        for (int j = 0; j < v_dim; j++) {
-            delta[j] = (v_h[j] - kv_mem[j] * decay) * beta;
-        }
-        /* Pass 2 (single RMW): S[i, j] = S[i, j]*decay + kn[i]*delta[j]; o_h[j] += S_new[i, j]*qn[i]. */
-        for (int ki = 0; ki < k_dim; ki++) {
-            float kv = kn[ki];
-            float qv = qn[ki];
-            float *sr = S + (size_t)ki * (size_t)v_dim;
-            int j = 0;
-#if defined(__aarch64__)
             float32x4_t vd = vdupq_n_f32(decay);
-            float32x4_t vk = vdupq_n_f32(kv);
-            float32x4_t vq = vdupq_n_f32(qv);
-            for (; j + 8 <= v_dim; j += 8) {
-                float32x4_t s0 = vmlaq_f32(vmulq_f32(vld1q_f32(sr + j),     vd), vk, vld1q_f32(delta + j));
-                float32x4_t s1 = vmlaq_f32(vmulq_f32(vld1q_f32(sr + j + 4), vd), vk, vld1q_f32(delta + j + 4));
-                vst1q_f32(sr + j,     s0);
-                vst1q_f32(sr + j + 4, s1);
-                vst1q_f32(o_h + j,     vmlaq_f32(vld1q_f32(o_h + j),     s0, vq));
-                vst1q_f32(o_h + j + 4, vmlaq_f32(vld1q_f32(o_h + j + 4), s1, vq));
+            float32x4_t vb = vdupq_n_f32(beta);
+            float32x4_t d0 = vmulq_f32(vsubq_f32(vld1q_f32(v_h + j),     vmulq_f32(kv0, vd)), vb);
+            float32x4_t d1 = vmulq_f32(vsubq_f32(vld1q_f32(v_h + j + 4), vmulq_f32(kv1, vd)), vb);
+            float32x4_t o0 = vdupq_n_f32(0.0f);
+            float32x4_t o1 = vdupq_n_f32(0.0f);
+            for (int ki = 0; ki < k_dim; ki++) {
+                float *sp = strip + (size_t)ki * 8u;
+                float32x4_t vk = vdupq_n_f32(kn[ki]);
+                float32x4_t vq = vdupq_n_f32(qn[ki]);
+                float32x4_t s0 = vmlaq_f32(vmulq_f32(vld1q_f32(sp),     vd), vk, d0);
+                float32x4_t s1 = vmlaq_f32(vmulq_f32(vld1q_f32(sp + 4), vd), vk, d1);
+                vst1q_f32(sp,     s0);
+                vst1q_f32(sp + 4, s1);
+                o0 = vmlaq_f32(o0, s0, vq);
+                o1 = vmlaq_f32(o1, s1, vq);
             }
-            for (; j + 4 <= v_dim; j += 4) {
-                float32x4_t s0 = vmlaq_f32(vmulq_f32(vld1q_f32(sr + j), vd), vk, vld1q_f32(delta + j));
-                vst1q_f32(sr + j, s0);
-                vst1q_f32(o_h + j, vmlaq_f32(vld1q_f32(o_h + j), s0, vq));
+            vst1q_f32(o_h + j,     o0);
+            vst1q_f32(o_h + j + 4, o1);
+#else
+            float kv[8] = {0}, dlt[8], oo[8] = {0};
+            for (int ki = 0; ki < k_dim; ki++) {
+                const float *sp = strip + (size_t)ki * 8u;
+                float k_v = kn[ki];
+                for (int c = 0; c < 8; c++) kv[c] += sp[c] * k_v;
             }
+            for (int c = 0; c < 8; c++) dlt[c] = (v_h[j + c] - kv[c] * decay) * beta;
+            for (int ki = 0; ki < k_dim; ki++) {
+                float *sp = strip + (size_t)ki * 8u;
+                float k_v = kn[ki], q_v = qn[ki];
+                for (int c = 0; c < 8; c++) {
+                    float sn = sp[c] * decay + k_v * dlt[c];
+                    sp[c] = sn;
+                    oo[c] += sn * q_v;
+                }
+            }
+            memcpy(o_h + j, oo, 8u * sizeof(float));
 #endif
-            for (; j < v_dim; j++) {
-                float sn = sr[j] * decay + kv * delta[j];
-                sr[j] = sn;
-                o_h[j] += sn * qv;
+        }
+        if (j < v_dim) {
+            int rem = v_dim - j;
+            float *strip = S + (size_t)j * (size_t)k_dim;
+            float kv[8] = {0}, dlt[8], oo[8] = {0};
+            for (int ki = 0; ki < k_dim; ki++) {
+                const float *sp = strip + (size_t)ki * (size_t)rem;
+                float k_v = kn[ki];
+                for (int c = 0; c < rem; c++) kv[c] += sp[c] * k_v;
             }
+            for (int c = 0; c < rem; c++) dlt[c] = (v_h[j + c] - kv[c] * decay) * beta;
+            for (int ki = 0; ki < k_dim; ki++) {
+                float *sp = strip + (size_t)ki * (size_t)rem;
+                float k_v = kn[ki], q_v = qn[ki];
+                for (int c = 0; c < rem; c++) {
+                    float sn = sp[c] * decay + k_v * dlt[c];
+                    sp[c] = sn;
+                    oo[c] += sn * q_v;
+                }
+            }
+            memcpy(o_h + j, oo, (size_t)rem * sizeof(float));
         }
     } else {
         uint16_t *S16 = (uint16_t *)state_h;
-        /* Pass 1 (read-only FP16 -> FP32 accumulate) */
-        for (int ki = 0; ki < k_dim; ki++) {
-            float kv = kn[ki];
-            const uint16_t *sr = S16 + (size_t)ki * (size_t)v_dim;
-            int j = 0;
+        for (; j + 8 <= v_dim; j += 8) {
+            uint16_t *strip = S16 + (size_t)j * (size_t)k_dim;
 #if defined(__aarch64__)
-            float32x4_t vk = vdupq_n_f32(kv);
-            for (; j + 8 <= v_dim; j += 8) {
-                float32x4_t s0 = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(sr + j)));
-                float32x4_t s1 = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(sr + j + 4)));
-                vst1q_f32(kv_mem + j,     vmlaq_f32(vld1q_f32(kv_mem + j),     s0, vk));
-                vst1q_f32(kv_mem + j + 4, vmlaq_f32(vld1q_f32(kv_mem + j + 4), s1, vk));
+            float32x4_t kv0 = vdupq_n_f32(0.0f);
+            float32x4_t kv1 = vdupq_n_f32(0.0f);
+            for (int ki = 0; ki < k_dim; ki++) {
+                const uint16_t *sp = strip + (size_t)ki * 8u;
+                float16x8_t sh = vreinterpretq_f16_u16(vld1q_u16(sp));
+                float32x4_t vk = vdupq_n_f32(kn[ki]);
+                kv0 = vmlaq_f32(kv0, vcvt_f32_f16(vget_low_f16(sh)), vk);
+                kv1 = vmlaq_f32(kv1, vcvt_high_f32_f16(sh),          vk);
             }
-            for (; j + 4 <= v_dim; j += 4) {
-                float32x4_t s0 = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(sr + j)));
-                vst1q_f32(kv_mem + j, vmlaq_f32(vld1q_f32(kv_mem + j), s0, vk));
-            }
-#endif
-            for (; j < v_dim; j++) kv_mem[j] += bsct_f16_to_f32(sr[j]) * kv;
-        }
-        for (int j = 0; j < v_dim; j++) {
-            delta[j] = (v_h[j] - kv_mem[j] * decay) * beta;
-        }
-        /* Pass 2 (single RMW, single FP32->FP16 rounding per step) */
-        for (int ki = 0; ki < k_dim; ki++) {
-            float kv = kn[ki];
-            float qv = qn[ki];
-            uint16_t *sr = S16 + (size_t)ki * (size_t)v_dim;
-            int j = 0;
-#if defined(__aarch64__)
             float32x4_t vd = vdupq_n_f32(decay);
-            float32x4_t vk = vdupq_n_f32(kv);
-            float32x4_t vq = vdupq_n_f32(qv);
-            for (; j + 8 <= v_dim; j += 8) {
-                float32x4_t s0 = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(sr + j)));
-                float32x4_t s1 = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(sr + j + 4)));
-                s0 = vmlaq_f32(vmulq_f32(s0, vd), vk, vld1q_f32(delta + j));
-                s1 = vmlaq_f32(vmulq_f32(s1, vd), vk, vld1q_f32(delta + j + 4));
-                vst1_u16(sr + j,     vreinterpret_u16_f16(vcvt_f16_f32(s0)));
-                vst1_u16(sr + j + 4, vreinterpret_u16_f16(vcvt_f16_f32(s1)));
-                vst1q_f32(o_h + j,     vmlaq_f32(vld1q_f32(o_h + j),     s0, vq));
-                vst1q_f32(o_h + j + 4, vmlaq_f32(vld1q_f32(o_h + j + 4), s1, vq));
+            float32x4_t vb = vdupq_n_f32(beta);
+            float32x4_t d0 = vmulq_f32(vsubq_f32(vld1q_f32(v_h + j),     vmulq_f32(kv0, vd)), vb);
+            float32x4_t d1 = vmulq_f32(vsubq_f32(vld1q_f32(v_h + j + 4), vmulq_f32(kv1, vd)), vb);
+            float32x4_t o0 = vdupq_n_f32(0.0f);
+            float32x4_t o1 = vdupq_n_f32(0.0f);
+            for (int ki = 0; ki < k_dim; ki++) {
+                uint16_t *sp = strip + (size_t)ki * 8u;
+                float16x8_t sh = vreinterpretq_f16_u16(vld1q_u16(sp));
+                float32x4_t s0 = vcvt_f32_f16(vget_low_f16(sh));
+                float32x4_t s1 = vcvt_high_f32_f16(sh);
+                float32x4_t vk = vdupq_n_f32(kn[ki]);
+                float32x4_t vq = vdupq_n_f32(qn[ki]);
+                s0 = vmlaq_f32(vmulq_f32(s0, vd), vk, d0);
+                s1 = vmlaq_f32(vmulq_f32(s1, vd), vk, d1);
+                vst1q_u16(sp, vreinterpretq_u16_f16(vcvt_high_f16_f32(vcvt_f16_f32(s0), s1)));
+                o0 = vmlaq_f32(o0, s0, vq);
+                o1 = vmlaq_f32(o1, s1, vq);
             }
-            for (; j + 4 <= v_dim; j += 4) {
-                float32x4_t s0 = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(sr + j)));
-                s0 = vmlaq_f32(vmulq_f32(s0, vd), vk, vld1q_f32(delta + j));
-                vst1_u16(sr + j, vreinterpret_u16_f16(vcvt_f16_f32(s0)));
-                vst1q_f32(o_h + j, vmlaq_f32(vld1q_f32(o_h + j), s0, vq));
+            vst1q_f32(o_h + j,     o0);
+            vst1q_f32(o_h + j + 4, o1);
+#else
+            float kv[8] = {0}, dlt[8], oo[8] = {0};
+            for (int ki = 0; ki < k_dim; ki++) {
+                const uint16_t *sp = strip + (size_t)ki * 8u;
+                float k_v = kn[ki];
+                for (int c = 0; c < 8; c++) kv[c] += bsct_f16_to_f32(sp[c]) * k_v;
             }
+            for (int c = 0; c < 8; c++) dlt[c] = (v_h[j + c] - kv[c] * decay) * beta;
+            for (int ki = 0; ki < k_dim; ki++) {
+                uint16_t *sp = strip + (size_t)ki * 8u;
+                float k_v = kn[ki], q_v = qn[ki];
+                for (int c = 0; c < 8; c++) {
+                    float sn = bsct_f16_to_f32(sp[c]) * decay + k_v * dlt[c];
+                    sp[c] = bsct_f32_to_f16(sn);
+                    oo[c] += sn * q_v;
+                }
+            }
+            memcpy(o_h + j, oo, 8u * sizeof(float));
 #endif
-            for (; j < v_dim; j++) {
-                float sn = bsct_f16_to_f32(sr[j]) * decay + kv * delta[j];
-                sr[j] = bsct_f32_to_f16(sn);
-                o_h[j] += sn * qv;
+        }
+        if (j < v_dim) {
+            int rem = v_dim - j;
+            uint16_t *strip = S16 + (size_t)j * (size_t)k_dim;
+            float kv[8] = {0}, dlt[8], oo[8] = {0};
+            for (int ki = 0; ki < k_dim; ki++) {
+                const uint16_t *sp = strip + (size_t)ki * (size_t)rem;
+                float k_v = kn[ki];
+                for (int c = 0; c < rem; c++) kv[c] += bsct_f16_to_f32(sp[c]) * k_v;
+            }
+            for (int c = 0; c < rem; c++) dlt[c] = (v_h[j + c] - kv[c] * decay) * beta;
+            for (int ki = 0; ki < k_dim; ki++) {
+                uint16_t *sp = strip + (size_t)ki * (size_t)rem;
+                float k_v = kn[ki], q_v = qn[ki];
+                for (int c = 0; c < rem; c++) {
+                    float sn = bsct_f16_to_f32(sp[c]) * decay + k_v * dlt[c];
+                    sp[c] = bsct_f32_to_f16(sn);
+                    oo[c] += sn * q_v;
+                }
+            }
+            memcpy(o_h + j, oo, (size_t)rem * sizeof(float));
+        }
+    }
+}
+
+void gated_delta_chunk_head(
+    float *o_h,
+    int out_stride,
+    void *state_h,
+    int state_is_fp16,
+    const float *q_h,
+    int q_stride,
+    const float *k_h,
+    int k_stride,
+    const float *v_h,
+    int v_stride,
+    const float *decay,
+    int decay_stride,
+    const float *beta,
+    int beta_stride,
+    int k_dim,
+    int v_dim,
+    int B
+) {
+    if (B <= 0) return;
+    if (B == 1 || k_dim > 256) {
+        for (int t = 0; t < B; t++) {
+            gated_delta_step_head(
+                o_h + (size_t)t * (size_t)out_stride,
+                state_h, state_is_fp16,
+                q_h + (size_t)t * (size_t)q_stride,
+                k_h + (size_t)t * (size_t)k_stride,
+                v_h + (size_t)t * (size_t)v_stride,
+                decay[(size_t)t * (size_t)decay_stride],
+                beta[(size_t)t * (size_t)beta_stride],
+                k_dim, v_dim
+            );
+        }
+        return;
+    }
+
+    for (int off = 0; off < B; off += BISCUIT_PREFILL_BATCH) {
+        int bc = B - off;
+        if (bc > BISCUIT_PREFILL_BATCH) bc = BISCUIT_PREFILL_BATCH;
+
+        float qn_all[BISCUIT_PREFILL_BATCH * 256];
+        float kn_all[BISCUIT_PREFILL_BATCH * 256];
+        float decay_t[BISCUIT_PREFILL_BATCH];
+        float beta_t[BISCUIT_PREFILL_BATCH];
+
+        for (int t = 0; t < bc; t++) {
+            int ti = off + t;
+            delta_l2norm_qk(
+                q_h + (size_t)ti * (size_t)q_stride,
+                k_h + (size_t)ti * (size_t)k_stride,
+                qn_all + (size_t)t * (size_t)k_dim,
+                kn_all + (size_t)t * (size_t)k_dim,
+                k_dim
+            );
+            decay_t[t] = decay[(size_t)ti * (size_t)decay_stride];
+            beta_t[t]  = beta[(size_t)ti * (size_t)beta_stride];
+        }
+
+        int j = 0;
+        if (!state_is_fp16) {
+            float *S = (float *)state_h;
+            for (; j + 8 <= v_dim; j += 8) {
+                float *strip = S + (size_t)j * (size_t)k_dim;
+#if defined(__aarch64__)
+                /* Pass 1 once for t=0 brings the 4 KiB strip into L1d; subsequent tokens
+                 * fuse next-token kv_mem directly into Pass 2 with bit-exact order! */
+                float32x4_t kv0 = vdupq_n_f32(0.0f);
+                float32x4_t kv1 = vdupq_n_f32(0.0f);
+                const float *kn0 = kn_all;
+                for (int ki = 0; ki < k_dim; ki++) {
+                    const float *sp = strip + (size_t)ki * 8u;
+                    float32x4_t vk = vdupq_n_f32(kn0[ki]);
+                    kv0 = vmlaq_f32(kv0, vld1q_f32(sp),     vk);
+                    kv1 = vmlaq_f32(kv1, vld1q_f32(sp + 4), vk);
+                }
+                for (int t = 0; t < bc; t++) {
+                    const float *vt = v_h + (size_t)(off + t) * (size_t)v_stride + (size_t)j;
+                    float32x4_t vd = vdupq_n_f32(decay_t[t]);
+                    float32x4_t vb = vdupq_n_f32(beta_t[t]);
+                    float32x4_t d0 = vmulq_f32(vsubq_f32(vld1q_f32(vt),     vmulq_f32(kv0, vd)), vb);
+                    float32x4_t d1 = vmulq_f32(vsubq_f32(vld1q_f32(vt + 4), vmulq_f32(kv1, vd)), vb);
+                    const float *knc = kn_all + (size_t)t * (size_t)k_dim;
+                    const float *qnc = qn_all + (size_t)t * (size_t)k_dim;
+                    float32x4_t o0 = vdupq_n_f32(0.0f);
+                    float32x4_t o1 = vdupq_n_f32(0.0f);
+                    if (t + 1 < bc) {
+                        const float *knn = kn_all + (size_t)(t + 1) * (size_t)k_dim;
+                        float32x4_t nkv0 = vdupq_n_f32(0.0f);
+                        float32x4_t nkv1 = vdupq_n_f32(0.0f);
+                        for (int ki = 0; ki < k_dim; ki++) {
+                            float *sp = strip + (size_t)ki * 8u;
+                            float32x4_t vk = vdupq_n_f32(knc[ki]);
+                            float32x4_t vq = vdupq_n_f32(qnc[ki]);
+                            float32x4_t vkn = vdupq_n_f32(knn[ki]);
+                            float32x4_t s0 = vmlaq_f32(vmulq_f32(vld1q_f32(sp),     vd), vk, d0);
+                            float32x4_t s1 = vmlaq_f32(vmulq_f32(vld1q_f32(sp + 4), vd), vk, d1);
+                            vst1q_f32(sp,     s0);
+                            vst1q_f32(sp + 4, s1);
+                            o0 = vmlaq_f32(o0, s0, vq);
+                            o1 = vmlaq_f32(o1, s1, vq);
+                            nkv0 = vmlaq_f32(nkv0, s0, vkn);
+                            nkv1 = vmlaq_f32(nkv1, s1, vkn);
+                        }
+                        kv0 = nkv0;
+                        kv1 = nkv1;
+                    } else {
+                        for (int ki = 0; ki < k_dim; ki++) {
+                            float *sp = strip + (size_t)ki * 8u;
+                            float32x4_t vk = vdupq_n_f32(knc[ki]);
+                            float32x4_t vq = vdupq_n_f32(qnc[ki]);
+                            float32x4_t s0 = vmlaq_f32(vmulq_f32(vld1q_f32(sp),     vd), vk, d0);
+                            float32x4_t s1 = vmlaq_f32(vmulq_f32(vld1q_f32(sp + 4), vd), vk, d1);
+                            vst1q_f32(sp,     s0);
+                            vst1q_f32(sp + 4, s1);
+                            o0 = vmlaq_f32(o0, s0, vq);
+                            o1 = vmlaq_f32(o1, s1, vq);
+                        }
+                    }
+                    float *ot = o_h + (size_t)(off + t) * (size_t)out_stride + (size_t)j;
+                    vst1q_f32(ot,     o0);
+                    vst1q_f32(ot + 4, o1);
+                }
+#else
+                float kv[8] = {0};
+                const float *kn0 = kn_all;
+                for (int ki = 0; ki < k_dim; ki++) {
+                    const float *sp = strip + (size_t)ki * 8u;
+                    float k_v = kn0[ki];
+                    for (int c = 0; c < 8; c++) kv[c] += sp[c] * k_v;
+                }
+                for (int t = 0; t < bc; t++) {
+                    const float *vt = v_h + (size_t)(off + t) * (size_t)v_stride + (size_t)j;
+                    float dc = decay_t[t], bt = beta_t[t];
+                    float dlt[8], oo[8] = {0}, nkv[8] = {0};
+                    for (int c = 0; c < 8; c++) dlt[c] = (vt[c] - kv[c] * dc) * bt;
+                    const float *knc = kn_all + (size_t)t * (size_t)k_dim;
+                    const float *qnc = qn_all + (size_t)t * (size_t)k_dim;
+                    const float *knn = (t + 1 < bc) ? (kn_all + (size_t)(t + 1) * (size_t)k_dim) : NULL;
+                    for (int ki = 0; ki < k_dim; ki++) {
+                        float *sp = strip + (size_t)ki * 8u;
+                        float k_v = knc[ki], q_v = qnc[ki];
+                        float kn_v = knn ? knn[ki] : 0.0f;
+                        for (int c = 0; c < 8; c++) {
+                            float sn = sp[c] * dc + k_v * dlt[c];
+                            sp[c] = sn;
+                            oo[c] += sn * q_v;
+                            if (knn) nkv[c] += sn * kn_v;
+                        }
+                    }
+                    memcpy(kv, nkv, sizeof(kv));
+                    memcpy(o_h + (size_t)(off + t) * (size_t)out_stride + (size_t)j, oo, 8u * sizeof(float));
+                }
+#endif
+            }
+            if (j < v_dim) {
+                int rem = v_dim - j;
+                float *strip = S + (size_t)j * (size_t)k_dim;
+                for (int t = 0; t < bc; t++) {
+                    const float *vt = v_h + (size_t)(off + t) * (size_t)v_stride + (size_t)j;
+                    const float *knc = kn_all + (size_t)t * (size_t)k_dim;
+                    const float *qnc = qn_all + (size_t)t * (size_t)k_dim;
+                    float dc = decay_t[t], bt = beta_t[t];
+                    float kv[8] = {0}, dlt[8], oo[8] = {0};
+                    for (int ki = 0; ki < k_dim; ki++) {
+                        const float *sp = strip + (size_t)ki * (size_t)rem;
+                        float k_v = knc[ki];
+                        for (int c = 0; c < rem; c++) kv[c] += sp[c] * k_v;
+                    }
+                    for (int c = 0; c < rem; c++) dlt[c] = (vt[c] - kv[c] * dc) * bt;
+                    for (int ki = 0; ki < k_dim; ki++) {
+                        float *sp = strip + (size_t)ki * (size_t)rem;
+                        float k_v = knc[ki], q_v = qnc[ki];
+                        for (int c = 0; c < rem; c++) {
+                            float sn = sp[c] * dc + k_v * dlt[c];
+                            sp[c] = sn;
+                            oo[c] += sn * q_v;
+                        }
+                    }
+                    memcpy(o_h + (size_t)(off + t) * (size_t)out_stride + (size_t)j, oo, (size_t)rem * sizeof(float));
+                }
+            }
+        } else {
+            uint16_t *S16 = (uint16_t *)state_h;
+            for (; j + 8 <= v_dim; j += 8) {
+                uint16_t *strip = S16 + (size_t)j * (size_t)k_dim;
+#if defined(__aarch64__)
+                /* Pass 1 once for t=0 brings the 2 KiB FP16 strip into L1d; subsequent tokens
+                 * round to FP16 in-place and fuse next-token kv_mem directly from the rounded
+                 * FP16 lanes (bit-exact with sequential B=1 decode!). */
+                float32x4_t kv0 = vdupq_n_f32(0.0f);
+                float32x4_t kv1 = vdupq_n_f32(0.0f);
+                const float *kn0 = kn_all;
+                for (int ki = 0; ki < k_dim; ki++) {
+                    const uint16_t *sp = strip + (size_t)ki * 8u;
+                    float16x8_t sh = vreinterpretq_f16_u16(vld1q_u16(sp));
+                    float32x4_t vk = vdupq_n_f32(kn0[ki]);
+                    kv0 = vmlaq_f32(kv0, vcvt_f32_f16(vget_low_f16(sh)), vk);
+                    kv1 = vmlaq_f32(kv1, vcvt_high_f32_f16(sh),          vk);
+                }
+                for (int t = 0; t < bc; t++) {
+                    const float *vt = v_h + (size_t)(off + t) * (size_t)v_stride + (size_t)j;
+                    float32x4_t vd = vdupq_n_f32(decay_t[t]);
+                    float32x4_t vb = vdupq_n_f32(beta_t[t]);
+                    float32x4_t d0 = vmulq_f32(vsubq_f32(vld1q_f32(vt),     vmulq_f32(kv0, vd)), vb);
+                    float32x4_t d1 = vmulq_f32(vsubq_f32(vld1q_f32(vt + 4), vmulq_f32(kv1, vd)), vb);
+                    const float *knc = kn_all + (size_t)t * (size_t)k_dim;
+                    const float *qnc = qn_all + (size_t)t * (size_t)k_dim;
+                    float32x4_t o0 = vdupq_n_f32(0.0f);
+                    float32x4_t o1 = vdupq_n_f32(0.0f);
+                    if (t + 1 < bc) {
+                        const float *knn = kn_all + (size_t)(t + 1) * (size_t)k_dim;
+                        float32x4_t nkv0 = vdupq_n_f32(0.0f);
+                        float32x4_t nkv1 = vdupq_n_f32(0.0f);
+                        for (int ki = 0; ki < k_dim; ki++) {
+                            uint16_t *sp = strip + (size_t)ki * 8u;
+                            float16x8_t sh = vreinterpretq_f16_u16(vld1q_u16(sp));
+                            float32x4_t s0 = vcvt_f32_f16(vget_low_f16(sh));
+                            float32x4_t s1 = vcvt_high_f32_f16(sh);
+                            float32x4_t vk = vdupq_n_f32(knc[ki]);
+                            float32x4_t vq = vdupq_n_f32(qnc[ki]);
+                            float32x4_t vkn = vdupq_n_f32(knn[ki]);
+                            s0 = vmlaq_f32(vmulq_f32(s0, vd), vk, d0);
+                            s1 = vmlaq_f32(vmulq_f32(s1, vd), vk, d1);
+                            o0 = vmlaq_f32(o0, s0, vq);
+                            o1 = vmlaq_f32(o1, s1, vq);
+                            float16x4_t h0 = vcvt_f16_f32(s0);
+                            float16x4_t h1 = vcvt_f16_f32(s1);
+                            vst1q_u16(sp, vreinterpretq_u16_f16(vcombine_f16(h0, h1)));
+                            nkv0 = vmlaq_f32(nkv0, vcvt_f32_f16(h0), vkn);
+                            nkv1 = vmlaq_f32(nkv1, vcvt_f32_f16(h1), vkn);
+                        }
+                        kv0 = nkv0;
+                        kv1 = nkv1;
+                    } else {
+                        for (int ki = 0; ki < k_dim; ki++) {
+                            uint16_t *sp = strip + (size_t)ki * 8u;
+                            float16x8_t sh = vreinterpretq_f16_u16(vld1q_u16(sp));
+                            float32x4_t s0 = vcvt_f32_f16(vget_low_f16(sh));
+                            float32x4_t s1 = vcvt_high_f32_f16(sh);
+                            float32x4_t vk = vdupq_n_f32(knc[ki]);
+                            float32x4_t vq = vdupq_n_f32(qnc[ki]);
+                            s0 = vmlaq_f32(vmulq_f32(s0, vd), vk, d0);
+                            s1 = vmlaq_f32(vmulq_f32(s1, vd), vk, d1);
+                            vst1q_u16(sp, vreinterpretq_u16_f16(vcvt_high_f16_f32(vcvt_f16_f32(s0), s1)));
+                            o0 = vmlaq_f32(o0, s0, vq);
+                            o1 = vmlaq_f32(o1, s1, vq);
+                        }
+                    }
+                    float *ot = o_h + (size_t)(off + t) * (size_t)out_stride + (size_t)j;
+                    vst1q_f32(ot,     o0);
+                    vst1q_f32(ot + 4, o1);
+                }
+#else
+                float kv[8] = {0};
+                const float *kn0 = kn_all;
+                for (int ki = 0; ki < k_dim; ki++) {
+                    const uint16_t *sp = strip + (size_t)ki * 8u;
+                    float k_v = kn0[ki];
+                    for (int c = 0; c < 8; c++) kv[c] += bsct_f16_to_f32(sp[c]) * k_v;
+                }
+                for (int t = 0; t < bc; t++) {
+                    const float *vt = v_h + (size_t)(off + t) * (size_t)v_stride + (size_t)j;
+                    float dc = decay_t[t], bt = beta_t[t];
+                    float dlt[8], oo[8] = {0}, nkv[8] = {0};
+                    for (int c = 0; c < 8; c++) dlt[c] = (vt[c] - kv[c] * dc) * bt;
+                    const float *knc = kn_all + (size_t)t * (size_t)k_dim;
+                    const float *qnc = qn_all + (size_t)t * (size_t)k_dim;
+                    const float *knn = (t + 1 < bc) ? (kn_all + (size_t)(t + 1) * (size_t)k_dim) : NULL;
+                    for (int ki = 0; ki < k_dim; ki++) {
+                        uint16_t *sp = strip + (size_t)ki * 8u;
+                        float k_v = knc[ki], q_v = qnc[ki];
+                        float kn_v = knn ? knn[ki] : 0.0f;
+                        for (int c = 0; c < 8; c++) {
+                            float sn = bsct_f16_to_f32(sp[c]) * dc + k_v * dlt[c];
+                            uint16_t h16 = bsct_f32_to_f16(sn);
+                            sp[c] = h16;
+                            oo[c] += sn * q_v;
+                            if (knn) nkv[c] += bsct_f16_to_f32(h16) * kn_v;
+                        }
+                    }
+                    memcpy(kv, nkv, sizeof(kv));
+                    memcpy(o_h + (size_t)(off + t) * (size_t)out_stride + (size_t)j, oo, 8u * sizeof(float));
+                }
+#endif
+            }
+            if (j < v_dim) {
+                int rem = v_dim - j;
+                uint16_t *strip = S16 + (size_t)j * (size_t)k_dim;
+                for (int t = 0; t < bc; t++) {
+                    const float *vt = v_h + (size_t)(off + t) * (size_t)v_stride + (size_t)j;
+                    const float *knc = kn_all + (size_t)t * (size_t)k_dim;
+                    const float *qnc = qn_all + (size_t)t * (size_t)k_dim;
+                    float dc = decay_t[t], bt = beta_t[t];
+                    float kv[8] = {0}, dlt[8], oo[8] = {0};
+                    for (int ki = 0; ki < k_dim; ki++) {
+                        const uint16_t *sp = strip + (size_t)ki * (size_t)rem;
+                        float k_v = knc[ki];
+                        for (int c = 0; c < rem; c++) kv[c] += bsct_f16_to_f32(sp[c]) * k_v;
+                    }
+                    for (int c = 0; c < rem; c++) dlt[c] = (vt[c] - kv[c] * dc) * bt;
+                    for (int ki = 0; ki < k_dim; ki++) {
+                        uint16_t *sp = strip + (size_t)ki * (size_t)rem;
+                        float k_v = knc[ki], q_v = qnc[ki];
+                        for (int c = 0; c < rem; c++) {
+                            float sn = bsct_f16_to_f32(sp[c]) * dc + k_v * dlt[c];
+                            sp[c] = bsct_f32_to_f16(sn);
+                            oo[c] += sn * q_v;
+                        }
+                    }
+                    memcpy(o_h + (size_t)(off + t) * (size_t)out_stride + (size_t)j, oo, (size_t)rem * sizeof(float));
+                }
             }
         }
     }
@@ -2406,9 +2768,50 @@ static inline void exec_delta_slice(biscuit_pool_t *p, int tid) {
     }
 }
 
+static inline void exec_delta_chunk_slice(biscuit_pool_t *p, int tid) {
+    int nvh = p->dn_nv_heads;
+    int nkh = p->dn_nk_heads;
+    int kd = p->dn_k_dim;
+    int vd = p->dn_v_dim;
+    int B = p->dn_batch;
+    int group = nvh / nkh;
+    int h0 = (nvh * tid) / p->num_threads;
+    int h1 = (nvh * (tid + 1)) / p->num_threads;
+    int out_stride = nvh * vd;
+    size_t elem_b = p->dn_state_fp16 ? 2u : 4u;
+    size_t head_bytes = (size_t)kd * (size_t)vd * elem_b;
+    uint8_t *sbase = (uint8_t *)p->dn_state;
+    for (int vh = h0; vh < h1; vh++) {
+        int kh = vh / group;
+        gated_delta_chunk_head(
+            p->dn_out + (size_t)vh * (size_t)vd,
+            out_stride,
+            sbase + (size_t)vh * head_bytes,
+            p->dn_state_fp16,
+            p->dn_q + (size_t)kh * (size_t)kd,
+            p->dn_q_stride,
+            p->dn_k + (size_t)kh * (size_t)kd,
+            p->dn_k_stride,
+            p->dn_v + (size_t)vh * (size_t)vd,
+            p->dn_v_stride,
+            p->dn_decay + vh,
+            nvh,
+            p->dn_beta + vh,
+            nvh,
+            kd,
+            vd,
+            B
+        );
+    }
+}
+
 static inline void exec_slice(biscuit_pool_t *p, int tid) {
     if (p->job_kind == POOL_JOB_DELTA_STEP) {
         exec_delta_slice(p, tid);
+        return;
+    }
+    if (p->job_kind == POOL_JOB_DELTA_CHUNK) {
+        exec_delta_chunk_slice(p, tid);
         return;
     }
     if (p->job_kind == POOL_JOB_GEMM_Q4) {
@@ -2747,6 +3150,61 @@ void pool_dispatch_delta_step(
     int ep = ++p->local_epoch;
     atomic_store_explicit(&p->epoch, ep, memory_order_release);
     exec_delta_slice(p, 0);
+    for (int t = 1; t < p->num_threads; t++) {
+        while (atomic_load_explicit(&p->done[t].done_epoch, memory_order_acquire) != ep) {
+            cpu_relax();
+        }
+    }
+}
+
+void pool_dispatch_delta_chunk(
+    biscuit_pool_t *p,
+    float *dn_out,
+    void *dn_state,
+    int state_is_fp16,
+    const float *q,
+    const float *k,
+    const float *v,
+    int q_stride,
+    int k_stride,
+    int v_stride,
+    const float *decay,
+    const float *beta,
+    int nk_heads,
+    int nv_heads,
+    int k_dim,
+    int v_dim,
+    int B
+) {
+    if (B <= 0) return;
+    p->job_kind = POOL_JOB_DELTA_CHUNK;
+    p->dn_out = dn_out;
+    p->dn_state = dn_state;
+    p->dn_state_fp16 = state_is_fp16;
+    p->dn_q = q;
+    p->dn_k = k;
+    p->dn_v = v;
+    p->dn_q_stride = q_stride;
+    p->dn_k_stride = k_stride;
+    p->dn_v_stride = v_stride;
+    p->dn_decay = decay;
+    p->dn_beta = beta;
+    p->dn_nk_heads = nk_heads;
+    p->dn_nv_heads = nv_heads;
+    p->dn_k_dim = k_dim;
+    p->dn_v_dim = v_dim;
+    p->dn_batch = B;
+
+    if (p->num_threads <= 1) {
+        exec_delta_chunk_slice(p, 0);
+        return;
+    }
+    if (atomic_load_explicit(&p->state, memory_order_acquire) != POOL_ACTIVE) {
+        pool_begin_burst(p);
+    }
+    int ep = ++p->local_epoch;
+    atomic_store_explicit(&p->epoch, ep, memory_order_release);
+    exec_delta_chunk_slice(p, 0);
     for (int t = 1; t < p->num_threads; t++) {
         while (atomic_load_explicit(&p->done[t].done_epoch, memory_order_acquire) != ep) {
             cpu_relax();

@@ -198,9 +198,12 @@ static size_t layout_arena(biscuit_engine_t *e, uint8_t *base) {
             e->dn_y_b      = (float *)arena_bump(base, &off, (size_t)BISCUIT_PREFILL_BATCH * (size_t)lin_v_dim * sizeof(float));
             e->dn_a_b      = (float *)arena_bump(base, &off, (size_t)BISCUIT_PREFILL_BATCH * (size_t)lin_nvh * sizeof(float));
             e->dn_b_b      = (float *)arena_bump(base, &off, (size_t)BISCUIT_PREFILL_BATCH * (size_t)lin_nvh * sizeof(float));
-            e->dn_conv_out = (float *)arena_bump(base, &off, (size_t)conv_dim * sizeof(float));
-            e->dn_decay    = (float *)arena_bump(base, &off, (size_t)lin_nvh * sizeof(float));
-            e->dn_beta     = (float *)arena_bump(base, &off, (size_t)lin_nvh * sizeof(float));
+            e->dn_conv_out_b = (float *)arena_bump(base, &off, (size_t)BISCUIT_PREFILL_BATCH * (size_t)conv_dim * sizeof(float));
+            e->dn_decay_b    = (float *)arena_bump(base, &off, (size_t)BISCUIT_PREFILL_BATCH * (size_t)lin_nvh * sizeof(float));
+            e->dn_beta_b     = (float *)arena_bump(base, &off, (size_t)BISCUIT_PREFILL_BATCH * (size_t)lin_nvh * sizeof(float));
+            e->dn_conv_out   = e->dn_conv_out_b;
+            e->dn_decay      = e->dn_decay_b;
+            e->dn_beta       = e->dn_beta_b;
         }
     }
 
@@ -721,7 +724,7 @@ static int engine_forward_chunk(
 
             for (int t = 0; t < B; t++) {
                 vec_causal_conv1d_step(
-                    e->dn_conv_out,
+                    e->dn_conv_out_b + (size_t)t * conv_dim,
                     e->qkv_gu_b + (size_t)t * conv_dim,
                     e->dn_conv_state[l],
                     ly->conv1d,
@@ -731,14 +734,29 @@ static int engine_forward_chunk(
                 compute_dn_gates(
                     e->dn_a_b + (size_t)t * nvh,
                     e->dn_b_b + (size_t)t * nvh,
-                    ly->dt_bias, ly->A_log, e->dn_decay, e->dn_beta, nvh
+                    ly->dt_bias, ly->A_log,
+                    e->dn_decay_b + (size_t)t * nvh,
+                    e->dn_beta_b + (size_t)t * nvh,
+                    nvh
                 );
+            }
+            pool_dispatch_delta_chunk(
+                &e->pool,
+                e->dn_y_b,
+                e->dn_state[l],
+                dn_fp16,
+                e->dn_conv_out_b,
+                e->dn_conv_out_b + lin_k_dim,
+                e->dn_conv_out_b + 2u * lin_k_dim,
+                (int)conv_dim,
+                (int)conv_dim,
+                (int)conv_dim,
+                e->dn_decay_b,
+                e->dn_beta_b,
+                (int)nkh, (int)nvh, (int)kd, (int)vd, B
+            );
+            for (int t = 0; t < B; t++) {
                 float *yt = e->dn_y_b + (size_t)t * lin_v_dim;
-                pool_dispatch_delta_step(
-                    &e->pool, yt, e->dn_state[l], dn_fp16,
-                    e->dn_conv_out, e->dn_conv_out + lin_k_dim, e->dn_conv_out + 2u * lin_k_dim,
-                    e->dn_decay, e->dn_beta, (int)nkh, (int)nvh, (int)kd, (int)vd
-                );
                 vec_dn_gated_rms_norm(yt, yt, e->dn_z_b + (size_t)t * lin_v_dim, ly->dn_norm, (int)nvh, (int)vd, eps);
             }
 
@@ -1163,6 +1181,46 @@ uint32_t engine_sample_next(
         fsm_advance(&e->fsm, chosen);
     }
     return chosen;
+}
+
+int engine_sample_forced_token(
+    biscuit_engine_t *e,
+    uint32_t forced_id,
+    const biscuit_gen_cfg_t *cfg,
+    double step_ms,
+    uint64_t cyc,
+    uint64_t ins,
+    biscuit_token_event_t *out_ev
+) {
+    if (!e || forced_id >= e->model.header.vocab_size) return -1;
+
+    const char *fsm_st = (cfg && cfg->fsm_enabled) ? fsm_state_name(&e->fsm) : "OFF";
+    if (out_ev) {
+        memset(out_ev, 0, sizeof(*out_ev));
+        out_ev->token_id = forced_id;
+        tok_decode_token(&e->tok, forced_id, 0, &e->utf8_st, out_ev->text, sizeof(out_ev->text));
+        out_ev->top5[0].id = forced_id;
+        out_ev->top5[0].prob = 1.0f;
+        out_ev->top5[0].logprob = 0.0f;
+        tok_utf8_state_t tmp_st;
+        tok_utf8_reset(&tmp_st);
+        tok_decode_token(&e->tok, forced_id, 0, &tmp_st, out_ev->top5[0].text, sizeof(out_ev->top5[0].text));
+        out_ev->entropy_bits = 0.0f;
+        snprintf(out_ev->fsm_state, sizeof(out_ev->fsm_state), "%s", fsm_st);
+        out_ev->fsm_allowed = 1;
+        out_ev->decode_ms = step_ms;
+        out_ev->pmu_cycles = cyc;
+        out_ev->pmu_instrs = ins;
+        out_ev->eff_gbps = (step_ms > 0.0) ? ((double)e->model.body_bytes / (step_ms * 1e-3) / 1e9) : 0.0;
+    }
+
+    if (e->gen_hist_len < (int)e->model.header.max_seq_len) {
+        e->gen_history[e->gen_hist_len++] = forced_id;
+    }
+    if (cfg && cfg->fsm_enabled) {
+        fsm_advance(&e->fsm, forced_id);
+    }
+    return 0;
 }
 
 /* -------------------------------------------------------------------------

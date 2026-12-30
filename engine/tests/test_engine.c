@@ -3491,6 +3491,320 @@ static void test_daemon_qwen35_micro_think_cap(const char *tmp_q35_nostop) {
     printf("PASS: test_daemon_qwen35_micro_think_cap (36 think tokens -> think_capped -> answer phase OK)\n");
 }
 
+static void ref_delta_step_rowmajor(
+    float *o_h,
+    float *S_rm,
+    const float *q_h,
+    const float *k_h,
+    const float *v_h,
+    float decay,
+    float beta,
+    int kd,
+    int vd,
+    int round_fp16
+) {
+    float qss = 0.0f, kss = 0.0f;
+    for (int i = 0; i < kd; i++) { qss += q_h[i] * q_h[i]; kss += k_h[i] * k_h[i]; }
+    float qs = (1.0f / sqrtf(qss + 1e-6f)) * (1.0f / sqrtf((float)kd));
+    float ks = 1.0f / sqrtf(kss + 1e-6f);
+    float qn[256], kn[256];
+    for (int i = 0; i < kd; i++) { qn[i] = q_h[i] * qs; kn[i] = k_h[i] * ks; }
+
+    for (int j = 0; j < vd; j++) {
+        float kv = 0.0f;
+        for (int i = 0; i < kd; i++) kv += S_rm[i * vd + j] * kn[i];
+        float dlt = (v_h[j] - kv * decay) * beta;
+        float oo = 0.0f;
+        for (int i = 0; i < kd; i++) {
+            float sn = S_rm[i * vd + j] * decay + kn[i] * dlt;
+            oo += sn * qn[i];
+            if (round_fp16) sn = bsct_f16_to_f32(bsct_f32_to_f16(sn));
+            S_rm[i * vd + j] = sn;
+        }
+        o_h[j] = oo;
+    }
+}
+
+static void test_delta_chunk_and_colblock_parity(void) {
+    const struct { int nkh, nvh, kd, vd, B, nt; } cases[] = {
+        { 16, 16, 128, 128, 8, 4 },
+        {  2,  4,  32,  32, 7, 4 },
+        {  2,  4,  16,  12, 5, 2 }, /* non-multiple-of-8 tail strip check */
+        {  1,  2,  32,  32, 1, 1 },
+    };
+    uint64_t lcg = 0x51A7BEEF12345678ULL;
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ci++) {
+        int nkh = cases[ci].nkh, nvh = cases[ci].nvh;
+        int kd = cases[ci].kd, vd = cases[ci].vd;
+        int B = cases[ci].B, nt = cases[ci].nt;
+        int k_dim = nkh * kd, v_dim = nvh * vd;
+        int conv_dim = 2 * k_dim + v_dim;
+
+        float *qkv = (float *)malloc((size_t)B * conv_dim * sizeof(float));
+        float *decay = (float *)malloc((size_t)B * nvh * sizeof(float));
+        float *beta = (float *)malloc((size_t)B * nvh * sizeof(float));
+        float *out_step = (float *)calloc((size_t)B * v_dim, sizeof(float));
+        float *out_chunk = (float *)calloc((size_t)B * v_dim, sizeof(float));
+        float *out_ref = (float *)calloc((size_t)B * v_dim, sizeof(float));
+        assert(qkv && decay && beta && out_step && out_chunk && out_ref);
+
+        for (int i = 0; i < B * conv_dim; i++) {
+            lcg ^= lcg >> 12; lcg ^= lcg << 25; lcg ^= lcg >> 27;
+            float r = (float)((double)((lcg * 0x2545f4914f6cdd1dULL) >> 40) / 16777216.0) * 2.0f - 1.0f;
+            qkv[i] = r * 0.5f;
+        }
+        for (int i = 0; i < B * nvh; i++) {
+            lcg ^= lcg >> 12; lcg ^= lcg << 25; lcg ^= lcg >> 27;
+            float r1 = (float)((double)((lcg * 0x2545f4914f6cdd1dULL) >> 40) / 16777216.0);
+            lcg ^= lcg >> 12; lcg ^= lcg << 25; lcg ^= lcg >> 27;
+            float r2 = (float)((double)((lcg * 0x2545f4914f6cdd1dULL) >> 40) / 16777216.0);
+            decay[i] = 0.5f + 0.45f * r1;
+            beta[i]  = 0.1f + 0.8f * r2;
+        }
+
+        biscuit_pool_t pool;
+        assert(pool_init(&pool, nt) == 0);
+        pool_begin_burst(&pool);
+
+        for (int fp16 = 0; fp16 <= 1; fp16++) {
+            size_t head_elems = (size_t)kd * (size_t)vd;
+            size_t state_bytes = (size_t)nvh * head_elems * (fp16 ? sizeof(uint16_t) : sizeof(float));
+            void *s_step = calloc(1, state_bytes);
+            void *s_chunk = calloc(1, state_bytes);
+            float *s_rm = (float *)calloc((size_t)nvh * head_elems, sizeof(float));
+            assert(s_step && s_chunk && s_rm);
+
+            for (int t = 0; t < B; t++) {
+                const float *qt = qkv + (size_t)t * conv_dim;
+                const float *kt = qt + k_dim;
+                const float *vt = kt + k_dim;
+                pool_dispatch_delta_step(
+                    &pool, out_step + (size_t)t * v_dim, s_step, fp16,
+                    qt, kt, vt, decay + (size_t)t * nvh, beta + (size_t)t * nvh,
+                    nkh, nvh, kd, vd
+                );
+                int grp = nvh / nkh;
+                for (int vh = 0; vh < nvh; vh++) {
+                    int kh = vh / grp;
+                    ref_delta_step_rowmajor(
+                        out_ref + (size_t)t * v_dim + (size_t)vh * vd,
+                        s_rm + (size_t)vh * head_elems,
+                        qt + (size_t)kh * kd, kt + (size_t)kh * kd, vt + (size_t)vh * vd,
+                        decay[(size_t)t * nvh + vh], beta[(size_t)t * nvh + vh],
+                        kd, vd, fp16
+                    );
+                }
+            }
+
+            pool_dispatch_delta_chunk(
+                &pool, out_chunk, s_chunk, fp16,
+                qkv, qkv + k_dim, qkv + 2 * k_dim,
+                conv_dim, conv_dim, conv_dim,
+                decay, beta, nkh, nvh, kd, vd, B
+            );
+
+            float max_step_vs_chunk = 0.0f, max_chunk_vs_ref = 0.0f;
+            for (int i = 0; i < B * v_dim; i++) {
+                float d1 = fabsf(out_step[i] - out_chunk[i]);
+                float d2 = fabsf(out_chunk[i] - out_ref[i]);
+                if (d1 > max_step_vs_chunk) max_step_vs_chunk = d1;
+                if (d2 > max_chunk_vs_ref) max_chunk_vs_ref = d2;
+            }
+            assert(max_step_vs_chunk < 1e-6f);
+            assert(max_chunk_vs_ref < (fp16 ? 5e-4f : 1e-5f));
+            assert(memcmp(s_step, s_chunk, state_bytes) == 0);
+
+            free(s_step); free(s_chunk); free(s_rm);
+        }
+
+        pool_end_burst(&pool);
+        pool_destroy(&pool);
+        free(qkv); free(decay); free(beta);
+        free(out_step); free(out_chunk); free(out_ref);
+    }
+    printf("PASS: test_delta_chunk_and_colblock_parity (FP32 & FP16, nt=4, grouped heads, tail strip)\n");
+}
+
+static int assert_peek_matches_mask(const biscuit_fsm_t *fsm, uint32_t V) {
+    float *logits = (float *)malloc((size_t)V * sizeof(float));
+    assert(logits != NULL);
+    for (uint32_t i = 0; i < V; i++) logits[i] = 0.25f;
+    int allowed = fsm_apply_mask(fsm, logits);
+    uint32_t sole = 0;
+    int cnt = 0;
+    for (uint32_t i = 0; i < V; i++) {
+        if (logits[i] > -1e30f) {
+            sole = i;
+            cnt++;
+        }
+    }
+    assert(cnt == allowed);
+    uint32_t forced = 0xFFFFFFFFu;
+    int is_forced = fsm_peek_forced_token(fsm, &forced);
+    if (is_forced) {
+        assert(allowed == 1);
+        assert(forced == sole);
+        assert(logits[forced] > -1e30f);
+    } else {
+        assert(allowed != 1);
+    }
+    free(logits);
+    return is_forced;
+}
+
+static void test_fsm_peek_forced_and_sample(const char *tmp_gemma, const char *tmp_q3, const char *tmp_q35) {
+    /* 1. Qwen3.5 XML: check every step of all 7 tools + cap + FREE + DONE */
+    {
+        bsct_model_t m;
+        char err[128];
+        assert(bsct_load(&m, tmp_q35, err, sizeof(err)) == 0);
+        tokenizer_t tok;
+        assert(tok_init(&tok, &m, err, sizeof(err)) == 0);
+        biscuit_fsm_t fsm;
+        assert(fsm_init_fmt(&fsm, &tok, &m.header, FSM_FMT_QWEN3_5_XML, 0) == 0);
+        fsm_set_max_call_tokens(&fsm, 256);
+
+        assert(assert_peek_matches_mask(&fsm, m.header.vocab_size) == 0);
+        const char *xml_calls[7] = {
+            "<tool_call>\n<function=set_ring_light>\n<parameter=brightness>\n80\n</parameter>\n<parameter=pattern>\naurora\n</parameter>\n</function>\n</tool_call>",
+            "<tool_call>\n<function=get_device_telemetry>\n</function>\n</tool_call>",
+            "<tool_call>\n<function=get_weather>\n<parameter=location>\nTokyo\n</parameter>\n<parameter=units>\ncelsius\n</parameter>\n</function>\n</tool_call>",
+            "<tool_call>\n<function=calculate>\n<parameter=expression>\n6*7\n</parameter>\n</function>\n</tool_call>",
+            "<tool_call>\n<function=get_time>\n<parameter=timezone>\nAsia/Tokyo\n</parameter>\n</function>\n</tool_call>",
+            "<tool_call>\n<function=web_search>\n<parameter=query>\nMT8163 SoC\n</parameter>\n</function>\n</tool_call>",
+            "<tool_call>\n<function=translate>\n<parameter=text>\nhello\n</parameter>\n<parameter=target_lang>\nes\n</parameter>\n<parameter=source_lang>\nen\n</parameter>\n</function>\n</tool_call>"
+        };
+        int forced_hits = 0;
+        for (int c = 0; c < 7; c++) {
+            fsm_reset(&fsm);
+            uint32_t ids[256];
+            int n = tok_encode(&tok, xml_calls[c], strlen(xml_calls[c]), ids, 256);
+            assert(n > 0);
+            for (int i = 0; i < n; i++) {
+                forced_hits += assert_peek_matches_mask(&fsm, m.header.vocab_size);
+                fsm_advance(&fsm, ids[i]);
+            }
+            assert(assert_peek_matches_mask(&fsm, m.header.vocab_size) == 0);
+        }
+        assert(forced_hits > 0);
+
+        /* Verify max_call_tokens cap triggers forced </tool_call> */
+        fsm_reset(&fsm);
+        fsm_set_max_call_tokens(&fsm, 3);
+        fsm_advance(&fsm, 261);
+        fsm_advance(&fsm, (uint32_t)'\n');
+        fsm_advance(&fsm, 265);
+        fsm_advance(&fsm, 266);
+        uint32_t forced = 0;
+        assert(fsm_peek_forced_token(&fsm, &forced) == 1 && forced == 262);
+        assert(assert_peek_matches_mask(&fsm, m.header.vocab_size) == 1);
+
+        fsm_free(&fsm);
+        tok_free(&tok);
+        bsct_close(&m);
+    }
+
+    /* 2. Qwen3 JSON: check forced </tool_call> after closing braces + newline */
+    {
+        bsct_model_t m;
+        char err[128];
+        assert(bsct_load(&m, tmp_q3, err, sizeof(err)) == 0);
+        tokenizer_t tok;
+        assert(tok_init(&tok, &m, err, sizeof(err)) == 0);
+        biscuit_fsm_t fsm;
+        assert(fsm_init_fmt(&fsm, &tok, &m.header, FSM_FMT_QWEN3_JSON, 0) == 0);
+        assert(assert_peek_matches_mask(&fsm, m.header.vocab_size) == 0);
+        fsm_advance(&fsm, 261);
+        assert(assert_peek_matches_mask(&fsm, m.header.vocab_size) == 0);
+        fsm_advance(&fsm, 272); fsm_advance(&fsm, 278); fsm_advance(&fsm, 273);
+        fsm_advance(&fsm, 280); fsm_advance(&fsm, 274); fsm_advance(&fsm, 279);
+        fsm_advance(&fsm, 275); fsm_advance(&fsm, (uint32_t)'"');
+        const char *pk = "pattern";
+        for (int i = 0; pk[i]; i++) fsm_advance(&fsm, (uint32_t)pk[i]);
+        fsm_advance(&fsm, 273);
+        fsm_advance(&fsm, 285);
+        fsm_advance(&fsm, 277); /* "}}\n */
+        uint32_t forced = 0;
+        assert(fsm_peek_forced_token(&fsm, &forced) == 1 && forced == 262);
+        assert(assert_peek_matches_mask(&fsm, m.header.vocab_size) == 1);
+        fsm_free(&fsm);
+        tok_free(&tok);
+        bsct_close(&m);
+    }
+
+    /* 3. Gemma FG: check forced <end_function_call> + CALL_PREFIX */
+    {
+        bsct_model_t m;
+        char err[128];
+        assert(bsct_load(&m, tmp_gemma, err, sizeof(err)) == 0);
+        tokenizer_t tok;
+        assert(tok_init(&tok, &m, err, sizeof(err)) == 0);
+        biscuit_fsm_t fsm;
+        assert(fsm_init_fmt(&fsm, &tok, &m.header, FSM_FMT_GEMMA_FG, 0) == 0);
+        assert(assert_peek_matches_mask(&fsm, m.header.vocab_size) == 0);
+        fsm_advance(&fsm, 48);
+        assert(assert_peek_matches_mask(&fsm, m.header.vocab_size) == 0); /* "c" and "call:" both legal */
+        fsm_advance(&fsm, 110); fsm_advance(&fsm, 115); fsm_advance(&fsm, 140); fsm_advance(&fsm, 141);
+        uint32_t forced = 0;
+        assert(fsm_peek_forced_token(&fsm, &forced) == 1 && forced == 49);
+        assert(assert_peek_matches_mask(&fsm, m.header.vocab_size) == 1);
+        fsm_free(&fsm);
+        tok_free(&tok);
+        bsct_close(&m);
+    }
+
+    /* 4. engine_sample_forced_token sync vs engine_sample_next with compute_logits=0 */
+    {
+        biscuit_engine_t ea, eb;
+        char err[128];
+        assert(engine_init(&ea, tmp_q35, 2, 64, err, sizeof(err)) == 0);
+        assert(engine_init(&eb, tmp_q35, 2, 64, err, sizeof(err)) == 0);
+        biscuit_gen_cfg_t cfg = {
+            .act_mode = BSCT_ACT_Q8, .fsm_enabled = 1,
+            .temperature = 0.7f, .top_p = 0.9f, .repetition_penalty = 1.0f, .max_tokens = 32
+        };
+        uint32_t seq[6] = { 261, 265, 266, 267, 268, 269 };
+        for (int i = 0; i < 6; i++) {
+            assert(engine_forward_token(&ea, seq[i], ea.cur_pos++, 0, NULL, NULL, NULL) == 0);
+            assert(engine_forward_token(&eb, seq[i], eb.cur_pos++, 0, NULL, NULL, NULL) == 0);
+            fsm_advance(&ea.fsm, seq[i]);
+            fsm_advance(&eb.fsm, seq[i]);
+            ea.gen_history[ea.gen_hist_len++] = seq[i];
+            eb.gen_history[eb.gen_hist_len++] = seq[i];
+        }
+        /* Advance token 270 ("</function>\n"), leaving ONLY 262 (</tool_call>) legal! */
+        fsm_advance(&ea.fsm, 270);
+        fsm_advance(&eb.fsm, 270);
+        ea.gen_history[ea.gen_hist_len++] = 270;
+        eb.gen_history[eb.gen_hist_len++] = 270;
+        uint32_t forced = 0;
+        assert(fsm_peek_forced_token(&ea.fsm, &forced) == 1 && forced == 262);
+
+        double msa = 0.0, msb = 0.0;
+        uint64_t cyca = 0, insa = 0, cycb = 0, insb = 0;
+        biscuit_token_event_t eva, evb;
+        assert(engine_forward_token(&ea, 270, ea.cur_pos++, 1, &msa, &cyca, &insa) == 0);
+        uint32_t got_a = engine_sample_next(&ea, &cfg, msa, cyca, insa, &eva);
+
+        assert(engine_forward_token(&eb, 270, eb.cur_pos++, 0, &msb, &cycb, &insb) == 0);
+        assert(engine_sample_forced_token(&eb, forced, &cfg, msb, cycb, insb, &evb) == 0);
+
+        assert(got_a == forced && evb.token_id == forced);
+        assert(ea.cur_pos == eb.cur_pos);
+        assert(ea.gen_hist_len == eb.gen_hist_len);
+        assert(memcmp(ea.gen_history, eb.gen_history, (size_t)ea.gen_hist_len * sizeof(uint32_t)) == 0);
+        assert(strcmp(fsm_state_name(&ea.fsm), fsm_state_name(&eb.fsm)) == 0);
+        assert(fsm_should_stop(&ea.fsm) == fsm_should_stop(&eb.fsm));
+        assert(strcmp(eva.text, evb.text) == 0);
+        assert(strcmp(eva.fsm_state, evb.fsm_state) == 0);
+        assert(evb.fsm_allowed == 1 && evb.entropy_bits == 0.0f && evb.top5[0].prob == 1.0f);
+        assert(strcmp(eva.top5[0].text, evb.top5[0].text) == 0);
+        engine_free(&ea);
+        engine_free(&eb);
+    }
+    printf("PASS: test_fsm_peek_forced_and_sample (XML, JSON, Gemma, cap, engine_sample_forced_token)\n");
+}
+
 int main(void) {
     const char *tmp = "/tmp/biscuit-unit-test.bsct";
     const char *tmp_q3 = "/tmp/biscuit-unit-test-qwen3.bsct";
@@ -3516,6 +3830,8 @@ int main(void) {
     test_zero_key_providers();
     test_phase2b_xml_fsm_and_translate(tmp_q35);
     test_phase2c_qwen35_prefix_and_micro_think();
+    test_delta_chunk_and_colblock_parity();
+    test_fsm_peek_forced_and_sample(tmp, tmp_q3, tmp_q35);
     test_mixed_q8_and_kv2048(tmp_mix);
     test_batched_prefill_and_q8_kv_parity(tmp_q3, tmp_mix);
     test_daemon_turnstile(tmp);

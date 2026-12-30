@@ -82,6 +82,25 @@ void gated_delta_step_head(
     int k_dim,
     int v_dim
 );
+void gated_delta_chunk_head(
+    float *o_h,
+    int out_stride,
+    void *state_h,
+    int state_is_fp16,
+    const float *q_h,
+    int q_stride,
+    const float *k_h,
+    int k_stride,
+    const float *v_h,
+    int v_stride,
+    const float *decay,
+    int decay_stride,
+    const float *beta,
+    int beta_stride,
+    int k_dim,
+    int v_dim,
+    int B
+);
 void vec_attn_mqa_layer(
     float *attn_out,
     const float *q,
@@ -130,11 +149,12 @@ int biscuit_pin_cpu(int cpu);
 #define POOL_IDLE   1
 #define POOL_STOP   2
 
-#define POOL_JOB_GEMV       0
-#define POOL_JOB_ATTN_F16   1
-#define POOL_JOB_ATTN_Q8    2
-#define POOL_JOB_GEMM_Q4    3
-#define POOL_JOB_DELTA_STEP 4
+#define POOL_JOB_GEMV        0
+#define POOL_JOB_ATTN_F16    1
+#define POOL_JOB_ATTN_Q8     2
+#define POOL_JOB_GEMM_Q4     3
+#define POOL_JOB_DELTA_STEP  4
+#define POOL_JOB_DELTA_CHUNK 5
 
 struct biscuit_pool;
 typedef struct {
@@ -202,6 +222,10 @@ typedef struct biscuit_pool {
     int          dn_nv_heads;
     int          dn_k_dim;
     int          dn_v_dim;
+    int          dn_q_stride;
+    int          dn_k_stride;
+    int          dn_v_stride;
+    int          dn_batch;
 } biscuit_pool_t;
 
 int  pool_init(biscuit_pool_t *p, int num_threads);
@@ -272,6 +296,25 @@ void pool_dispatch_delta_step(
     int nv_heads,
     int k_dim,
     int v_dim
+);
+void pool_dispatch_delta_chunk(
+    biscuit_pool_t *p,
+    float *dn_out,
+    void *dn_state,
+    int state_is_fp16,
+    const float *q,
+    const float *k,
+    const float *v,
+    int q_stride,
+    int k_stride,
+    int v_stride,
+    const float *decay,
+    const float *beta,
+    int nk_heads,
+    int nv_heads,
+    int k_dim,
+    int v_dim,
+    int B
 );
 
 #endif /* BISCUIT_KERNELS_H */

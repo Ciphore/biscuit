@@ -76,6 +76,9 @@ typedef struct {
     float        *dn_conv_out;
     float        *dn_decay;
     float        *dn_beta;
+    float        *dn_conv_out_b;
+    float        *dn_decay_b;
+    float        *dn_beta_b;
     float        *q_tmp;
     float        *attn_gate_b;
 
@@ -145,7 +148,8 @@ int  engine_pin_prefix(biscuit_engine_t *e, const uint32_t *tokens, int n);
 /* Restore KV cache to the pinned prefix snapshot (<0.8 ms memcpy). */
 void engine_reset_to_prefix(biscuit_engine_t *e);
 
-/* Run one token forward pass at sequence position `pos`. */
+/* Run one token forward pass at sequence position `pos`.
+ * Passing compute_logits == 0 skips the final RMSNorm and lm_head matvec completely. */
 int  engine_forward_token(
     biscuit_engine_t *e,
     uint32_t token_id,
@@ -170,6 +174,19 @@ uint32_t engine_sample_next(
     uint64_t pmu_cycles,
     uint64_t pmu_instrs,
     biscuit_token_event_t *ev_out
+);
+
+/* Emit a deterministic FSM-forced token (computed with lm_head skipped) while keeping
+ * telemetry event, UTF-8 decoder, generation history, and FSM state in exact sync.
+ * Returns 0 on success, -1 on invalid arguments. */
+int engine_sample_forced_token(
+    biscuit_engine_t *e,
+    uint32_t forced_id,
+    const biscuit_gen_cfg_t *cfg,
+    double step_ms,
+    uint64_t cyc,
+    uint64_t ins,
+    biscuit_token_event_t *out_ev
 );
 
 #define AUTO_RAG_ENTROPY_THRESHOLD 2.2f

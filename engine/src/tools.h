@@ -107,7 +107,8 @@ typedef enum {
     WD_KIND_FOUNDER,
     WD_KIND_POPULATION,
     WD_KIND_DOB,
-    WD_KIND_CAPITAL
+    WD_KIND_CAPITAL,
+    WD_KIND_OFFICEHOLDER
 } wd_query_kind_t;
 
 int tool_parse_iso_date(const char *s, int *out_y, int *out_m, int *out_d);
@@ -140,8 +141,107 @@ int tool_parse_wikidata_claims_qids(
     int *out_count
 );
 int tool_parse_wikidata_label(const char *json, const char *qid, char *out_label, size_t label_cap);
+int tool_parse_wikidata_active_officeholder(const char *json, const char *prop, char *out_qid, size_t qid_cap);
 int tool_parse_wikidata_dob(const char *json, char *out_iso_dob, size_t out_cap);
 int tool_parse_wikidata_population(const char *json, int64_t *out_pop, int *out_year);
+
+/* Phase A zero-key live capabilities & deterministic grounding helpers. */
+int tool_has_hardware_ring_intent(const char *query);
+int tool_match_stock_query(const char *query, char out_sym[16], char out_name[32]);
+int tool_parse_yahoo_chart(
+    const char *json,
+    const char *fallback_sym,
+    const char *fallback_name,
+    const char *today,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap
+);
+int tool_classify_news_query(const char *query);
+int tool_parse_rss_headlines(
+    const char *xml,
+    int max_items,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap
+);
+int tool_match_weather_query(const char *query, char *out_location, size_t loc_cap, int *out_want_aqi);
+int tool_parse_open_meteo_aqi(
+    const char *json,
+    const char *location,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap
+);
+int tool_parse_open_meteo_forecast_summary(
+    const char *json,
+    const char *location,
+    int use_c,
+    const char *query,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap
+);
+int tool_try_calendar_query(
+    const char *query,
+    int today_y,
+    int today_m,
+    int today_d,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap
+);
+int tool_match_holiday_query(
+    const char *query,
+    int today_y,
+    int today_m,
+    int today_d,
+    char *out_name,
+    size_t name_cap,
+    int *out_year,
+    char out_cc[4]
+);
+int tool_parse_nager_holidays(
+    const char *json,
+    const char *holiday_query,
+    int year,
+    const char *cc,
+    int today_y,
+    int today_m,
+    int today_d,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap
+);
+int tool_try_bill_split(
+    const char *query,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap
+);
+int tool_try_dev_util(
+    const char *query,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap
+);
+int tool_match_officeholder_query(
+    const char *query,
+    char *out_country,
+    size_t country_cap,
+    char *out_qid,
+    size_t qid_cap,
+    const char **out_prop,
+    const char **out_role
+);
 
 /* Zero-key live knowledge & utility router helpers (exported for unit tests). */
 int tool_try_unit_convert(const char *query, char *out_title, size_t title_cap, char *out_snippet, size_t snip_cap);
