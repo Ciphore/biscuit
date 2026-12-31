@@ -1,0 +1,77 @@
+# Project Biscuit — Blood v4.4 Pure-Blood Pooled TLS 1.3 Egress Fetch Gateway Verification
+Date: 2026-12-30 (UTC 2026-12-31)
+Hardware: Amazon Echo Dot 2nd Gen (RS03QR), MT8163 4x Cortex-A53 @ 1.5 GHz (1.375 V), 468 MiB usable RAM, 5 GHz Wi-Fi
+Kernel: Linux 7.0.0-rc6 #246-postmarketOS-biscuit-octune1 aarch64
+
+## Motivation
+Previously, `biscuit-llm-arm64` (~322-345 MiB RSS mmap'd LLM process) called `fork()` + `execv()` on a 9.8 MiB (10,258,200 B) static `/data/local/ai/curl` binary across 41 HTTPS call sites plus streaming YouTube search, parsing `/data/local/ai/cacert.pem` (185 KiB) from scratch per call with zero DNS caching and zero TLS/TCP keep-alive reuse. Open-Meteo (geocoding, forecast, AQI) was also forced onto plaintext HTTP port 80.
+
+Meanwhile, `blood-biscuit` already ran on the same device with pure-Blood TLS 1.3 (`vendor/tls`, hardware ARMv8 AES/PMULL), `http.Client.Reactor` keep-alive pooling, `http.HostLookup.Cached` DNS caching, `http.Client.Decompress` streaming decompression, and fail-closed RFC 6890 SSRF blocking. Live TLS 1.3 probing confirmed 28/28 (100%) of upstream API hosts (25 existing HTTPS hosts + 3 Open-Meteo hosts) support TLS 1.3.
+
+## Deployed Artifacts & ISA Verification
+- `blood-biscuit/dist/biscuit-blood-arm64`: Full-LTO + 0-stale PGO (`scratch/pgo/blood-v44.profdata`), `3.3 MiB` static stripped musl ELF, MD5 `18a0e94e2b4fae3aafb144a128df406c`
+  - `0` ARMv8.2 LSE instructions
+  - `2,306` ARMv8 crypto instructions (`aese`/`aesmc`/`pmull`)
+  - `0 stale fn(s)` PGO warning
+- `engine/build/biscuit-llm-arm64`: `-O3 -flto` C11 ARMv8.0-A NEON, `956 KiB` static stripped musl ELF, MD5 `56c58c01a636837ae06e13d79b8e1984`
+  - `0` LSE, `0` DOT/I8MM, `0` FP16 ALU instructions
+- `/data/local/ai/curl`: disabled/removed (`which curl: NONE`)
+- Deployed binary footprint: `13.25 MiB` (2.5 MiB Blood + 0.95 MiB LLM + 9.8 MiB curl) -> `4.26 MiB` (3.3 MiB Blood + 0.96 MiB LLM + 0 B curl) = `-9.0 MiB` (`-68%`).
+
+## Live Echo Dot A/B Egress Benchmark (9 Real Upstream HTTPS Calls, ZERO curl in AFTER)
+Hosts: `www.wikidata.org` (3-step chain), `api.open-meteo.com` (2 calls, upgraded from HTTP:80 to HTTPS), `api.coinbase.com` (2 calls), `en.wikipedia.org`, `hn.algolia.com`.
+
+BEFORE (`fork()`+`execv()` 9.8 MiB static `curl --cacert /data/local/ai/cacert.pem`):
+- wikidata-1:   340 ms wall (296 ms curl, 105 ms TLS)
+- wikidata-2:   390 ms wall (349 ms curl,  80 ms TLS)
+- wikidata-3:   260 ms wall (224 ms curl,  92 ms TLS)
+- open-meteo-1: 220 ms wall (181 ms curl, 142 ms TLS)
+- open-meteo-2: 210 ms wall (173 ms curl, 135 ms TLS)
+- coinbase-1:   160 ms wall (125 ms curl,  94 ms TLS)
+- coinbase-2:   130 ms wall ( 98 ms curl,  68 ms TLS)
+- wikipedia:    170 ms wall (127 ms curl, 101 ms TLS)
+- hn-algolia:   380 ms wall (339 ms curl, 150 ms TLS)
+- TOTAL (9 calls): 2,280 ms wall (9 process forks, 9 CA parses, 9 cold TLS handshakes)
+
+AFTER (Pure-Blood loopback TLS 1.3 gateway `127.0.0.1:8083`, `which curl: NONE`):
+Pass 1 (cold + within-batch keep-alive reuse):
+- wikidata-1:   267 ms (reused=0)
+- wikidata-2:   263 ms (reused=1)
+- wikidata-3:   195 ms (reused=1)
+- open-meteo-1: 164 ms (reused=0)
+- open-meteo-2:  33 ms (reused=1, 6.4x faster)
+- coinbase-1:   122 ms (reused=0)
+- coinbase-2:    24 ms (reused=1, 5.4x faster)
+- wikipedia:    122 ms (reused=0)
+- hn-algolia:   337 ms (reused=0)
+- TOTAL Pass 1: 1,840 ms wall (5 dials, 4 reuses, 0 errors)
+
+Pass 2 (warm keep-alive pool):
+- wikidata-1:   199 ms (reused=1)
+- wikidata-2:   203 ms (reused=1)
+- wikidata-3:   174 ms (reused=1)
+- open-meteo-1:  35 ms (reused=1)
+- open-meteo-2:  32 ms (reused=1, 6.6x faster)
+- coinbase-1:    23 ms (reused=1)
+- coinbase-2:    66 ms (reused=1)
+- wikipedia:     20 ms (reused=1, 8.5x faster)
+- hn-algolia:   193 ms (reused=1)
+- TOTAL Pass 2: 1,170 ms wall (9/9 reused, 0 errors, 1.95x faster overall)
+
+Memory impact on `biscuit-blood-arm64` after loading full 185 KiB CA TrustStore + 5 pooled TLS 1.3 connections:
+- RssAnon: 2,296 KiB -> 2,484 KiB (+188 KiB)
+
+## Live End-to-End `/ai` Verification (Zero `curl` Binary on Echo Dot)
+- Weather (`What is the weather in Seattle?`): Open-Meteo HTTPS geocoding + forecast via Blood TLS 1.3 -> `Seattle: drizzle, 42.6°F, 8% precip chance, 79% humidity, wind 7.6 mph.`
+- Crypto (`What is the current price of Bitcoin?`): Coinbase HTTPS via Blood TLS 1.3 -> `fp_ms=77.3` (overlapped behind 884 ms prefill), `ticker` widget.
+- Web search (`Search the web for latest Linux kernel news`): Bing News RSS HTTPS via Blood TLS 1.3 -> `fp_ms=411.7` (overlapped behind 826 ms prefill), `sources` widget.
+- Streaming YouTube (`Send me a link to YouTube videos that show how to tie a tie`): `/internal/fetch-stream` gzip decompression + early cutoff after 3 `videoRenderer`s via Blood TLS 1.3 -> `fp_ms=593.8` (pooled connection reuse `reuses: 14`, overlapped behind 1,090 ms prefill), `youtube` widget.
+- Gateway totals across all 24 live requests: `requests=24, errors=0, dials=10, reuses=14`.
+
+## Public Cloudflare Tunnel Regression Check (Blood v4.4 Full-LTO + 0-Stale PGO)
+- `GET /healthz` @ 1,536 concurrency (10s): `6,262.87 req/s` (`64,252` OK)
+- `mixed` @ 1,000 req/s open-loop (10s): `10,000 / 10,000 OK` (`0` errors, p50 `103 ms`, p99 `365 ms`)
+
+## Unit & Integration Tests
+- Blood (`blood test`): 159/159 PASS (including loopback-only bind enforcement, SSRF/header validation, buffered GET/POST, truncation, 504/502/400 mapping, streaming early disconnect with `open_body_count() == 0`, and 6 Prometheus `biscuit_fetch_*` metrics)
+- C engine (`make -C engine test`): `test_engine`, `test_tools` (including `test_blood_fetch_gateway_client`), `test_tools_rich`, and `test_parity.py` all PASS with `0` warnings under `-Wall -Wextra -Werror`.

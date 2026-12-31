@@ -210,7 +210,7 @@ pub fn handle_metrics_request(site: SharedSite, req: HttpRequest) -> HttpRespons
         return resp_json_str(status, "{\"status\":${st_num},\"readyConnections\":${ha}}", [])
     }
     if req.path == "/metrics" {
-        let (ha, total_req, req_err, rss_kb, hpack_fast, hpack_fb, sse_active, sse_pushed, ai_conn) = std.sync.Shared.with(site.atomics, { a =>
+        let (ha, total_req, req_err, rss_kb, hpack_fast, hpack_fb, sse_active, sse_pushed, ai_conn, f_reqs, f_errs, f_bytes, f_dials, f_reuses, f_idle) = std.sync.Shared.with(site.atomics, { a =>
             (
                 std.sync.Atomic.load(a.ha_connections, std.sync.Ordering.Relaxed),
                 std.sync.Atomic.load(a.tunnel_requests_total, std.sync.Ordering.Relaxed),
@@ -221,6 +221,12 @@ pub fn handle_metrics_request(site: SharedSite, req: HttpRequest) -> HttpRespons
                 std.sync.Atomic.load(a.sse_active_streams, std.sync.Ordering.Relaxed),
                 std.sync.Atomic.load(a.sse_events_pushed, std.sync.Ordering.Relaxed),
                 std.sync.Atomic.load(a.ai_stream_connected, std.sync.Ordering.Relaxed),
+                std.sync.Atomic.load(a.fetch_requests_total, std.sync.Ordering.Relaxed),
+                std.sync.Atomic.load(a.fetch_errors_total, std.sync.Ordering.Relaxed),
+                std.sync.Atomic.load(a.fetch_bytes_rx, std.sync.Ordering.Relaxed),
+                std.sync.Atomic.load(a.fetch_pool_dials, std.sync.Ordering.Relaxed),
+                std.sync.Atomic.load(a.fetch_pool_reuses, std.sync.Ordering.Relaxed),
+                std.sync.Atomic.load(a.fetch_pool_idle, std.sync.Ordering.Relaxed),
             )
         })
         let (ipc, lux) = std.sync.Shared.with(site.snap, { m =>
@@ -243,6 +249,18 @@ pub fn handle_metrics_request(site: SharedSite, req: HttpRequest) -> HttpRespons
         txt.push("biscuit_sse_events_pushed_total ${sse_pushed}\n")
         txt.push("# TYPE biscuit_ai_stream_connected gauge\n")
         txt.push("biscuit_ai_stream_connected ${ai_conn}\n")
+        txt.push("# TYPE biscuit_fetch_requests_total counter\n")
+        txt.push("biscuit_fetch_requests_total ${f_reqs}\n")
+        txt.push("# TYPE biscuit_fetch_errors_total counter\n")
+        txt.push("biscuit_fetch_errors_total ${f_errs}\n")
+        txt.push("# TYPE biscuit_fetch_bytes_rx_total counter\n")
+        txt.push("biscuit_fetch_bytes_rx_total ${f_bytes}\n")
+        txt.push("# TYPE biscuit_fetch_pool_dials_total counter\n")
+        txt.push("biscuit_fetch_pool_dials_total ${f_dials}\n")
+        txt.push("# TYPE biscuit_fetch_pool_reuses_total counter\n")
+        txt.push("biscuit_fetch_pool_reuses_total ${f_reuses}\n")
+        txt.push("# TYPE biscuit_fetch_pool_idle_connections gauge\n")
+        txt.push("biscuit_fetch_pool_idle_connections ${f_idle}\n")
         txt.push("# TYPE process_resident_memory_bytes gauge\n")
         txt.push("process_resident_memory_bytes ${rss_bytes}\n")
         txt.push("# TYPE biscuit_pmu_ipc gauge\n")

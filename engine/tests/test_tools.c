@@ -8,11 +8,18 @@
 #include "tools.h"
 #include "flash_index.h"
 
+#include <arpa/inet.h>
 #include <assert.h>
+#include <errno.h>
 #include <math.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 /* Stub for engine_read_thermals (normally in model.c) so test_tools links standalone. */
@@ -1308,6 +1315,403 @@ static void test_general_web_search_parsers_and_routing(void) {
     printf("PASS: test_general_web_search_parsers_and_routing\n");
 }
 
+typedef struct {
+    int            listen_fd;
+    int            port;
+    volatile int   stop;
+    int            fetch_get_hits;
+    int            fetch_post_hits;
+    int            fetch_502_hits;
+    int            stream_hits;
+    int            stream_early_closed;
+    int            saw_serper_hdr;
+    int            saw_serper_body;
+    int            saw_yt_ua;
+    int            saw_yt_lang;
+    int            saw_yt_maxbytes;
+    int            saw_https_geocode;
+    int            saw_https_forecast;
+    size_t         hn_max_bytes;
+    pthread_mutex_t mu;
+} mock_blood_gw_t;
+
+static int gw_send_all(int fd, const char *buf, size_t len) {
+    int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags |= MSG_NOSIGNAL;
+#endif
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = send(fd, buf + sent, len - sent, flags);
+        if (n <= 0) return -1;
+        sent += (size_t)n;
+    }
+    return 0;
+}
+
+static void *mock_blood_gw_thread(void *arg) {
+    mock_blood_gw_t *gw = (mock_blood_gw_t *)arg;
+    while (!gw->stop) {
+        int cfd = accept(gw->listen_fd, NULL, NULL);
+        if (cfd < 0) {
+            if (gw->stop) break;
+            if (errno == EINTR) continue;
+            break;
+        }
+#ifdef SO_NOSIGPIPE
+        int one = 1;
+        setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+        struct timeval tv = { 2, 0 };
+        setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+        char req[16384];
+        size_t rcv = 0;
+        char *hdr_end = NULL;
+        while (rcv + 1 < sizeof(req)) {
+            ssize_t n = recv(cfd, req + rcv, sizeof(req) - 1 - rcv, 0);
+            if (n <= 0) break;
+            rcv += (size_t)n;
+            req[rcv] = '\0';
+            hdr_end = strstr(req, "\r\n\r\n");
+            if (hdr_end) break;
+        }
+        if (!hdr_end) {
+            close(cfd);
+            continue;
+        }
+        size_t hdr_len = (size_t)(hdr_end - req) + 4u;
+        size_t cl = 0;
+        const char *clp = strstr(req, "\r\nContent-Length:");
+        if (clp && clp < hdr_end) {
+            cl = (size_t)strtoull(clp + 17, NULL, 10);
+        }
+        while (rcv - hdr_len < cl && rcv + 1 < sizeof(req)) {
+            ssize_t n = recv(cfd, req + rcv, sizeof(req) - 1 - rcv, 0);
+            if (n <= 0) break;
+            rcv += (size_t)n;
+            req[rcv] = '\0';
+        }
+        const char *body = req + hdr_len;
+
+        if (strncmp(req, "POST /internal/fetch-stream HTTP/1.1\r\n", 38) == 0) {
+            int ok_ua = (strstr(req, "Chrome/131.0.0.0") != NULL);
+            int ok_lang = (strstr(req, "X-Fetch-Header-1: Accept-Language: en-US,en;q=0.9\r\n") != NULL);
+            int ok_max = (strstr(req, "X-Fetch-Max-Bytes: 3145728\r\n") != NULL);
+            const char *hdr =
+                "HTTP/1.1 200 OK\r\n"
+                "X-Upstream-Status: 200\r\n"
+                "Connection: close\r\n\r\n";
+            const char *yt_c1 =
+                "<html><script>var ytInitialData={\"contents\":[";
+            const char *yt_c2 =
+                "{\"videoRenderer\":{\"videoId\":\"HXJx8j7JpKY\","
+                "\"title\":{\"runs\":[{\"text\":\"Windsor Tie\"}]},"
+                "\"ownerText\":{\"runs\":[{\"text\":\"defragmenteur\"}]},"
+                "\"lengthText\":{\"simpleText\":\"3:01\"}}},"
+                "{\"videoRenderer\":{\"videoId\":\"thGMPoX29Vs\","
+                "\"title\":{\"runs\":[{\"text\":\"Easy Windsor\"}]},"
+                "\"ownerText\":{\"runs\":[{\"text\":\"defragmenteur\"}]},"
+                "\"lengthText\":{\"simpleText\":\"2:22\"}}},";
+            const char *yt_c3 =
+                "{\"videoRenderer\":{\"videoId\":\"9BMhFmNzw-o\","
+                "\"title\":{\"runs\":[{\"text\":\"Quick Tie\"}]},"
+                "\"ownerText\":{\"runs\":[{\"text\":\"Math Meeting\"}]},"
+                "\"lengthText\":{\"simpleText\":\"1:50\"}}}]};</script>";
+            pthread_mutex_lock(&gw->mu);
+            gw->stream_hits++;
+            gw->saw_yt_ua = ok_ua;
+            gw->saw_yt_lang = ok_lang;
+            gw->saw_yt_maxbytes = ok_max;
+            pthread_mutex_unlock(&gw->mu);
+
+            gw_send_all(cfd, hdr, strlen(hdr));
+            gw_send_all(cfd, yt_c1, strlen(yt_c1));
+            usleep(10000);
+            gw_send_all(cfd, yt_c2, strlen(yt_c2));
+            usleep(10000);
+            gw_send_all(cfd, yt_c3, strlen(yt_c3));
+            /* Wait briefly then attempt trailing writes to verify early client close. */
+            int closed_early = 0;
+            char pad[1024];
+            memset(pad, 'Z', sizeof(pad));
+            for (int k = 0; k < 20; k++) {
+                usleep(10000);
+                if (gw_send_all(cfd, pad, sizeof(pad)) != 0) {
+                    closed_early = 1;
+                    break;
+                }
+            }
+            pthread_mutex_lock(&gw->mu);
+            gw->stream_early_closed = closed_early;
+            pthread_mutex_unlock(&gw->mu);
+            close(cfd);
+            continue;
+        }
+
+        if (strncmp(req, "POST /internal/fetch HTTP/1.1\r\n", 31) == 0) {
+            if (strstr(req, "X-Fetch-URL: https://geocoding-api.open-meteo.com/v1/search?") != NULL &&
+                strstr(req, "X-Fetch-Method: GET\r\n") != NULL &&
+                strstr(req, "X-Fetch-User-Agent: ProjectBiscuit/2.1") != NULL) {
+                const char *json =
+                    "{\"results\":[{\"name\":\"Seattle\",\"latitude\":47.6062,\"longitude\":-122.3321,\"country\":\"United States\"}]}";
+                char resp[512];
+                int n = snprintf(resp, sizeof(resp),
+                                 "HTTP/1.1 200 OK\r\nX-Upstream-Status: 200\r\n"
+                                 "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                                 strlen(json), json);
+                gw_send_all(cfd, resp, (size_t)n);
+                pthread_mutex_lock(&gw->mu);
+                gw->fetch_get_hits++;
+                gw->saw_https_geocode = 1;
+                pthread_mutex_unlock(&gw->mu);
+            } else if (strstr(req, "X-Fetch-URL: https://air-quality-api.open-meteo.com/v1/air-quality?") != NULL &&
+                       strstr(req, "X-Fetch-Method: GET\r\n") != NULL) {
+                const char *json =
+                    "{\"current\":{\"us_aqi\":28,\"pm2_5\":6.2,\"pm10\":11.4}}";
+                char resp[512];
+                int n = snprintf(resp, sizeof(resp),
+                                 "HTTP/1.1 200 OK\r\nX-Upstream-Status: 200\r\n"
+                                 "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                                 strlen(json), json);
+                gw_send_all(cfd, resp, (size_t)n);
+                pthread_mutex_lock(&gw->mu);
+                gw->fetch_get_hits++;
+                pthread_mutex_unlock(&gw->mu);
+            } else if (strstr(req, "X-Fetch-URL: https://api.open-meteo.com/v1/forecast?") != NULL &&
+                       strstr(req, "X-Fetch-Method: GET\r\n") != NULL) {
+                const char *json =
+                    "{\"current\":{\"temperature_2m\":15.0,\"relative_humidity_2m\":60,"
+                    "\"precipitation_probability\":20,\"weather_code\":2,\"wind_speed_10m\":10.0},"
+                    "\"daily\":{\"time\":[\"2026-12-31\",\"2027-01-01\"],\"temperature_2m_max\":[17.0,12.0],"
+                    "\"temperature_2m_min\":[9.0,5.0],\"precipitation_probability_max\":[30,45],"
+                    "\"uv_index_max\":[3.0,2.0],\"sunrise\":[\"2026-12-31T07:57\",\"2027-01-01T07:57\"],"
+                    "\"sunset\":[\"2026-12-31T16:28\",\"2027-01-01T16:29\"]}}";
+                char resp[1024];
+                int n = snprintf(resp, sizeof(resp),
+                                 "HTTP/1.1 200 OK\r\nX-Upstream-Status: 200\r\n"
+                                 "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                                 strlen(json), json);
+                gw_send_all(cfd, resp, (size_t)n);
+                pthread_mutex_lock(&gw->mu);
+                gw->fetch_get_hits++;
+                gw->saw_https_forecast = 1;
+                pthread_mutex_unlock(&gw->mu);
+            } else if (strstr(req, "X-Fetch-URL: https://hn.algolia.com/api/v1/search?tags=front_page") != NULL &&
+                       strstr(req, "X-Fetch-Method: GET\r\n") != NULL) {
+                size_t mb = 0;
+                const char *mbp = strstr(req, "X-Fetch-Max-Bytes:");
+                if (mbp) mb = (size_t)strtoull(mbp + 18, NULL, 10);
+                const char *json =
+                    "{\"hits\":[{\"title\":\"Blood Fetch Clamp Test\",\"points\":101,\"objectID\":\"1\"}]}";
+                char resp[512];
+                int n = snprintf(resp, sizeof(resp),
+                                 "HTTP/1.1 200 OK\r\nX-Upstream-Status: 200\r\n"
+                                 "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                                 strlen(json), json);
+                gw_send_all(cfd, resp, (size_t)n);
+                pthread_mutex_lock(&gw->mu);
+                gw->fetch_get_hits++;
+                gw->hn_max_bytes = mb;
+                pthread_mutex_unlock(&gw->mu);
+            } else if (strstr(req, "X-Fetch-URL: https://google.serper.dev/search\r\n") != NULL &&
+                       strstr(req, "X-Fetch-Method: POST\r\n") != NULL) {
+                int ok_h = (strstr(req, "X-Fetch-Header-1: X-API-KEY: test-serper-key\r\n") != NULL &&
+                            strstr(req, "X-Fetch-Header-2: Content-Type: application/json\r\n") != NULL);
+                int ok_b = (cl > 0 && strstr(body, "\"q\":\"blood gateway test\"") != NULL);
+                const char *json =
+                    "{\"organic\":[{\"title\":\"Blood Gateway Result\","
+                    "\"link\":\"https://example.com/blood\","
+                    "\"snippet\":\"Pooled TLS 1.3 egress verified.\"}]}";
+                char resp[512];
+                int n = snprintf(resp, sizeof(resp),
+                                 "HTTP/1.1 200 OK\r\nX-Upstream-Status: 200\r\n"
+                                 "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                                 strlen(json), json);
+                gw_send_all(cfd, resp, (size_t)n);
+                pthread_mutex_lock(&gw->mu);
+                gw->fetch_post_hits++;
+                gw->saw_serper_hdr = ok_h;
+                gw->saw_serper_body = ok_b;
+                pthread_mutex_unlock(&gw->mu);
+            } else {
+                const char *resp =
+                    "HTTP/1.1 502 Bad Gateway\r\n"
+                    "X-Fetch-Error: blocked_by_mock\r\n"
+                    "Content-Length: 0\r\n"
+                    "Connection: close\r\n\r\n";
+                gw_send_all(cfd, resp, strlen(resp));
+                pthread_mutex_lock(&gw->mu);
+                gw->fetch_502_hits++;
+                pthread_mutex_unlock(&gw->mu);
+            }
+            close(cfd);
+            continue;
+        }
+        close(cfd);
+    }
+    return NULL;
+}
+
+static void test_blood_fetch_gateway_client(void) {
+    /* 1. Verify configuration precedence rules. */
+    const char *prev_fa = getenv("BISCUIT_FETCH_ADDR");
+    const char *prev_cb = getenv("BISCUIT_CURL_BIN");
+    const char *prev_serper = getenv("SERPER_API_KEY");
+    char saved_fa[128] = "", saved_cb[256] = "", saved_serper[128] = "";
+    int had_fa = (prev_fa != NULL), had_cb = (prev_cb != NULL), had_serper = (prev_serper != NULL);
+    if (had_fa) snprintf(saved_fa, sizeof(saved_fa), "%s", prev_fa);
+    if (had_cb) snprintf(saved_cb, sizeof(saved_cb), "%s", prev_cb);
+    if (had_serper) snprintf(saved_serper, sizeof(saved_serper), "%s", prev_serper);
+
+    tool_set_fetch_addr(NULL);
+    unsetenv("BISCUIT_FETCH_ADDR");
+    unsetenv("BISCUIT_CURL_BIN");
+    assert(tool_get_fetch_addr() != NULL && strcmp(tool_get_fetch_addr(), "127.0.0.1:8083") == 0);
+
+    /* Test compatibility: BISCUIT_CURL_BIN set without explicit fetch_addr skips Blood fetch. */
+    setenv("BISCUIT_CURL_BIN", "/tmp/mock-curl", 1);
+    assert(tool_get_fetch_addr() == NULL);
+
+    /* Explicit BISCUIT_FETCH_ADDR overrides BISCUIT_CURL_BIN guard. */
+    setenv("BISCUIT_FETCH_ADDR", "127.0.0.1:9999", 1);
+    assert(tool_get_fetch_addr() != NULL && strcmp(tool_get_fetch_addr(), "127.0.0.1:9999") == 0);
+    setenv("BISCUIT_FETCH_ADDR", "off", 1);
+    assert(tool_get_fetch_addr() == NULL);
+    setenv("BISCUIT_FETCH_ADDR", "0", 1);
+    assert(tool_get_fetch_addr() == NULL);
+    setenv("BISCUIT_FETCH_ADDR", "", 1);
+    assert(tool_get_fetch_addr() == NULL);
+
+    /* Explicit tool_set_fetch_addr overrides BISCUIT_FETCH_ADDR. */
+    setenv("BISCUIT_FETCH_ADDR", "off", 1);
+    tool_set_fetch_addr("127.0.0.1:8090");
+    assert(tool_get_fetch_addr() != NULL && strcmp(tool_get_fetch_addr(), "127.0.0.1:8090") == 0);
+    tool_set_fetch_addr("off");
+    assert(tool_get_fetch_addr() == NULL);
+    tool_set_fetch_addr(NULL);
+    unsetenv("BISCUIT_FETCH_ADDR");
+
+    /* 2. Start in-process loopback mock Blood fetch gateway. */
+    mock_blood_gw_t gw;
+    memset(&gw, 0, sizeof(gw));
+    pthread_mutex_init(&gw.mu, NULL);
+    gw.listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+    assert(gw.listen_fd >= 0);
+    int reuse = 1;
+    setsockopt(gw.listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sin.sin_port = 0;
+    assert(bind(gw.listen_fd, (struct sockaddr *)&sin, sizeof(sin)) == 0);
+    socklen_t sl = sizeof(sin);
+    assert(getsockname(gw.listen_fd, (struct sockaddr *)&sin, &sl) == 0);
+    gw.port = ntohs(sin.sin_port);
+    assert(listen(gw.listen_fd, 8) == 0);
+
+    pthread_t th;
+    assert(pthread_create(&th, NULL, mock_blood_gw_thread, &gw) == 0);
+
+    char addr[64];
+    snprintf(addr, sizeof(addr), "127.0.0.1:%d", gw.port);
+    tool_set_fetch_addr(addr);
+    setenv("BISCUIT_CURL_BIN", "/nonexistent/biscuit-no-curl", 1);
+
+    /* 2a. Open-Meteo HTTPS GETs (geocode + forecast + AQI + get_weather tool) via Blood gateway! */
+    BiscuitFastPathResult *res = (BiscuitFastPathResult *)calloc(1, sizeof(*res));
+    assert(res != NULL);
+    assert(tool_try_fast_path_ex("weather in Seattle tomorrow", res) == 1);
+    assert(strcmp(res->source, "open-meteo") == 0);
+    assert(strstr(res->title, "Seattle") != NULL);
+    assert(strstr(res->snippet, "2027-01-01") != NULL);
+    assert(gw.saw_https_geocode == 1 && gw.saw_https_forecast == 1);
+    assert(gw.fetch_get_hits == 2);
+
+    memset(res, 0, sizeof(*res));
+    assert(tool_try_fast_path_ex("air quality in Seattle", res) == 1);
+    assert(strcmp(res->source, "open-meteo-aqi") == 0);
+    assert(strstr(res->snippet, "28") != NULL);
+    assert(gw.fetch_get_hits == 4);
+
+    parsed_tool_call_t wcall;
+    assert(tool_parse_call("<start_function_call>call:get_weather{location:<escape>Seattle<escape>}<end_function_call>", &wcall) == 0);
+    char fg_out[1024], json_out[1024];
+    assert(tool_execute(&wcall, "127.0.0.1:8081", fg_out, sizeof(fg_out), json_out, sizeof(json_out)) == 0);
+    assert(strstr(json_out, "Seattle") != NULL);
+    assert(gw.fetch_get_hits == 6);
+
+    /* Verify X-Fetch-Max-Bytes is clamped to out_body_cap - 1 (16383, not 32768) for HN fast path! */
+    memset(res, 0, sizeof(*res));
+    assert(tool_try_fast_path_ex("top hacker news headlines", res) == 1);
+    assert(strcmp(res->source, "hackernews") == 0);
+    assert(gw.hn_max_bytes == 16383u);
+
+    /* 2b. POST with body & custom headers via Serper API path! */
+    setenv("SERPER_API_KEY", "test-serper-key", 1);
+    char src[32], title[160], snip[512], widget[BISCUIT_WIDGET_JSON_MAX], err[160];
+    assert(tool_web_search_ex("blood gateway test", 2000, 1,
+                              src, sizeof(src), title, sizeof(title),
+                              snip, sizeof(snip), widget, sizeof(widget),
+                              err, sizeof(err)) == 0);
+    assert(strcmp(src, "serper") == 0);
+    assert(strstr(snip, "Pooled TLS 1.3 egress verified") != NULL);
+    assert(gw.fetch_post_hits == 1 && gw.saw_serper_hdr == 1 && gw.saw_serper_body == 1);
+
+    /* 2c. Streaming YouTube HTML fetch with early close after 3 videoRenderers & no curl! */
+    memset(res, 0, sizeof(*res));
+    assert(tool_try_fast_path_ex("Send me a link to YouTube videos that show how to tie a tie", res) == 1);
+    assert(strcmp(res->source, "youtube") == 0);
+    assert(res->has_widget == 1);
+    assert(strstr(res->widget_json, "HXJx8j7JpKY") != NULL);
+    assert(strstr(res->widget_json, "thGMPoX29Vs") != NULL);
+    assert(strstr(res->widget_json, "9BMhFmNzw-o") != NULL);
+    pthread_mutex_lock(&gw.mu);
+    assert(gw.stream_hits == 1 && gw.saw_yt_ua == 1 && gw.saw_yt_lang == 1 && gw.saw_yt_maxbytes == 1);
+    pthread_mutex_unlock(&gw.mu);
+
+    /* 2d. Gateway 502 error MUST NOT fall back to curl! */
+    unsetenv("SERPER_API_KEY");
+    const char *sentinel = "/tmp/biscuit_curl_should_not_run";
+    const char *mock_curl = "/tmp/biscuit_gw_sentinel_curl.sh";
+    unlink(sentinel);
+    FILE *mf = fopen(mock_curl, "wb");
+    assert(mf != NULL);
+    fprintf(mf, "#!/bin/sh\necho ran > %s\nexit 1\n", sentinel);
+    fclose(mf);
+    assert(chmod(mock_curl, 0755) == 0);
+    setenv("BISCUIT_CURL_BIN", mock_curl, 1);
+
+    /* This hits non-matching URL -> mock gateway returns 502 -> must NOT invoke curl sentinel. */
+    assert(tool_web_search_ex("random nonmatching query", 1500, 1,
+                              src, sizeof(src), title, sizeof(title),
+                              snip, sizeof(snip), widget, sizeof(widget),
+                              err, sizeof(err)) != 0);
+    assert(gw.fetch_502_hits >= 1);
+    assert(access(sentinel, F_OK) != 0);
+
+    free(res);
+    unlink(mock_curl);
+    unlink(sentinel);
+
+    gw.stop = 1;
+    shutdown(gw.listen_fd, SHUT_RDWR);
+    close(gw.listen_fd);
+    pthread_join(th, NULL);
+    assert(gw.stream_early_closed == 1);
+    pthread_mutex_destroy(&gw.mu);
+
+    /* Restore env & explicit state cleanly. */
+    tool_set_fetch_addr(NULL);
+    if (had_fa) setenv("BISCUIT_FETCH_ADDR", saved_fa, 1); else unsetenv("BISCUIT_FETCH_ADDR");
+    if (had_cb) setenv("BISCUIT_CURL_BIN", saved_cb, 1); else unsetenv("BISCUIT_CURL_BIN");
+    if (had_serper) setenv("SERPER_API_KEY", saved_serper, 1); else unsetenv("SERPER_API_KEY");
+
+    printf("PASS: test_blood_fetch_gateway_client\n");
+}
+
 int main(int argc, char **argv) {
     test_hardware_ring_guard();
     test_stocks_and_yahoo_parser();
@@ -1320,6 +1724,7 @@ int main(int argc, char **argv) {
     test_flash_index_core();
     test_flash_fast_path();
     test_general_web_search_parsers_and_routing();
+    test_blood_fetch_gateway_client();
     if (argc > 1 && strcmp(argv[1], "--live") == 0) {
         test_live_endpoints();
     }

@@ -1088,7 +1088,8 @@ details.rejected-drawer[data-expanded="true"] > .details-collapse .details-body{
       <div class="event done"><time>blood</time><div><strong>Blood v4.3 Full-LTO + PGO</strong> — <span>zero-GC static arm64 server with primed HPACK fast paths and zero-stack SSE reactor: 2.4 MiB binary, 3.6 MiB RSS, 39 µs CPU/req, 7,176 peak req/s.</span></div></div>
       <div class="event done"><time>myaku</time><div><strong>Myaku-ARM64 fibers</strong> — <span>ported M:N stackful fibers to Linux arm64 and fixed a 25h-equivalent RSS leak; passed 1,000 live SSE clients in 13.5 MiB.</span></div></div>
       <div class="event done"><time>local ai</time><div><strong>On-device Qwen3.5-532M</strong> — <span>pure C11 ARMv8.0-A NEON runtime with W4A5 + native MTP-1, O_DIRECT prefix snapshots (0 major faults, ~320 MiB free RAM), and 124k-key eMMC Flash encyclopedia.</span></div></div>
-      <div class="event current"><time>now</time><div><strong>Web search + full chat studio</strong> — <span>multi-source live web search with clickable citations, natural creative sampling, and a focused full-viewport chat interface at <code>/ai</code>.</span></div></div>
+      <div class="event done"><time>chat ui</time><div><strong>Web search + full chat studio</strong> — <span>multi-source live web search with clickable citations, natural creative sampling, and a focused full-viewport chat interface at <code>/ai</code>.</span></div></div>
+      <div class="event current"><time>now</time><div><strong>Pure-Blood TLS 1.3 egress gateway</strong> — <span>eliminated the 9.8 MiB static <code>curl</code> binary and <code>fork()</code>/<code>execv()</code> from the 322 MiB LLM process; all 28 external APIs (including Open-Meteo HTTPS &amp; streaming YouTube) now share Blood's loopback keep-alive TLS 1.3 pool + 5-min DNS cache (20–35 ms warm fetches, 0 errors, −8.8 MiB on disk).</span></div></div>
     </div>
   </div></div></div>
 </details>

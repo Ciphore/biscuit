@@ -647,6 +647,12 @@ int biscuit_http_request(
     size_t out_body_cap
 );
 
+/* Blood loopback pooled TLS 1.3 egress fetch gateway configuration.
+ * Passing NULL clears explicit override (falling back to BISCUIT_FETCH_ADDR
+ * env var or default "127.0.0.1:8083"). Empty string, "off", or "0" disables. */
+void tool_set_fetch_addr(const char *host_port);
+const char *tool_get_fetch_addr(void);
+
 /* Minimal JSON helpers exported for daemon & tests. */
 size_t biscuit_json_escape(const char *src, char *dst, size_t dst_cap);
 int biscuit_json_get_str(const char *json, const char *key, char *out, size_t out_cap);

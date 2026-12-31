@@ -4004,7 +4004,629 @@ static const char *find_ca_bundle(void) {
     return NULL;
 }
 
-/* Safe fork/execv HTTPS GET/POST via curl (NEVER system() or popen(), strict timeout, no shell). */
+/* -------------------------------------------------------------------------
+ * Blood loopback pooled TLS 1.3 egress fetch gateway client
+ * ------------------------------------------------------------------------- */
+
+static char g_fetch_addr[128] = "";
+static int g_fetch_addr_explicit = 0;
+
+static const char *kDefaultBloodUA =
+    "ProjectBiscuit/2.1 (https://github.com/Ciphore/biscuit)";
+static const char *kYouTubeChromeUA =
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+static int fetch_addr_is_disabled(const char *s) {
+    if (!s || !s[0]) return 1;
+    return (strcmp(s, "0") == 0 || strcasecmp(s, "off") == 0);
+}
+
+void tool_set_fetch_addr(const char *host_port) {
+    if (!host_port) {
+        g_fetch_addr[0] = '\0';
+        g_fetch_addr_explicit = 0;
+        return;
+    }
+    g_fetch_addr_explicit = 1;
+    if (fetch_addr_is_disabled(host_port)) {
+        g_fetch_addr[0] = '\0';
+        return;
+    }
+    snprintf(g_fetch_addr, sizeof(g_fetch_addr), "%s", host_port);
+}
+
+const char *tool_get_fetch_addr(void) {
+    if (g_fetch_addr_explicit) {
+        return g_fetch_addr[0] ? g_fetch_addr : NULL;
+    }
+    const char *env_addr = getenv("BISCUIT_FETCH_ADDR");
+    if (env_addr != NULL) {
+        return fetch_addr_is_disabled(env_addr) ? NULL : env_addr;
+    }
+    const char *env_curl = getenv("BISCUIT_CURL_BIN");
+    if (env_curl != NULL && env_curl[0] != '\0') {
+        return NULL;
+    }
+    return "127.0.0.1:8083";
+}
+
+static int has_header_ctl(const char *s) {
+    for (const unsigned char *p = (const unsigned char *)s; p && *p; p++) {
+        if ((*p < 0x20u && *p != '\t') || *p == 0x7Fu) return 1;
+    }
+    return 0;
+}
+
+static int parse_host_port_loopback(
+    const char *hp,
+    char *host,
+    size_t hcap,
+    char *port,
+    size_t pcap,
+    uint16_t *out_port_num
+) {
+    if (!hp || !hp[0] || !host || hcap < 2 || !port || pcap < 2) return -1;
+    for (const unsigned char *p = (const unsigned char *)hp; *p; p++) {
+        if (*p <= 0x20u || *p == 0x7Fu) return -1;
+    }
+
+    const char *hstart = hp;
+    const char *hend = NULL;
+    const char *pstart = NULL;
+    if (hp[0] == '[') {
+        const char *rb = strchr(hp + 1, ']');
+        if (!rb || rb == hp + 1 || rb[1] != ':') return -1;
+        hstart = hp + 1;
+        hend = rb;
+        pstart = rb + 2;
+    } else {
+        const char *colon = strrchr(hp, ':');
+        if (!colon || colon == hp || strchr(hp, ':') != colon) return -1;
+        hend = colon;
+        pstart = colon + 1;
+    }
+    if (!pstart || !pstart[0]) return -1;
+
+    size_t hl = (size_t)(hend - hstart);
+    if (hl == 0 || hl >= hcap) return -1;
+    memcpy(host, hstart, hl);
+    host[hl] = '\0';
+
+    unsigned long pnum = 0;
+    for (const char *q = pstart; *q; q++) {
+        if (*q < '0' || *q > '9') return -1;
+        pnum = pnum * 10ul + (unsigned long)(*q - '0');
+        if (pnum > 65535ul) return -1;
+    }
+    if (pnum == 0ul) return -1;
+    if (snprintf(port, pcap, "%lu", pnum) >= (int)pcap) return -1;
+    if (out_port_num) *out_port_num = (uint16_t)pnum;
+
+    /* Restrict gateway dial strictly to loopback addresses. */
+    if (strcasecmp(host, "localhost") == 0) return 0;
+    struct in_addr in4;
+    if (inet_pton(AF_INET, host, &in4) == 1) {
+        return ((ntohl(in4.s_addr) >> 24) == 127u) ? 0 : -1;
+    }
+    struct in6_addr in6;
+    if (inet_pton(AF_INET6, host, &in6) == 1) {
+        return IN6_IS_ADDR_LOOPBACK(&in6) ? 0 : -1;
+    }
+    return -1;
+}
+
+static int connect_nonblock_addr(
+    const struct sockaddr *sa,
+    socklen_t salen,
+    int family,
+    int socktype,
+    int protocol,
+    int connect_timeout_ms
+) {
+    int fd = socket(family, socktype, protocol);
+    if (fd < 0) return -1;
+
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) != 0) {
+        close(fd);
+        return -1;
+    }
+
+    int rc = connect(fd, sa, salen);
+    if (rc == 0) return fd;
+    if (errno != EINPROGRESS) {
+        close(fd);
+        return -1;
+    }
+
+    int64_t deadline = tools_now_ms() + connect_timeout_ms;
+    for (;;) {
+        int64_t rem = deadline - tools_now_ms();
+        if (rem <= 0) {
+            close(fd);
+            return -1;
+        }
+        struct pollfd pfd = { fd, POLLOUT, 0 };
+        int pr = poll(&pfd, 1, (int)rem);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return -1;
+        }
+        if (pr == 0) {
+            close(fd);
+            return -1;
+        }
+        int so_err = 0;
+        socklen_t sl = sizeof(so_err);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &sl) != 0 || so_err != 0) {
+            close(fd);
+            return -1;
+        }
+        return fd;
+    }
+}
+
+static int blood_fetch_dial(const char *fetch_addr, int connect_timeout_ms) {
+    char host[96], port[16];
+    uint16_t port_num = 0;
+    if (parse_host_port_loopback(fetch_addr, host, sizeof(host), port, sizeof(port), &port_num) != 0) {
+        return -2;
+    }
+    if (connect_timeout_ms < 10) connect_timeout_ms = 10;
+
+    /* Fast path: numeric IPv4/IPv6 loopback without getaddrinfo/nsswitch overhead. */
+    struct in_addr in4;
+    if (inet_pton(AF_INET, host, &in4) == 1) {
+        struct sockaddr_in sa4;
+        memset(&sa4, 0, sizeof(sa4));
+        sa4.sin_family = AF_INET;
+        sa4.sin_addr = in4;
+        sa4.sin_port = htons(port_num);
+        int fd = connect_nonblock_addr((const struct sockaddr *)&sa4, sizeof(sa4),
+                                       AF_INET, SOCK_STREAM, 0, connect_timeout_ms);
+        return (fd >= 0) ? fd : -2;
+    }
+    struct in6_addr in6;
+    if (inet_pton(AF_INET6, host, &in6) == 1) {
+        struct sockaddr_in6 sa6;
+        memset(&sa6, 0, sizeof(sa6));
+        sa6.sin6_family = AF_INET6;
+        sa6.sin6_addr = in6;
+        sa6.sin6_port = htons(port_num);
+        int fd = connect_nonblock_addr((const struct sockaddr *)&sa6, sizeof(sa6),
+                                       AF_INET6, SOCK_STREAM, 0, connect_timeout_ms);
+        return (fd >= 0) ? fd : -2;
+    }
+
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(host, port, &hints, &res) != 0 || !res) return -2;
+
+    int fd = -1;
+    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        fd = connect_nonblock_addr(ai->ai_addr, ai->ai_addrlen,
+                                   ai->ai_family, ai->ai_socktype, ai->ai_protocol,
+                                   connect_timeout_ms);
+        if (fd >= 0) break;
+    }
+    freeaddrinfo(res);
+    return (fd >= 0) ? fd : -2;
+}
+
+static int blood_fetch_send_all(int fd, const char *buf, size_t len, int64_t deadline) {
+    int flags = 0;
+#ifdef MSG_NOSIGNAL
+    flags |= MSG_NOSIGNAL;
+#endif
+    size_t sent = 0;
+    while (sent < len) {
+        int64_t rem = deadline - tools_now_ms();
+        if (rem <= 0) return -1;
+        ssize_t n = send(fd, buf + sent, len - sent, flags);
+        if (n > 0) {
+            sent += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd pfd = { fd, POLLOUT, 0 };
+            int pr = poll(&pfd, 1, (int)rem);
+            if (pr < 0 && errno == EINTR) continue;
+            if (pr <= 0) return -1;
+            continue;
+        }
+        return -1;
+    }
+    return 0;
+}
+
+static int blood_fetch_read_headers(
+    int fd,
+    int64_t deadline,
+    char *hbuf,
+    size_t hcap,
+    size_t *out_hdr_len,
+    size_t *out_total_read
+) {
+    size_t rcv = 0;
+    hbuf[0] = '\0';
+    for (;;) {
+        int64_t rem = deadline - tools_now_ms();
+        if (rem <= 0) return -1;
+        if (rcv + 1 >= hcap) return -1;
+        struct pollfd pfd = { fd, POLLIN, 0 };
+        int pr = poll(&pfd, 1, (int)rem);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (pr == 0) return -1;
+        ssize_t n = read(fd, hbuf + rcv, hcap - 1 - rcv);
+        if (n > 0) {
+            rcv += (size_t)n;
+            hbuf[rcv] = '\0';
+            char *hdr_end = strstr(hbuf, "\r\n\r\n");
+            if (hdr_end) {
+                if (out_hdr_len) *out_hdr_len = (size_t)(hdr_end - hbuf) + 4u;
+                if (out_total_read) *out_total_read = rcv;
+                return 0;
+            }
+        } else if (n == 0) {
+            return -1;
+        } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            return -1;
+        }
+    }
+}
+
+static int http_header_get(
+    const char *hdr,
+    size_t hdr_len,
+    const char *name,
+    char *out,
+    size_t out_cap
+) {
+    if (!hdr || !name || !out || out_cap == 0) return -1;
+    out[0] = '\0';
+    size_t nlen = strlen(name);
+    const char *end = hdr + hdr_len;
+    const char *line = memchr(hdr, '\n', hdr_len);
+    if (!line) return -1;
+    line++;
+    while (line < end) {
+        const char *nl = memchr(line, '\n', (size_t)(end - line));
+        const char *lend = nl ? nl : end;
+        const char *vrend = lend;
+        if (vrend > line && vrend[-1] == '\r') vrend--;
+        if (vrend == line) break;
+        if ((size_t)(vrend - line) > nlen &&
+            strncasecmp(line, name, nlen) == 0 &&
+            line[nlen] == ':') {
+            const char *v = line + nlen + 1;
+            while (v < vrend && (*v == ' ' || *v == '\t')) v++;
+            while (vrend > v && (vrend[-1] == ' ' || vrend[-1] == '\t')) vrend--;
+            size_t vl = (size_t)(vrend - v);
+            if (vl >= out_cap) vl = out_cap - 1;
+            memcpy(out, v, vl);
+            out[vl] = '\0';
+            return 0;
+        }
+        if (!nl) break;
+        line = nl + 1;
+    }
+    return -1;
+}
+
+static int parse_strict_int(const char *s, int *out_val) {
+    if (!s || !s[0]) return -1;
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (end == s || *end != '\0' || v < 0 || v > 999999) return -1;
+    if (out_val) *out_val = (int)v;
+    return 0;
+}
+
+static int parse_strict_size(const char *s, size_t *out_val) {
+    if (!s || !s[0] || s[0] == '-') return -1;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long v = strtoull(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0') return -1;
+    if (out_val) *out_val = (size_t)v;
+    return 0;
+}
+
+static int blood_fetch_build_and_send(
+    int fd,
+    int64_t deadline,
+    const char *fetch_addr,
+    const char *endpoint,
+    const char *url,
+    const char *method,
+    int timeout_ms,
+    size_t max_bytes,
+    const char *user_agent,
+    const char *extra_hdr1,
+    const char *extra_hdr2,
+    const char *post_body
+) {
+    if (has_header_ctl(url) || has_header_ctl(fetch_addr) ||
+        (extra_hdr1 && extra_hdr1[0] && has_header_ctl(extra_hdr1)) ||
+        (extra_hdr2 && extra_hdr2[0] && has_header_ctl(extra_hdr2))) {
+        return -1;
+    }
+    const char *meth = (method && method[0]) ? method : "GET";
+    const char *ua = (user_agent && user_agent[0]) ? user_agent : kDefaultBloodUA;
+    size_t post_len = (post_body && post_body[0]) ? strlen(post_body) : 0;
+
+    char h1_buf[640], h2_buf[640], cl_buf[64];
+    h1_buf[0] = h2_buf[0] = cl_buf[0] = '\0';
+    if (extra_hdr1 && extra_hdr1[0]) {
+        int n = snprintf(h1_buf, sizeof(h1_buf), "X-Fetch-Header-1: %s\r\n", extra_hdr1);
+        if (n < 0 || (size_t)n >= sizeof(h1_buf)) return -1;
+    }
+    if (extra_hdr2 && extra_hdr2[0]) {
+        int n = snprintf(h2_buf, sizeof(h2_buf), "X-Fetch-Header-2: %s\r\n", extra_hdr2);
+        if (n < 0 || (size_t)n >= sizeof(h2_buf)) return -1;
+    }
+    if (post_len > 0) {
+        snprintf(cl_buf, sizeof(cl_buf), "Content-Length: %zu\r\n", post_len);
+    }
+
+    char stack_req[4096];
+    int hdr_len = snprintf(
+        stack_req, sizeof(stack_req),
+        "POST %s HTTP/1.1\r\n"
+        "Host: %s\r\n"
+        "Connection: close\r\n"
+        "X-Fetch-URL: %s\r\n"
+        "X-Fetch-Method: %s\r\n"
+        "X-Fetch-Timeout-Ms: %d\r\n"
+        "X-Fetch-Max-Bytes: %zu\r\n"
+        "X-Fetch-User-Agent: %s\r\n"
+        "%s%s%s\r\n",
+        endpoint, fetch_addr, url, meth, timeout_ms, max_bytes, ua,
+        h1_buf, h2_buf, cl_buf
+    );
+    if (hdr_len <= 0) return -1;
+
+    size_t hsz = (size_t)hdr_len;
+    size_t total = hsz + post_len;
+    if (hsz < sizeof(stack_req) && total < sizeof(stack_req)) {
+        if (post_len > 0) memcpy(stack_req + hsz, post_body, post_len);
+        return blood_fetch_send_all(fd, stack_req, total, deadline);
+    }
+
+    char *heap_req = (char *)malloc(total + 1u);
+    if (!heap_req) return -1;
+    int hlen2 = snprintf(
+        heap_req, hsz + 1u,
+        "POST %s HTTP/1.1\r\n"
+        "Host: %s\r\n"
+        "Connection: close\r\n"
+        "X-Fetch-URL: %s\r\n"
+        "X-Fetch-Method: %s\r\n"
+        "X-Fetch-Timeout-Ms: %d\r\n"
+        "X-Fetch-Max-Bytes: %zu\r\n"
+        "X-Fetch-User-Agent: %s\r\n"
+        "%s%s%s\r\n",
+        endpoint, fetch_addr, url, meth, timeout_ms, max_bytes, ua,
+        h1_buf, h2_buf, cl_buf
+    );
+    if (hlen2 != hdr_len) {
+        free(heap_req);
+        return -1;
+    }
+    if (post_len > 0) memcpy(heap_req + hsz, post_body, post_len);
+    int rc = blood_fetch_send_all(fd, heap_req, total, deadline);
+    free(heap_req);
+    return rc;
+}
+
+/* Buffered HTTPS fetch via loopback Blood TLS 1.3 egress gateway.
+ * Returns:
+ *   0  = gateway responded 200 OK with valid X-Upstream-Status (100..599).
+ *  -1  = gateway WAS reachable and returned non-200 / error / timeout (do NOT fallback).
+ *  -2  = gateway disabled or unreachable (ECONNREFUSED / connect failed; may fallback). */
+static int https_request_blood_ex(
+    const char *url,
+    const char *method,
+    const char *extra_hdr1,
+    const char *extra_hdr2,
+    const char *post_body,
+    int timeout_ms,
+    size_t max_filesize,
+    int *out_status,
+    char *out_body,
+    size_t out_body_cap
+) {
+    const char *fetch_addr = tool_get_fetch_addr();
+    if (!fetch_addr) return -2;
+
+    int conn_ms = (timeout_ms < 200) ? timeout_ms : 200;
+    if (conn_ms < 10) conn_ms = 10;
+    int fd = blood_fetch_dial(fetch_addr, conn_ms);
+    if (fd < 0) return -2;
+
+    int64_t deadline = tools_now_ms() + timeout_ms + 250;
+    size_t max_bytes = max_filesize > 0 ? max_filesize : 32768u;
+    if (out_body && out_body_cap > 1 && max_bytes > out_body_cap - 1) {
+        max_bytes = out_body_cap - 1;
+    }
+    if (blood_fetch_build_and_send(fd, deadline, fetch_addr, "/internal/fetch",
+                                   url, method, timeout_ms, max_bytes,
+                                   kDefaultBloodUA, extra_hdr1, extra_hdr2,
+                                   post_body) != 0) {
+        close(fd);
+        return -1;
+    }
+
+    char hbuf[8192];
+    size_t hdr_len = 0, total_read = 0;
+    if (blood_fetch_read_headers(fd, deadline, hbuf, sizeof(hbuf), &hdr_len, &total_read) != 0) {
+        close(fd);
+        return -1;
+    }
+
+    int gw_status = 0;
+    if (sscanf(hbuf, "HTTP/%*d.%*d %d", &gw_status) != 1 || gw_status != 200) {
+        close(fd);
+        return -1;
+    }
+
+    char up_s[32];
+    int up_status = 0;
+    if (http_header_get(hbuf, hdr_len, "X-Upstream-Status", up_s, sizeof(up_s)) != 0 ||
+        parse_strict_int(up_s, &up_status) != 0 ||
+        up_status < 100 || up_status > 599) {
+        close(fd);
+        return -1;
+    }
+
+    char cl_s[32];
+    int has_cl = 0;
+    size_t content_len = 0;
+    if (http_header_get(hbuf, hdr_len, "Content-Length", cl_s, sizeof(cl_s)) == 0) {
+        if (parse_strict_size(cl_s, &content_len) != 0) {
+            close(fd);
+            return -1;
+        }
+        has_cl = 1;
+    }
+
+    size_t leftover = total_read - hdr_len;
+    size_t rcv = 0;
+    if (out_body && out_body_cap > 0) {
+        int allow_trunc = (out_body_cap <= 1024u);
+        if (has_cl && content_len >= out_body_cap && !allow_trunc) {
+            close(fd);
+            return -1;
+        }
+        if (leftover >= out_body_cap && !allow_trunc) {
+            close(fd);
+            return -1;
+        }
+        if (leftover > 0) {
+            size_t copy = leftover < out_body_cap - 1 ? leftover : out_body_cap - 1;
+            memcpy(out_body, hbuf + hdr_len, copy);
+            rcv = copy;
+        }
+        int eof = 0;
+        while (!eof && !(has_cl && rcv >= content_len) && rcv + 1 < out_body_cap) {
+            int64_t rem = deadline - tools_now_ms();
+            if (rem <= 0) {
+                close(fd);
+                out_body[0] = '\0';
+                return -1;
+            }
+            struct pollfd pfd = { fd, POLLIN, 0 };
+            int pr = poll(&pfd, 1, (int)rem);
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                close(fd);
+                out_body[0] = '\0';
+                return -1;
+            }
+            if (pr == 0) {
+                close(fd);
+                out_body[0] = '\0';
+                return -1;
+            }
+            size_t want = out_body_cap - 1 - rcv;
+            if (has_cl && content_len - rcv < want) want = content_len - rcv;
+            ssize_t n = read(fd, out_body + rcv, want);
+            if (n > 0) {
+                rcv += (size_t)n;
+            } else if (n == 0) {
+                eof = 1;
+            } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                close(fd);
+                out_body[0] = '\0';
+                return -1;
+            }
+        }
+        if (has_cl && rcv < content_len && !(allow_trunc && rcv + 1 >= out_body_cap)) {
+            close(fd);
+            out_body[0] = '\0';
+            return -1;
+        }
+        out_body[rcv] = '\0';
+    }
+    close(fd);
+    if (out_status) *out_status = up_status;
+    return 0;
+}
+
+/* Open a streaming YouTube HTML fetch via loopback Blood TLS 1.3 egress gateway.
+ * Returns non-blocking socket fd (>= 0) on success, -1 on gateway error/non-200
+ * (do NOT fall back to curl), or -2 if disabled/unreachable (may fall back). */
+static int open_youtube_stream_blood(
+    const char *url,
+    int timeout_ms,
+    int64_t deadline,
+    char *seed_buf,
+    size_t seed_cap,
+    size_t *out_seed_len
+) {
+    if (out_seed_len) *out_seed_len = 0;
+    const char *fetch_addr = tool_get_fetch_addr();
+    if (!fetch_addr) return -2;
+
+    int conn_ms = (timeout_ms < 200) ? timeout_ms : 200;
+    if (conn_ms < 10) conn_ms = 10;
+    int fd = blood_fetch_dial(fetch_addr, conn_ms);
+    if (fd < 0) return -2;
+
+    if (blood_fetch_build_and_send(fd, deadline, fetch_addr, "/internal/fetch-stream",
+                                   url, "GET", timeout_ms, 3145728u,
+                                   kYouTubeChromeUA,
+                                   "Accept-Language: en-US,en;q=0.9",
+                                   NULL, NULL) != 0) {
+        close(fd);
+        return -1;
+    }
+
+    char hbuf[8192];
+    size_t hdr_len = 0, total_read = 0;
+    if (blood_fetch_read_headers(fd, deadline, hbuf, sizeof(hbuf), &hdr_len, &total_read) != 0) {
+        close(fd);
+        return -1;
+    }
+
+    int gw_status = 0;
+    if (sscanf(hbuf, "HTTP/%*d.%*d %d", &gw_status) != 1 || gw_status != 200) {
+        close(fd);
+        return -1;
+    }
+    char up_s[32];
+    int up_status = 0;
+    if (http_header_get(hbuf, hdr_len, "X-Upstream-Status", up_s, sizeof(up_s)) != 0 ||
+        parse_strict_int(up_s, &up_status) != 0 ||
+        up_status != 200) {
+        close(fd);
+        return -1;
+    }
+
+    size_t leftover = total_read - hdr_len;
+    if (leftover > 0 && seed_buf && seed_cap > 1) {
+        size_t copy = (leftover < seed_cap - 1) ? leftover : (seed_cap - 1);
+        memcpy(seed_buf, hbuf + hdr_len, copy);
+        seed_buf[copy] = '\0';
+        if (out_seed_len) *out_seed_len = copy;
+    }
+    return fd;
+}
+
+/* Safe HTTPS GET/POST: prefers loopback Blood TLS 1.3 egress gateway, falling back
+ * to fork/execv curl only when the gateway is disabled or unreachable. */
 static int https_request_curl_ex(
     const char *url,
     const char *method,
@@ -4024,10 +4646,17 @@ static int https_request_curl_ex(
         if (*p <= 0x20u || *p == 0x7Fu) return -1;
     }
 
+    if (timeout_ms <= 0 || timeout_ms > 4500) timeout_ms = 4500;
+
+    int brc = https_request_blood_ex(url, method, extra_hdr1, extra_hdr2, post_body,
+                                     timeout_ms, max_filesize, out_status,
+                                     out_body, out_body_cap);
+    if (brc == 0) return 0;
+    if (brc == -1) return -1;
+
     const char *curl_bin = find_curl_bin();
     if (!curl_bin) return -2; /* curl missing on device */
 
-    if (timeout_ms <= 0 || timeout_ms > 4500) timeout_ms = 4500;
     int max_sec = (timeout_ms + 999) / 1000;
     if (max_sec < 1) max_sec = 1;
     if (max_sec > 5) max_sec = 5;
@@ -5892,12 +6521,12 @@ static int fetch_geocode_city(
 ) {
     if (out_name && name_cap > 0) out_name[0] = '\0';
     if (out_country && country_cap > 0) out_country[0] = '\0';
-    char enc[256], path[384];
+    char enc[256], url[448];
     tool_url_encode(place, enc, sizeof(enc));
-    snprintf(path, sizeof(path), "/v1/search?name=%s&count=1&format=json", enc);
+    snprintf(url, sizeof(url), "https://geocoding-api.open-meteo.com/v1/search?name=%s&count=1&format=json", enc);
     int status = 0;
-    if (biscuit_http_request("geocoding-api.open-meteo.com", "80", "GET", path, NULL, NULL,
-                             timeout_ms, &status, resp, resp_cap) != 0 || status != 200) {
+    if (https_get_curl_cap(url, timeout_ms, resp_cap > 64u ? resp_cap - 64u : resp_cap,
+                           &status, resp, resp_cap) != 0 || status != 200) {
         return -1;
     }
     if (biscuit_json_get_num(resp, "latitude", out_lat) != 0 ||
@@ -7783,15 +8412,15 @@ static int try_open_meteo_extended(
     rem = deadline - tools_now_ms();
     if (rem < 350) return -1;
     step_ms = (int)(rem < 1500 ? rem : 1500);
-    char path[448];
+    char url[480];
     int status = 0;
 
     if (want_aqi) {
-        snprintf(path, sizeof(path),
-                 "/v1/air-quality?latitude=%.4f&longitude=%.4f&current=us_aqi,pm2_5,pm10",
+        snprintf(url, sizeof(url),
+                 "https://air-quality-api.open-meteo.com/v1/air-quality?latitude=%.4f&longitude=%.4f&current=us_aqi,pm2_5,pm10",
                  lat, lon);
-        if (biscuit_http_request("air-quality-api.open-meteo.com", "80", "GET", path,
-                                 NULL, NULL, step_ms, &status, resp, resp_cap) == 0 &&
+        if (https_get_curl_cap(url, step_ms, resp_cap > 64u ? resp_cap - 64u : resp_cap,
+                               &status, resp, resp_cap) == 0 &&
             status == 200 &&
             tool_parse_open_meteo_aqi_ex(resp, name, out_title, title_cap, out_snippet, snip_cap,
                                          out_widget, widget_cap) == 0) {
@@ -7803,14 +8432,14 @@ static int try_open_meteo_extended(
 
     int use_c = (ci_find_word(qclean, "celsius", 0) != NULL ||
                  ci_find_word(qclean, "metric", 0) != NULL);
-    snprintf(path, sizeof(path),
-             "/v1/forecast?latitude=%.4f&longitude=%.4f"
+    snprintf(url, sizeof(url),
+             "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f"
              "&current=temperature_2m,weather_code,wind_speed_10m"
              "&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,uv_index_max,sunrise,sunset"
              "&forecast_days=5&timezone=auto",
              lat, lon);
-    if (biscuit_http_request("api.open-meteo.com", "80", "GET", path,
-                             NULL, NULL, step_ms, &status, resp, resp_cap) == 0 &&
+    if (https_get_curl_cap(url, step_ms, resp_cap > 64u ? resp_cap - 64u : resp_cap,
+                           &status, resp, resp_cap) == 0 &&
         status == 200 &&
         tool_parse_open_meteo_forecast_summary_ex(resp, name, use_c, qclean,
                                                   out_title, title_cap, out_snippet, snip_cap,
@@ -9917,9 +10546,6 @@ static int fetch_youtube_search_streaming(
     char *out_widget,
     size_t widget_cap
 ) {
-    const char *curl_bin = find_curl_bin();
-    if (!curl_bin) return -2;
-
     if (timeout_ms <= 0 || timeout_ms > 6000) timeout_ms = 5000;
     int max_sec = (timeout_ms + 999) / 1000;
     if (max_sec < 2) max_sec = 2;
@@ -9934,96 +10560,123 @@ static int fetch_youtube_search_streaming(
     const size_t buf_cap = 98304u;
     char *buf = (char *)malloc(buf_cap);
     if (!buf) return -1;
-
-    int pipefd[2];
-    if (pipe(pipefd) != 0) { free(buf); return -1; }
-
-    pid_t pid = fork();
-    if (pid < 0) {
-        close(pipefd[0]);
-        close(pipefd[1]);
-        free(buf);
-        return -1;
-    }
-    if (pid == 0) {
-        int devnull = open("/dev/null", O_RDWR);
-        if (devnull >= 0) {
-            dup2(devnull, STDIN_FILENO);
-            dup2(devnull, STDERR_FILENO);
-            if (devnull > 2) close(devnull);
-        }
-        dup2(pipefd[1], STDOUT_FILENO);
-        close(pipefd[0]);
-        close(pipefd[1]);
-        const char *ca = find_ca_bundle();
-        char *argv[28];
-        int ai = 0;
-        argv[ai++] = (char *)curl_bin;
-        argv[ai++] = (char *)"-sS";
-        argv[ai++] = (char *)"-L";
-        argv[ai++] = (char *)"--compressed";
-        argv[ai++] = (char *)"--proto";
-        argv[ai++] = (char *)"=https";
-        argv[ai++] = (char *)"--proto-redir";
-        argv[ai++] = (char *)"=https";
-        argv[ai++] = (char *)"--connect-timeout";
-        argv[ai++] = (char *)"2";
-        argv[ai++] = (char *)"--max-time";
-        argv[ai++] = max_s;
-        argv[ai++] = (char *)"--max-redirs";
-        argv[ai++] = (char *)"2";
-        argv[ai++] = (char *)"--max-filesize";
-        argv[ai++] = (char *)"3145728";
-        argv[ai++] = (char *)"-A";
-        argv[ai++] = (char *)"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-        argv[ai++] = (char *)"-H";
-        argv[ai++] = (char *)"Accept-Language: en-US,en;q=0.9";
-        if (ca) {
-            argv[ai++] = (char *)"--cacert";
-            argv[ai++] = (char *)ca;
-        }
-        argv[ai++] = (char *)"--";
-        argv[ai++] = url;
-        argv[ai] = NULL;
-        execv(curl_bin, argv);
-        _exit(127);
-    }
-
-    close(pipefd[1]);
-    int fl = fcntl(pipefd[0], F_GETFL, 0);
-    if (fl >= 0) fcntl(pipefd[0], F_SETFL, fl | O_NONBLOCK);
+    buf[0] = '\0';
 
     int64_t deadline = tools_now_ms() + timeout_ms;
-    size_t len = 0, total = 0;
+    int stream_fd = -1;
+    int using_blood = 0;
+    pid_t pid = -1;
+    size_t len = 0, total = 0, seed_len = 0;
+
+    int bfd = open_youtube_stream_blood(url, timeout_ms, deadline, buf, buf_cap, &seed_len);
+    if (bfd >= 0) {
+        stream_fd = bfd;
+        using_blood = 1;
+        len = seed_len;
+        total = seed_len;
+    } else if (bfd == -1) {
+        free(buf);
+        return -1;
+    } else {
+        const char *curl_bin = find_curl_bin();
+        if (!curl_bin) {
+            free(buf);
+            return -2;
+        }
+        int pipefd[2];
+        if (pipe(pipefd) != 0) { free(buf); return -1; }
+
+        pid = fork();
+        if (pid < 0) {
+            close(pipefd[0]);
+            close(pipefd[1]);
+            free(buf);
+            return -1;
+        }
+        if (pid == 0) {
+            int devnull = open("/dev/null", O_RDWR);
+            if (devnull >= 0) {
+                dup2(devnull, STDIN_FILENO);
+                dup2(devnull, STDERR_FILENO);
+                if (devnull > 2) close(devnull);
+            }
+            dup2(pipefd[1], STDOUT_FILENO);
+            close(pipefd[0]);
+            close(pipefd[1]);
+            const char *ca = find_ca_bundle();
+            char *argv[28];
+            int ai = 0;
+            argv[ai++] = (char *)curl_bin;
+            argv[ai++] = (char *)"-sS";
+            argv[ai++] = (char *)"-L";
+            argv[ai++] = (char *)"--compressed";
+            argv[ai++] = (char *)"--proto";
+            argv[ai++] = (char *)"=https";
+            argv[ai++] = (char *)"--proto-redir";
+            argv[ai++] = (char *)"=https";
+            argv[ai++] = (char *)"--connect-timeout";
+            argv[ai++] = (char *)"2";
+            argv[ai++] = (char *)"--max-time";
+            argv[ai++] = max_s;
+            argv[ai++] = (char *)"--max-redirs";
+            argv[ai++] = (char *)"2";
+            argv[ai++] = (char *)"--max-filesize";
+            argv[ai++] = (char *)"3145728";
+            argv[ai++] = (char *)"-A";
+            argv[ai++] = (char *)kYouTubeChromeUA;
+            argv[ai++] = (char *)"-H";
+            argv[ai++] = (char *)"Accept-Language: en-US,en;q=0.9";
+            if (ca) {
+                argv[ai++] = (char *)"--cacert";
+                argv[ai++] = (char *)ca;
+            }
+            argv[ai++] = (char *)"--";
+            argv[ai++] = url;
+            argv[ai] = NULL;
+            execv(curl_bin, argv);
+            _exit(127);
+        }
+
+        close(pipefd[1]);
+        int fl = fcntl(pipefd[0], F_GETFL, 0);
+        if (fl >= 0) fcntl(pipefd[0], F_SETFL, fl | O_NONBLOCK);
+        stream_fd = pipefd[0];
+    }
+
     const size_t hard_cap = 3145728u;
     int seen_init = 0, done_early = 0, eof = 0;
+    int skip_first_read = (len > 0);
     yt_video_t vids[3];
     int nvid = 0;
     const char *vr_key = "\"videoRenderer\":";
     size_t vr_klen = strlen(vr_key);
 
     while (!eof && !done_early && total < hard_cap) {
-        int64_t rem = deadline - tools_now_ms();
-        if (rem <= 0) break;
-        if (len + 1 < buf_cap) {
-            struct pollfd pfd = { pipefd[0], POLLIN, 0 };
-            int pr = poll(&pfd, 1, (int)rem);
-            if (pr < 0) {
-                if (errno == EINTR) continue;
-                break;
-            }
-            if (pr == 0) break;
-            ssize_t n = read(pipefd[0], buf + len, buf_cap - 1 - len);
-            if (n > 0) {
-                len += (size_t)n;
-                total += (size_t)n;
-                buf[len] = '\0';
-            } else if (n == 0) {
-                eof = 1;
-            } else if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
-                continue;
-            } else {
-                break;
+        if (skip_first_read) {
+            skip_first_read = 0;
+        } else {
+            int64_t rem = deadline - tools_now_ms();
+            if (rem <= 0) break;
+            if (len + 1 < buf_cap) {
+                struct pollfd pfd = { stream_fd, POLLIN, 0 };
+                int pr = poll(&pfd, 1, (int)rem);
+                if (pr < 0) {
+                    if (errno == EINTR) continue;
+                    break;
+                }
+                if (pr == 0) break;
+                ssize_t n = read(stream_fd, buf + len, buf_cap - 1 - len);
+                if (n > 0) {
+                    len += (size_t)n;
+                    total += (size_t)n;
+                    buf[len] = '\0';
+                } else if (n == 0) {
+                    eof = 1;
+                } else if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                    continue;
+                } else {
+                    break;
+                }
             }
         }
 
@@ -10108,10 +10761,14 @@ static int fetch_youtube_search_streaming(
         }
     }
 
-    if (!eof) kill(pid, SIGKILL);
-    close(pipefd[0]);
-    int st = 0;
-    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    if (using_blood) {
+        close(stream_fd);
+    } else {
+        if (!eof) kill(pid, SIGKILL);
+        close(stream_fd);
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    }
     free(buf);
 
     if (nvid > 0 && format_youtube_results(vids, nvid, query, out_title, title_cap,
@@ -13915,11 +14572,12 @@ static int tool_execute_core(
 
         char enc[256];
         url_encode(aloc->str_val, enc, sizeof(enc));
-        char path[512];
-        snprintf(path, sizeof(path), "/v1/search?name=%s&count=1&format=json", enc);
+        char url[512];
+        snprintf(url, sizeof(url), "https://geocoding-api.open-meteo.com/v1/search?name=%s&count=1&format=json", enc);
 
         int status = 0;
-        if (biscuit_http_request("geocoding-api.open-meteo.com", "80", "GET", path, NULL, NULL, 3000, &status, body, body_cap) != 0 ||
+        if (https_get_curl_cap(url, 3000, body_cap > 64u ? body_cap - 64u : body_cap,
+                               &status, body, body_cap) != 0 ||
             status != 200) {
             free(body);
             snprintf(out_fg, out_fg_cap, TOK_SFR "response:get_weather{error:" TOK_ESC "geocoding unavailable" TOK_ESC ",ok:false}" TOK_EFR);
@@ -13939,14 +14597,15 @@ static int tool_execute_core(
         }
 
         snprintf(
-            path, sizeof(path),
-            "/v1/forecast?latitude=%.4f&longitude=%.4f"
+            url, sizeof(url),
+            "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f"
             "&current=temperature_2m,relative_humidity_2m,precipitation_probability,weather_code,wind_speed_10m"
             "&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max,uv_index_max,sunrise,sunset"
             "&forecast_days=5&timezone=auto",
             lat, lon
         );
-        if (biscuit_http_request("api.open-meteo.com", "80", "GET", path, NULL, NULL, 3000, &status, body, body_cap) != 0 ||
+        if (https_get_curl_cap(url, 3000, body_cap > 64u ? body_cap - 64u : body_cap,
+                               &status, body, body_cap) != 0 ||
             status != 200) {
             free(body);
             snprintf(out_fg, out_fg_cap, TOK_SFR "response:get_weather{error:" TOK_ESC "forecast unavailable" TOK_ESC ",ok:false}" TOK_EFR);

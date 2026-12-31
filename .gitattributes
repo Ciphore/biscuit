@@ -1,2 +1,7 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Keep GitHub PR diffs and Linguist language stats focused on handwritten source
+blood-biscuit/vendor/** linguist-vendored
+blood-biscuit/src/site/assets.blood linguist-generated=true
+research/** linguist-documentation

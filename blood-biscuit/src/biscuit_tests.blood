@@ -1591,3 +1591,279 @@ test "v4.3 config parsing, TCP_NOTSENT_LOWAT constant, batched atomics, and zero
         site.drop()
     }
 }
+
+priv fn fetch_test_roundtrip(port: u16, raw_req: str) -> str needs { std.sys.Net, std.sys.Clock } {
+    let sa = std.sys.SocketAddr.localhost(port)
+    let fd = try { std.sys.Net.connect(sa, .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }))? } catch { _ => return "" }
+    defer std.sys.Net.close_quiet(move fd)
+    let rb: [u8] = raw_req
+    let _ = try std.sys.Net.send(fd, rb)
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        match try std.sys.Net.recv_upto(fd, mut rx, 4096u64) {
+            .Ok(n) => if n == 0u64 { break },
+            .Err(_) => break,
+        }
+    }
+    try { std.bytes.to_str(rx.view_of())? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn fetch_test_hdr_val(resp: str, name_low: str) -> str {
+    let sep = "\r\n\r\n"
+    let head = match try resp.find(sep) {
+        .Ok(pos) => resp[0u64 .. pos].clone(),
+        .Err(_) => resp.clone(),
+    }
+    let lines = head.split("\r\n")
+    let i: u64 = 1u64
+    while i < lines.len() {
+        let ln = lines[i]
+        i += 1u64
+        match try ln.find(":") {
+            .Ok(c) => {
+                if ascii_lower_str(ln[0u64 .. c].trim()) == name_low {
+                    return ln[c + 1u64 .. ln.len].trim().clone()
+                }
+            }
+            .Err(_) => ()
+        }
+    }
+    ""
+}
+
+test "fetch gateway loopback address enforcement and header validation" {
+    assert parse_loopback_fetch_addr("0.0.0.0:8083") is .None
+    assert parse_loopback_fetch_addr(":8083") is .None
+    assert parse_loopback_fetch_addr("192.168.1.192:8083") is .None
+    assert parse_loopback_fetch_addr("127.0.0.1:0") is .None
+    assert parse_loopback_fetch_addr("localhost:0") is .None
+    assert parse_loopback_fetch_addr("") is .None
+    assert parse_loopback_fetch_addr("127.0.0.1:8083") is .Some(_)
+    assert parse_loopback_fetch_addr("localhost:8083") is .Some(_)
+    assert parse_loopback_fetch_addr("[::1]:8083") is .Some(_)
+
+    // Validation rejects non-HTTPS, missing URL, control chars, bad methods, and forbidden headers.
+    assert validate_fetch_headers([], false) is .Err(_)
+    assert validate_fetch_headers([("X-Fetch-URL", "http://example.com/a")], false) is .Err(_)
+    assert validate_fetch_headers([("X-Fetch-URL", "https://example.com/a b")], false) is .Err(_)
+    assert validate_fetch_headers([("X-Fetch-URL", "https://example.com/\x01")], false) is .Err(_)
+    assert validate_fetch_headers([("X-Fetch-URL", "https://example.com/a"), ("X-Fetch-Method", "DELETE")], false) is .Err(_)
+    assert validate_fetch_headers([("X-Fetch-URL", "https://example.com/a"), ("X-Fetch-Header-1", "NoColonHere")], false) is .Err(_)
+    assert validate_fetch_headers([("X-Fetch-URL", "https://example.com/a"), ("X-Fetch-Header-1", "Host: evil.com")], false) is .Err(_)
+    assert validate_fetch_headers([("X-Fetch-URL", "https://example.com/a"), ("X-Fetch-Header-1", "Content-Length: 99")], false) is .Err(_)
+    assert validate_fetch_headers([("X-Fetch-URL", "https://example.com/a"), ("X-Fetch-Header-2", "Connection: keep-alive")], false) is .Err(_)
+    assert validate_fetch_headers([("X-Fetch-URL", "https://example.com/a"), ("X-Fetch-Header-1", "Transfer-Encoding: chunked")], false) is .Err(_)
+    assert validate_fetch_headers([("X-Fetch-URL", "https://example.com/a"), ("X-Fetch-Header-1", "X-Ok: a\r\nb")], false) is .Err(_)
+
+    // Valid POST with clamping and custom headers.
+    let spec_res = validate_fetch_headers([
+        ("X-Fetch-URL", "https://api.example.com/v1/chat"),
+        ("X-Fetch-Method", "post"),
+        ("X-Fetch-Timeout-Ms", "99999"),
+        ("X-Fetch-Max-Bytes", "10"),
+        ("X-Fetch-User-Agent", "CustomAgent/1.0"),
+        ("X-Fetch-Header-1", "Authorization: Bearer tok"),
+        ("X-Fetch-Header-2", "X-Custom: val:with:colon"),
+    ], false)
+    match spec_res {
+        .Ok(spec) => {
+            assert spec.method is http.Method.Post
+            assert spec.timeout_ms == 8_000u64
+            assert spec.max_bytes == 1_024u64
+            assert spec.user_agent == "CustomAgent/1.0"
+            assert spec.extra_headers.len() == 2u64
+            assert spec.extra_headers[0].0 == "Authorization" && spec.extra_headers[0].1 == "Bearer tok"
+            assert spec.extra_headers[1].0 == "X-Custom" && spec.extra_headers[1].1 == "val:with:colon"
+            assert !spec.has_content_type
+        }
+        .Err(_) => assert false,
+    }
+
+    // Also test stream defaults.
+    match validate_fetch_headers([("X-Fetch-URL", "https://www.youtube.com/results?search_query=echo")], true) {
+        .Ok(spec) => {
+            assert spec.max_bytes == 3_145_728u64
+            assert spec.timeout_ms == 4_500u64
+        }
+        .Err(_) => assert false,
+    }
+}
+
+test "fetch gateway end-to-end health, GET/POST, truncation, errors, early stream disconnect, and metrics" {
+    provide { std.sys.Host, std.sys.Threads.Live, std.os.Libc, BiscuitSys } {
+        let big_body: Vec<u8> = []
+        let bi: u64 = 0u64
+        while bi < 2048u64 {
+            big_body.push(65u8) // 'A'
+            bi += 1u64
+        }
+        let stream_body: Vec<u8> = []
+        let si: u64 = 0u64
+        while si < 131_072u64 {
+            stream_body.push(89u8) // 'Y'
+            si += 1u64
+        }
+
+        let cfg = http.ClientStubConfig.empty()
+            .with_chunk_size(16_384u64)
+            .with_route(http.StubRoute.text(http.Method.Get, http.StubMatch.Exact { path: "/get-ok" }, 200u16, "hello-get"))
+            .with_route(http.StubRoute.text(http.Method.Post, http.StubMatch.Exact { path: "/post-ok" }, 201u16, "{\"done\":true}"))
+            .with_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Exact { path: "/big" }, 200u16, http.ClientHeaders.new(), move big_body))
+            .with_route(http.StubRoute.ok(http.Method.Get, http.StubMatch.Exact { path: "/stream" }, 200u16, http.ClientHeaders.new(), move stream_body))
+            .with_route(http.StubRoute.err(http.Method.Get, http.StubMatch.Exact { path: "/timeout" }, http.RequestError.Timeout { phase: http.TimeoutPhase.Header }))
+            .with_route(http.StubRoute.err(http.Method.Get, http.StubMatch.Exact { path: "/tls-fail" }, http.RequestError.Tls { kind: http.TlsErrorKind.UnknownCa, detail: "bad ca" }))
+
+        provide { http.Client.Stub(move cfg), FetchPoolCtrl.None } {
+            let .Ok(listener) = try std.os.tcp_listen(0x7F00_0001u32, 0u16, 16i32) else { assert false; return }
+            let .Ok(port) = try std.os.port_of(listener) else { assert false; return }
+            let site = make_test_site("127.0.0.1:19901")
+
+            // 1. GET /internal/fetch/health
+            let c1 = std.sys.Thread.spawn(port, std.sys.Thread.Options { name: .Some("fg-t1") }, { move p =>
+                fetch_test_roundtrip(p, "GET /internal/fetch/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            })
+            let .Ok(t1) = c1 else { assert false; return }
+            let .Ok(cfd1) = try std.os.accept(listener) else { assert false; return }
+            handle_fetch_connection(move cfd1, site)
+            let r1 = std.sys.Thread.join(move t1)
+            assert r1.starts_with("HTTP/1.1 200 OK\r\n")
+            assert r1.contains("\"ok\":true")
+            assert r1.contains("\"engine\":\"blood-tls13\"")
+
+            // 2. POST /internal/fetch (GET with custom headers)
+            let c2 = std.sys.Thread.spawn(port, std.sys.Thread.Options { name: .Some("fg-t2") }, { move p =>
+                fetch_test_roundtrip(
+                    p,
+                    "POST /internal/fetch HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Fetch-URL: https://example.com/get-ok\r\nX-Fetch-Header-1: X-Test: one\r\nX-Fetch-User-Agent: BiscuitTest/1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+            })
+            let .Ok(t2) = c2 else { assert false; return }
+            let .Ok(cfd2) = try std.os.accept(listener) else { assert false; return }
+            handle_fetch_connection(move cfd2, site)
+            let r2 = std.sys.Thread.join(move t2)
+            assert r2.starts_with("HTTP/1.1 200 OK\r\n")
+            assert fetch_test_hdr_val(r2, "x-upstream-status") == "200"
+            assert fetch_test_hdr_val(r2, "x-fetch-engine") == "blood-tls13"
+            assert fetch_test_hdr_val(r2, "x-fetch-reused") == "0"
+            assert fetch_test_hdr_val(r2, "x-fetch-truncated") == "0"
+            assert r2.ends_with("\r\n\r\nhello-get")
+
+            // 3. POST /internal/fetch (POST with JSON body)
+            let c3 = std.sys.Thread.spawn(port, std.sys.Thread.Options { name: .Some("fg-t3") }, { move p =>
+                fetch_test_roundtrip(
+                    p,
+                    "POST /internal/fetch HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Fetch-URL: https://example.com/post-ok\r\nX-Fetch-Method: POST\r\nX-Fetch-Header-1: Authorization: Bearer sec\r\nContent-Length: 10\r\nConnection: close\r\n\r\n{\"q\":\"hi\"}",
+                )
+            })
+            let .Ok(t3) = c3 else { assert false; return }
+            let .Ok(cfd3) = try std.os.accept(listener) else { assert false; return }
+            handle_fetch_connection(move cfd3, site)
+            let r3 = std.sys.Thread.join(move t3)
+            assert r3.starts_with("HTTP/1.1 200 OK\r\n")
+            assert fetch_test_hdr_val(r3, "x-upstream-status") == "201"
+            assert r3.ends_with("\r\n\r\n{\"done\":true}")
+
+            // Verify stub captured custom headers, UA, and auto Content-Type: application/json.
+            let recorded = http.ClientStubCtrl.requests()
+            assert recorded.len() == 2u64
+            assert recorded[0].headers.get("X-Test") == .Some("one")
+            assert recorded[0].headers.get("User-Agent") == .Some("BiscuitTest/1")
+            assert recorded[1].headers.get("Authorization") == .Some("Bearer sec")
+            assert recorded[1].headers.get("Content-Type") == .Some("application/json")
+            assert recorded[1].body.len() == 10u64
+
+            // 4. Truncation at X-Fetch-Max-Bytes=1024 on 2048-byte response.
+            let c4 = std.sys.Thread.spawn(port, std.sys.Thread.Options { name: .Some("fg-t4") }, { move p =>
+                fetch_test_roundtrip(
+                    p,
+                    "POST /internal/fetch HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Fetch-URL: https://example.com/big\r\nX-Fetch-Max-Bytes: 1024\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+            })
+            let .Ok(t4) = c4 else { assert false; return }
+            let .Ok(cfd4) = try std.os.accept(listener) else { assert false; return }
+            handle_fetch_connection(move cfd4, site)
+            let r4 = std.sys.Thread.join(move t4)
+            assert r4.starts_with("HTTP/1.1 200 OK\r\n")
+            assert fetch_test_hdr_val(r4, "x-fetch-truncated") == "1"
+            assert fetch_test_hdr_val(r4, "content-length") == "1024"
+
+            // 5. Upstream timeout -> 504.
+            let c5 = std.sys.Thread.spawn(port, std.sys.Thread.Options { name: .Some("fg-t5") }, { move p =>
+                fetch_test_roundtrip(
+                    p,
+                    "POST /internal/fetch HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Fetch-URL: https://example.com/timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+            })
+            let .Ok(t5) = c5 else { assert false; return }
+            let .Ok(cfd5) = try std.os.accept(listener) else { assert false; return }
+            handle_fetch_connection(move cfd5, site)
+            let r5 = std.sys.Thread.join(move t5)
+            assert r5.starts_with("HTTP/1.1 504 Gateway Timeout\r\n")
+            assert fetch_test_hdr_val(r5, "x-fetch-error") == "timeout"
+
+            // 6. Upstream TLS error -> 502.
+            let c6 = std.sys.Thread.spawn(port, std.sys.Thread.Options { name: .Some("fg-t6") }, { move p =>
+                fetch_test_roundtrip(
+                    p,
+                    "POST /internal/fetch HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Fetch-URL: https://example.com/tls-fail\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+            })
+            let .Ok(t6) = c6 else { assert false; return }
+            let .Ok(cfd6) = try std.os.accept(listener) else { assert false; return }
+            handle_fetch_connection(move cfd6, site)
+            let r6 = std.sys.Thread.join(move t6)
+            assert r6.starts_with("HTTP/1.1 502 Bad Gateway\r\n")
+            assert fetch_test_hdr_val(r6, "x-fetch-error") == "tls"
+
+            // 7. Validation error -> 400.
+            let c7 = std.sys.Thread.spawn(port, std.sys.Thread.Options { name: .Some("fg-t7") }, { move p =>
+                fetch_test_roundtrip(
+                    p,
+                    "POST /internal/fetch HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Fetch-URL: http://insecure.example/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+            })
+            let .Ok(t7) = c7 else { assert false; return }
+            let .Ok(cfd7) = try std.os.accept(listener) else { assert false; return }
+            handle_fetch_connection(move cfd7, site)
+            let r7 = std.sys.Thread.join(move t7)
+            assert r7.starts_with("HTTP/1.1 400 Bad Request\r\n")
+
+            // 8. Streaming with early client disconnect (must close body handle cleanly and NOT bump errors).
+            let c8 = std.sys.Thread.spawn(port, std.sys.Thread.Options { name: .Some("fg-t8") }, { move p =>
+                let sa = std.sys.SocketAddr.localhost(p)
+                let fd = try { std.sys.Net.connect(sa, .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }))? } catch { _ => return false }
+                let req = "POST /internal/fetch-stream HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Fetch-URL: https://example.com/stream\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                let rb: [u8] = req
+                let _ = try std.sys.Net.send(fd, rb)
+                let rx = std.bytes.Bytes.with_capacity(512u64)
+                let _ = try std.sys.Net.recv_upto(fd, mut rx, 512u64)
+                let head = try { std.bytes.to_str(rx.view_of())? } catch { std.Malformed { .. } => "" }
+                std.sys.Net.close_quiet(move fd)
+                head.starts_with("HTTP/1.1 200 OK\r\n") && head.contains("X-Fetch-Engine: blood-tls13")
+            })
+            let .Ok(t8) = c8 else { assert false; return }
+            let .Ok(cfd8) = try std.os.accept(listener) else { assert false; return }
+            handle_fetch_connection(move cfd8, site)
+            let ok8 = std.sys.Thread.join(move t8)
+            assert ok8
+
+            // Every linear BodyHandle MUST be closed!
+            assert http.ClientStubCtrl.open_body_count() == 0u64
+
+            // Verify Prometheus metrics include all 6 biscuit_fetch_* metrics.
+            let mreq = HttpRequest { method: "GET", path: "/metrics", query: "", headers: [], body: [], remote_addr: "127.0.0.1:1234" }
+            let mresp = handle_metrics_request(site, mreq)
+            assert mresp.status == 200u16
+            let mtxt = try { std.bytes.to_str(mresp.body.view_of())? } catch { std.Malformed { .. } => "" }
+            assert mtxt.contains("biscuit_fetch_requests_total 6\n")
+            assert mtxt.contains("biscuit_fetch_errors_total 2\n")
+            assert mtxt.contains("biscuit_fetch_bytes_rx_total ")
+            assert mtxt.contains("biscuit_fetch_pool_dials_total 0\n")
+            assert mtxt.contains("biscuit_fetch_pool_reuses_total 0\n")
+            assert mtxt.contains("biscuit_fetch_pool_idle_connections 0\n")
+
+            std.sys.Net.close_quiet(move listener)
+            site.drop()
+        }
+    }
+}

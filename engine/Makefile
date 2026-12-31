@@ -23,6 +23,7 @@ BUILD_DIR := build
 NATIVE_BIN := $(BUILD_DIR)/biscuit-llm
 TEST_BIN := $(BUILD_DIR)/test_engine
 TOOLS_TEST_BIN := $(BUILD_DIR)/test_tools
+TOOLS_RICH_TEST_BIN := $(BUILD_DIR)/test_tools_rich
 ARM64_BIN := $(BUILD_DIR)/biscuit-llm-arm64
 
 .PHONY: all native aarch64 check-isa test clean
@@ -32,7 +33,7 @@ all: native aarch64
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
 
-native: $(NATIVE_BIN) $(TEST_BIN) $(TOOLS_TEST_BIN)
+native: $(NATIVE_BIN) $(TEST_BIN) $(TOOLS_TEST_BIN) $(TOOLS_RICH_TEST_BIN)
 
 $(NATIVE_BIN): $(SRCS) src/main.c $(HEADERS) | $(BUILD_DIR)
 	$(CC) $(NATIVE_CFLAGS) $(SRCS) src/main.c -o $@ $(NATIVE_LDFLAGS)
@@ -42,6 +43,9 @@ $(TEST_BIN): $(SRCS) tests/test_engine.c $(HEADERS) | $(BUILD_DIR)
 
 $(TOOLS_TEST_BIN): src/flash_index.c src/tools.c tests/test_tools.c src/flash_index.h src/tools.h | $(BUILD_DIR)
 	$(CC) $(NATIVE_CFLAGS) src/flash_index.c src/tools.c tests/test_tools.c -o $@ $(NATIVE_LDFLAGS)
+
+$(TOOLS_RICH_TEST_BIN): src/flash_index.c src/tools.c tests/test_tools_rich.c src/flash_index.h src/tools.h | $(BUILD_DIR)
+	$(CC) $(NATIVE_CFLAGS) src/flash_index.c src/tools.c tests/test_tools_rich.c -o $@ $(NATIVE_LDFLAGS)
 
 aarch64: $(ARM64_BIN) check-isa
 
@@ -71,6 +75,7 @@ check-isa: $(ARM64_BIN)
 test: native
 	./$(TEST_BIN)
 	./$(TOOLS_TEST_BIN)
+	./$(TOOLS_RICH_TEST_BIN)
 	python3 tests/test_parity.py
 
 clean:

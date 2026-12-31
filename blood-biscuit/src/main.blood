@@ -256,6 +256,9 @@ priv fn parse_cli(mut cfg: SiteConfig) -> bool needs { std.sys.Env, std.sys.Stdi
         } else if arg == "--metrics" {
             i += 1u64
             match std.sys.Env.arg(i) { .Some(v) => { cfg.metrics_addr = v }, .None => () }
+        } else if arg == "--fetch-addr" {
+            i += 1u64
+            match std.sys.Env.arg(i) { .Some(v) => { cfg.fetch_addr = v }, .None => () }
         }
         i += 1u64
     }
@@ -341,6 +344,8 @@ pub fn main() {
 
         let listen_addr = cfg.listen_addr.clone()
         let metrics_addr = cfg.metrics_addr.clone()
+        let fetch_addr = cfg.fetch_addr.clone()
+        let ca_bundle_path = cfg.ca_bundle_path.clone()
         let frame_path = cfg.ring_device.clone()
         let i2c_path = cfg.ring_i2c.clone()
         let leds_root = cfg.ring_leds.clone()
@@ -452,16 +457,35 @@ pub fn main() {
 
         std.sys.Stdio.eprintln("blood-biscuit: ready (engine=blood 0.0.26)")
 
-        // Wait cleanly for SIGINT/SIGTERM or operator-initiated shutdown.
-        while !site.is_shutdown() {
-            match try std.sys.Signals.wait(sig_watcher, .Some(250_000_000u64)) {
-                .Ok(.Some(_sig)) => {
-                    std.sys.Stdio.eprintln("blood-biscuit: shutting down gracefully")
-                    site.request_shutdown()
-                    break
+        // 8. Loopback-only pure-Blood pooled TLS 1.3 egress fetch gateway + graceful signal wait.
+        // Wired inside `main` so host-capability layers (`PoolTasks`, `Client.Reactor`,
+        // `HostLookup.Cached`) satisfy Blood's entry-point capability rule.
+        if fetch_gateway_enabled(fetch_addr) {
+            let ca_pem = load_biscuit_ca_pem(ca_bundle_path)
+            let reactor_cfg = fetch_reactor_config()
+            let redirect_cfg = fetch_redirect_config()
+            let fg_res: Result<(), std.sys.IoError> = try {
+                provide {
+                    std.tasks.PoolTasks,
+                    BiscuitTlsRoots(ca_pem),
+                    http.DnsLookup,
+                    http.HostLookup.Cached(FETCH_DNS_TTL_NS),
+                    http.Client.Reactor(reactor_cfg),
+                    http.Client.Decompress(FETCH_STREAM_DEFAULT_MAX_BYTES),
+                    http.Client.Redirects(redirect_cfg),
+                } {
+                    run_fetch_gateway_and_wait_shutdown(site, fetch_addr, sig_watcher)
                 }
-                _ => ()
             }
+            match fg_res {
+                .Ok(()) => (),
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("blood-biscuit: fetch-gw init failed: ${e}")
+                    wait_for_shutdown_signal(site, sig_watcher)
+                }
+            }
+        } else {
+            wait_for_shutdown_signal(site, sig_watcher)
         }
 
         for t in move threads {

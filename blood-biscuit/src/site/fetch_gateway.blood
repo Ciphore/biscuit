@@ -1,0 +1,1175 @@
+namespace biscuit
+
+// Pure-Blood pooled TLS 1.3 egress fetch gateway bound strictly to loopback.
+// Eliminates `fork()`/`execv()` of static `curl` from `biscuit-llm-arm64` by sharing one
+// `http.Client.Reactor` connection pool, 5-min DNS cache, and parsed X.509 trust store.
+// Structurally unreachable from LAN or Cloudflare Tunnel (never registered on `router.blood`).
+
+priv const FETCH_MAX_HDR_BYTES: u64 = 16_384u64
+priv const FETCH_MAX_REQ_BODY_BYTES: u64 = 65_536u64
+priv const FETCH_MAX_HEADERS: u64 = 64u64
+priv const FETCH_READ_TIMEOUT_NS: u64 = 1_000_000_000u64
+priv const FETCH_WRITE_TIMEOUT_NS: u64 = 5_000_000_000u64
+priv const FETCH_DEFAULT_TIMEOUT_MS: u64 = 4_500u64
+priv const FETCH_MIN_TIMEOUT_MS: u64 = 250u64
+priv const FETCH_MAX_TIMEOUT_MS: u64 = 8_000u64
+priv const FETCH_CONNECT_CAP_MS: u64 = 2_500u64
+priv const FETCH_DEFAULT_MAX_BYTES: u64 = 32_768u64
+priv const FETCH_MIN_MAX_BYTES: u64 = 1_024u64
+priv const FETCH_MAX_MAX_BYTES: u64 = 524_288u64
+pub const FETCH_STREAM_DEFAULT_MAX_BYTES: u64 = 3_145_728u64
+priv const FETCH_STREAM_MIN_MAX_BYTES: u64 = 4_096u64
+priv const FETCH_STREAM_MAX_MAX_BYTES: u64 = 3_145_728u64
+priv const FETCH_READ_CHUNK_BYTES: u64 = 16_384u64
+pub const FETCH_DNS_TTL_NS: u64 = 300_000_000_000u64
+priv const FETCH_WORKER_COUNT: u64 = 3u64
+priv const FETCH_QUEUE_CAP: u64 = 16u64
+priv const FETCH_TOK_LISTEN: u64 = 1u64
+priv const FETCH_TOK_WAKE: u64 = 2u64
+priv const FETCH_SYNC_TIMEOUT_NS: u64 = 50_000_000u64
+priv const FETCH_DEFAULT_UA: str = "ProjectBiscuit/2.1 (https://github.com/Ciphore/biscuit)"
+
+/// Whether `ECHO_FETCH_ADDR` / `--fetch-addr` enables the loopback fetch gateway.
+pub fn fetch_gateway_enabled(addr: str) -> bool {
+    let t = addr.trim()
+    t.len > 0u64 && t != "off" && t != "0"
+}
+
+/// Default `ClientReactorConfig` for the pure-Blood pooled TLS 1.3 egress fetch gateway.
+pub fn fetch_reactor_config() -> http.ClientReactorConfig {
+    http.ClientReactorConfig {
+        allow_http: false,
+        allow_private_ips: false,
+        max_idle_per_host: 4u64,
+        max_idle_total: 16u64,
+        idle_pool_timeout_ms: 45_000u64,
+        max_conns_per_host: 4u64,
+        max_in_flight: .Some(16u64),
+    }
+}
+
+/// Default `RedirectConfig` for the pure-Blood pooled TLS 1.3 egress fetch gateway.
+pub fn fetch_redirect_config() -> http.RedirectConfig {
+    http.RedirectConfig {
+        max_redirects: 2u32,
+        strip_sensitive_cross_origin: true,
+        allow_https_downgrade: false,
+    }
+}
+
+/// Preloads a PEM CA bundle from `ca_path` (if non-empty) or standard Linux CA paths.
+/// Returns `None` when none are readable so `BiscuitTlsRoots` delegates to `std.sys.TlsRoots`.
+pub fn load_biscuit_ca_pem(ca_path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if ca_path.len > 0u64 {
+        let pem = std.bytes.Bytes.new()
+        let ok = try {
+            std.sys.Fs.read_into(ca_path, mut pem)?
+            pem.len() > 0u64
+        } catch {
+            _ => false,
+        }
+        if ok {
+            return .Some(std.bytes.Bytes.into_vec(move pem))
+        }
+    }
+    if std.os.linux() {
+        let cands: [str; 3] = [
+            "/data/local/ai/cacert.pem",
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/ssl/cert.pem",
+        ]
+        let pem = std.bytes.Bytes.new()
+        for i in 0u64..cands.len {
+            pem.clear()
+            let ok = try {
+                std.sys.Fs.read_into(cands[i], mut pem)?
+                pem.len() > 0u64
+            } catch {
+                _ => false,
+            }
+            if ok {
+                return .Some(std.bytes.Bytes.into_vec(move pem))
+            }
+        }
+    }
+    .None
+}
+
+/// Custom CA roots layer wrapping the enclosing `std.sys.TlsRoots` (`std.sys.Host` on macOS).
+/// Serves the preloaded PEM bundle when present, otherwise delegates to the OS trust store.
+pub layer BiscuitTlsRoots(ca_pem: Option<Vec<u8>>): std.sys.TlsRoots needs { std.sys.TlsRoots } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        match ca_pem {
+            .Some(raw) => {
+                let bytes = std.bytes.Bytes.with_capacity(raw.len())
+                bytes.push_bytes(raw.view_of())
+                std.sys.RootSource.Pem { bytes }
+            }
+            .None => std.sys.TlsRoots.system_roots()?,
+        }
+    }
+}
+
+priv struct FetchPoolBridgeState {
+    pub dials: u64,
+    pub reuses: u64,
+    pub idle: u64,
+    pub closed: bool,
+    pub wait_flag: std.sync.Shared<std.sync.WaitFlag>,
+}
+
+/// Thread-safe bridge letting forked workers request fresh `http.ClientReactorCtrl` snapshots
+/// from the owning main thread (since `http.ClientReactorCtrl` is non-shareable).
+pub struct FetchPoolBridge {
+    priv state: std.sync.Shared<std.sync.Mutex<FetchPoolBridgeState>>,
+    priv waker: std.sys.Waker,
+}
+
+pub fn FetchPoolBridge.new(move waker: std.sys.Waker) -> FetchPoolBridge {
+    let st = FetchPoolBridgeState {
+        dials: 0u64,
+        reuses: 0u64,
+        idle: 0u64,
+        closed: false,
+        wait_flag: std.sync.Shared.new(std.sync.WaitFlag.new()),
+    }
+    FetchPoolBridge {
+        state: std.sync.Shared.new(std.sync.Mutex.new(move st)),
+        waker,
+    }
+}
+
+pub fn FetchPoolBridge.share(b: FetchPoolBridge) -> FetchPoolBridge {
+    FetchPoolBridge {
+        state: std.sync.Shared.share(b.state),
+        waker: b.waker.share(),
+    }
+}
+
+pub fn FetchPoolBridge.close(b: FetchPoolBridge) {
+    let old_flag: std.sync.Shared<std.sync.WaitFlag> = std.sync.Shared.with(b.state, { m =>
+        std.sync.Mutex.with(m, { mut st =>
+            st.closed = true
+            std.mem.replace(mut st.wait_flag, std.sync.Shared.new(std.sync.WaitFlag.new()))
+        })
+    })
+    std.sync.Shared.with(old_flag, { wf => wf.notify_all() })
+    std.sync.Shared.release(move old_flag)
+}
+
+pub fn FetchPoolBridge.drop(move b: FetchPoolBridge) {
+    let FetchPoolBridge { state, waker } = move b
+    std.sys.Waker.release(move waker)
+    std.sync.Shared.release_with(move state, { move m =>
+        let st = std.sync.Mutex.into_inner(move m)
+        std.sync.Shared.release(move st.wait_flag)
+    })
+}
+
+priv fn fetch_bridge_sync_and_read(b: FetchPoolBridge) -> (u64, u64, u64) {
+    let flag_opt: Option<std.sync.Shared<std.sync.WaitFlag>> = std.sync.Shared.with(b.state, { m =>
+        std.sync.Mutex.with(m, { mut st =>
+            if st.closed {
+                .None
+            } else {
+                .Some(std.sync.Shared.share(st.wait_flag))
+            }
+        })
+    })
+    match move flag_opt {
+        .Some(flag) => {
+            b.waker.wake()
+            let _ = std.sync.Shared.with(flag, { wf => wf.wait_timeout(FETCH_SYNC_TIMEOUT_NS) })
+            std.sync.Shared.release(move flag)
+        }
+        .None => (),
+    }
+    std.sync.Shared.with(b.state, { m =>
+        std.sync.Mutex.with(m, { st => (st.dials, st.reuses, st.idle) })
+    })
+}
+
+pub fn fetch_bridge_publish(b: FetchPoolBridge, site: SharedSite, dials: u64, reuses: u64, idle: u64) {
+    std.sync.Shared.with(site.atomics, { a =>
+        std.sync.Atomic.store(a.fetch_pool_dials, dials, std.sync.Ordering.Relaxed)
+        std.sync.Atomic.store(a.fetch_pool_reuses, reuses, std.sync.Ordering.Relaxed)
+        std.sync.Atomic.store(a.fetch_pool_idle, idle, std.sync.Ordering.Relaxed)
+    })
+    let old_flag: std.sync.Shared<std.sync.WaitFlag> = std.sync.Shared.with(b.state, { m =>
+        std.sync.Mutex.with(m, { mut st =>
+            st.dials = dials
+            st.reuses = reuses
+            st.idle = idle
+            std.mem.replace(mut st.wait_flag, std.sync.Shared.new(std.sync.WaitFlag.new()))
+        })
+    })
+    std.sync.Shared.with(old_flag, { wf => wf.notify_all() })
+    std.sync.Shared.release(move old_flag)
+}
+
+/// Thin pool-telemetry seam so production wires `FetchPoolBridge` and unit tests wire `None`.
+pub shareable service FetchPoolCtrl {
+    fn snapshot() -> (u64, u64, u64);
+}
+
+pub layer FetchPoolCtrl.FromBridge(bridge: FetchPoolBridge): FetchPoolCtrl {
+    fn snapshot() -> (u64, u64, u64) {
+        fetch_bridge_sync_and_read(bridge)
+    }
+}
+
+pub layer FetchPoolCtrl.None: FetchPoolCtrl {
+    fn snapshot() -> (u64, u64, u64) {
+        (0u64, 0u64, 0u64)
+    }
+}
+
+priv fn fetch_ipv4_is_loopback(v4: std.sys.Ipv4Addr) -> bool {
+    v4.octets()[0] == 127u8
+}
+
+priv fn fetch_ipv6_is_loopback(v6: std.sys.Ipv6Addr) -> bool {
+    let b = v6.octets()
+    let i: u64 = 0u64
+    while i < 15u64 {
+        if b[i] != 0u8 { return false }
+        i += 1u64
+    }
+    b[15] == 1u8
+}
+
+/// Parses a loopback-only bind address (`127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>`).
+/// Rejects unspecified (`0.0.0.0:...`, `:8083`), LAN IPs, and port `0`.
+pub fn parse_loopback_fetch_addr(addr: str) -> Option<std.sys.SocketAddr> {
+    let t = addr.trim()
+    if t.len == 0u64 || t.starts_with(":") {
+        return .None
+    }
+    if t.starts_with("localhost:") {
+        let port_str = t[10u64 .. t.len].trim()
+        if port_str.len == 0u64 { return .None }
+        let port_u64 = try { std.num.parse_u64(port_str)? } catch { _ => return .None }
+        if port_u64 == 0u64 || port_u64 > 65_535u64 { return .None }
+        return .Some(std.sys.SocketAddr.localhost(port_u64.to_u16()))
+    }
+    let sa = try { std.sys.SocketAddr.parse(t)? } catch { _ => return .None }
+    if sa.port() == 0u16 {
+        return .None
+    }
+    match sa.ip() {
+        std.sys.IpAddr.V4(v4) => {
+            if fetch_ipv4_is_loopback(v4) { .Some(sa) } else { .None }
+        }
+        std.sys.IpAddr.V6(v6) => {
+            if fetch_ipv6_is_loopback(v6) { .Some(sa) } else { .None }
+        }
+    }
+}
+
+priv fn fetch_find_hdr_end(buf: [u8]) -> Option<u64> {
+    if buf.len < 4u64 { return .None }
+    let i: u64 = 0u64
+    while i + 3u64 < buf.len {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn fetch_remaining_ns(deadline_ns: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns { 0u64 } else { deadline_ns - now }
+}
+
+priv fn fetch_has_ctrl_or_space(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len {
+        let b = s.byte(i)
+        if b <= 0x20u8 || b == 0x7fu8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn fetch_has_crlf_or_nul(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len {
+        let b = s.byte(i)
+        if b == 13u8 || b == 10u8 || b == 0u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn fetch_sanitize_err_hdr(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(if s.len < 120u64 { s.len } else { 120u64 })
+    let i: u64 = 0u64
+    while i < s.len && out.len() < 120u64 {
+        let b = s.byte(i)
+        if b >= 0x20u8 && b < 0x7fu8 {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    if out.len() == 0u64 { return "upstream_error" }
+    try { std.bytes.to_str(out.view_of())? } catch { std.Malformed { .. } => "upstream_error" }
+}
+
+priv fn fetch_clamp_u64(v: u64, lo: u64, hi: u64) -> u64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn fetch_parse_u64_or(s: str, fallback: u64) -> u64 {
+    let t = s.trim()
+    if t.len == 0u64 { return fallback }
+    try { std.num.parse_u64(t)? } catch { _ => fallback }
+}
+
+priv fn fetch_hdr_get_ci(headers: Vec<(str, str)>, name_low: str) -> Option<str> {
+    for pair in headers {
+        let (k, v) = pair
+        if ascii_lower_str(k) == name_low {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+priv fn fetch_is_forbidden_header(name_low: str) -> bool {
+    name_low == "host"
+        || name_low == "content-length"
+        || name_low == "transfer-encoding"
+        || name_low == "connection"
+}
+
+priv fn fetch_parse_custom_header(raw: str) -> Result<(str, str), str> {
+    if fetch_has_crlf_or_nul(raw) {
+        return .Err("invalid_header_chars")
+    }
+    let colon_opt: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < raw.len {
+        if raw.byte(i) == 58u8 {
+            colon_opt = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    let .Some(colon) = colon_opt else {
+        return .Err("invalid_header_format")
+    }
+    let name = raw[0u64 .. colon].trim()
+    let val = raw[colon + 1u64 .. raw.len].trim()
+    if name.len == 0u64 {
+        return .Err("empty_header_name")
+    }
+    let name_low = ascii_lower_str(name)
+    if fetch_is_forbidden_header(name_low) {
+        return .Err("forbidden_header")
+    }
+    .Ok((name.clone(), val.clone()))
+}
+
+pub struct ParsedFetchSpec {
+    pub url: str,
+    pub method: http.Method,
+    pub timeout_ms: u64,
+    pub max_bytes: u64,
+    pub user_agent: str,
+    pub extra_headers: Vec<(str, str)>,
+    pub has_content_type: bool,
+}
+
+/// Validates `X-Fetch-*` request headers for buffered (`/internal/fetch`) or streaming
+/// (`/internal/fetch-stream`) requests.
+pub fn validate_fetch_headers(headers: Vec<(str, str)>, is_stream: bool) -> Result<ParsedFetchSpec, str> {
+    let url_opt = fetch_hdr_get_ci(headers, "x-fetch-url")
+    let .Some(url) = url_opt else {
+        return .Err("missing_url")
+    }
+    if url.len <= 8u64 || !url.starts_with("https://") {
+        return .Err("invalid_url_scheme")
+    }
+    if fetch_has_ctrl_or_space(url) {
+        return .Err("invalid_url_chars")
+    }
+
+    let method_raw = match fetch_hdr_get_ci(headers, "x-fetch-method") {
+        .Some(m) => ascii_lower_str(m.trim()),
+        .None => "get",
+    }
+    let method = if method_raw.len == 0u64 || method_raw == "get" {
+        http.Method.Get
+    } else if method_raw == "post" {
+        http.Method.Post
+    } else {
+        return .Err("disallowed_method")
+    }
+
+    let timeout_ms = match fetch_hdr_get_ci(headers, "x-fetch-timeout-ms") {
+        .Some(ts) => fetch_clamp_u64(fetch_parse_u64_or(ts, FETCH_DEFAULT_TIMEOUT_MS), FETCH_MIN_TIMEOUT_MS, FETCH_MAX_TIMEOUT_MS),
+        .None => FETCH_DEFAULT_TIMEOUT_MS,
+    }
+
+    let (def_max, min_max, hi_max) = if is_stream {
+        (FETCH_STREAM_DEFAULT_MAX_BYTES, FETCH_STREAM_MIN_MAX_BYTES, FETCH_STREAM_MAX_MAX_BYTES)
+    } else {
+        (FETCH_DEFAULT_MAX_BYTES, FETCH_MIN_MAX_BYTES, FETCH_MAX_MAX_BYTES)
+    }
+    let max_bytes = match fetch_hdr_get_ci(headers, "x-fetch-max-bytes") {
+        .Some(ms) => fetch_clamp_u64(fetch_parse_u64_or(ms, def_max), min_max, hi_max),
+        .None => def_max,
+    }
+
+    let user_agent = match fetch_hdr_get_ci(headers, "x-fetch-user-agent") {
+        .Some(ua) => {
+            let trimmed = ua.trim()
+            if trimmed.len == 0u64 {
+                FETCH_DEFAULT_UA
+            } else {
+                if fetch_has_crlf_or_nul(trimmed) {
+                    return .Err("invalid_user_agent")
+                }
+                trimmed.clone()
+            }
+        }
+        .None => FETCH_DEFAULT_UA,
+    }
+
+    let extra_headers: Vec<(str, str)> = []
+    let has_content_type = false
+    let hnames: [str; 2] = ["x-fetch-header-1", "x-fetch-header-2"]
+    for i in 0u64..hnames.len {
+        match fetch_hdr_get_ci(headers, hnames[i]) {
+            .Some(raw) => {
+                if raw.trim().len == 0u64 { continue }
+                match fetch_parse_custom_header(raw) {
+                    .Ok((hk, hv)) => {
+                        if ascii_lower_str(hk) == "content-type" {
+                            has_content_type = true
+                        }
+                        extra_headers.push((hk, hv))
+                    }
+                    .Err(reason) => return .Err(reason),
+                }
+            }
+            .None => ()
+        }
+    }
+
+    .Ok(ParsedFetchSpec {
+        url,
+        method,
+        timeout_ms,
+        max_bytes,
+        user_agent,
+        extra_headers,
+        has_content_type,
+    })
+}
+
+priv fn build_upstream_request(spec: ParsedFetchSpec, move body: Vec<u8>) -> Result<http.ClientRequest, str> {
+    let connect_ms = if spec.timeout_ms < FETCH_CONNECT_CAP_MS { spec.timeout_ms } else { FETCH_CONNECT_CAP_MS }
+    let timeout = http.ClientTimeout {
+        connect_ms,
+        headers_ms: spec.timeout_ms,
+        idle_ms: spec.timeout_ms,
+        total_ms: spec.timeout_ms,
+    }
+    let creq = http.ClientRequest.new(spec.method, spec.url)
+        .with_timeout(timeout)
+        .with_max_response_bytes(FETCH_STREAM_DEFAULT_MAX_BYTES)
+
+    creq = try {
+        creq.with_header("User-Agent", spec.user_agent)?
+    } catch {
+        _ => return .Err("invalid_user_agent"),
+    }
+
+    for pair in spec.extra_headers {
+        let (k, v) = pair
+        creq = try {
+            creq.with_header(k, v)?
+        } catch {
+            _ => return .Err("invalid_header"),
+        }
+    }
+
+    if (spec.method is http.Method.Post) && body.len() > 0u64 {
+        if !spec.has_content_type {
+            creq = try {
+                creq.with_header("Content-Type", "application/json")?
+            } catch {
+                _ => return .Err("invalid_header"),
+            }
+        }
+        creq = creq.with_bytes_body(move body)
+    }
+    .Ok(move creq)
+}
+
+priv fn fetch_classify_client_error(err: http.ClientError) -> (u16, str) {
+    match err {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Timeout { .. } => (504u16, "timeout"),
+            http.RequestError.PrivateAddress { .. } => (502u16, "private_address"),
+            http.RequestError.Dns { .. } => (502u16, "dns"),
+            http.RequestError.Connect { .. } => (502u16, "connect"),
+            http.RequestError.Tls { .. } => (502u16, "tls"),
+            http.RequestError.Insecure => (502u16, "insecure"),
+            http.RequestError.Downgrade { .. } => (502u16, "downgrade"),
+            http.RequestError.InvalidUrl { .. } => (502u16, "invalid_url"),
+            http.RequestError.InvalidHeader { .. } => (502u16, "invalid_header"),
+            http.RequestError.BadRedirect { .. } => (502u16, "bad_redirect"),
+            http.RequestError.TooManyRedirects { .. } => (502u16, "too_many_redirects"),
+            http.RequestError.Cancelled => (502u16, "cancelled"),
+            http.RequestError.BodyRead { .. } => (502u16, "body_read"),
+            http.RequestError.Transport { .. } => (502u16, "transport"),
+        },
+        http.ClientError.Response { .. } => (502u16, "upstream_response"),
+    }
+}
+
+priv fn fetch_sync_pool_atomics(site: SharedSite) -> (u64, u64, u64) needs { FetchPoolCtrl } {
+    let (dials, reuses, idle) = FetchPoolCtrl.snapshot()
+    std.sync.Shared.with(site.atomics, { a =>
+        std.sync.Atomic.store(a.fetch_pool_dials, dials, std.sync.Ordering.Relaxed)
+        std.sync.Atomic.store(a.fetch_pool_reuses, reuses, std.sync.Ordering.Relaxed)
+        std.sync.Atomic.store(a.fetch_pool_idle, idle, std.sync.Ordering.Relaxed)
+    })
+    (dials, reuses, idle)
+}
+
+priv fn fetch_status_text(code: u16) -> str {
+    if code == 200u16 { "OK" }
+    else if code == 400u16 { "Bad Request" }
+    else if code == 404u16 { "Not Found" }
+    else if code == 405u16 { "Method Not Allowed" }
+    else if code == 502u16 { "Bad Gateway" }
+    else if code == 504u16 { "Gateway Timeout" }
+    else { "Error" }
+}
+
+priv fn fetch_write_all_fd(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    tok: std.sys.Token,
+    data: std.bytes.Bytes,
+    timeout_ns: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if data.len() == 0u64 { return true }
+    let ok_mod = try {
+        std.sys.Poll.modify_fd(mut poller, fd.borrow(), tok, std.sys.Interest.of(.Writable))?
+        true
+    } catch {
+        _ => false,
+    }
+    if !ok_mod { return false }
+    let deadline_ns = std.sys.Clock.now() + timeout_ns
+    let sent: u64 = 0u64
+    let total = data.len()
+    let evs: Vec<std.sys.PollEvent> = []
+    while sent < total {
+        let rem = fetch_remaining_ns(deadline_ns)
+        if rem == 0u64 { return false }
+        evs.clear()
+        let n_ev = try { std.sys.Poll.wait(mut poller, mut evs, .Some(rem))? } catch { _ => return false }
+        if n_ev == 0u64 { return false }
+        for ev in evs {
+            if ev.hangup || ev.error {
+                return false
+            }
+        }
+        match try std.sys.Net.send_from(fd, data, sent) {
+            .Ok(n) => {
+                if n == 0u64 { return false }
+                sent += n
+            }
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is std.sys.IoKind.WouldBlock { continue }
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn fetch_write_error_response(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    tok: std.sys.Token,
+    status: u16,
+    reason: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let safe_reason = fetch_sanitize_err_hdr(reason)
+    let out = std.bytes.Bytes.with_capacity(192u64)
+    out.push_str("HTTP/1.1 ${status} ${fetch_status_text(status)}\r\n")
+    out.push_str("X-Fetch-Error: ${safe_reason}\r\n")
+    out.push_str("Content-Length: 0\r\n")
+    out.push_str("Connection: close\r\n\r\n")
+    let _ = fetch_write_all_fd(fd, mut poller, tok, out, FETCH_WRITE_TIMEOUT_NS)
+}
+
+priv struct ParsedLoopbackReq {
+    pub method: str,
+    pub path: str,
+    pub headers: Vec<(str, str)>,
+    pub body: Vec<u8>,
+}
+
+priv enum FetchReadReqResult {
+    Ok { req: ParsedLoopbackReq },
+    Bad { status: u16, reason: str },
+    Closed,
+}
+
+priv fn fetch_parse_head_info(hdr_str: str) -> Result<(str, str, Vec<(str, str)>, u64), (u16, str)> {
+    let lines = hdr_str.split("\r\n")
+    if lines.len() == 0u64 {
+        return .Err((400u16, "empty_request"))
+    }
+    let req_line = lines[0]
+    let sp1: Option<u64> = .None
+    let sp2: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < req_line.len {
+        if req_line.byte(i) == 32u8 {
+            if sp1 is .None { sp1 = .Some(i) }
+            else if sp2 is .None { sp2 = .Some(i); break }
+        }
+        i += 1u64
+    }
+    let .Some(p1) = sp1 else { return .Err((400u16, "bad_request_line")) }
+    let .Some(p2) = sp2 else { return .Err((400u16, "bad_request_line")) }
+    let method = req_line[0u64 .. p1].clone()
+    let target = req_line[p1 + 1u64 .. p2].clone()
+    let (path, _query) = split_path_query(target)
+
+    let headers: Vec<(str, str)> = []
+    let content_len: u64 = 0u64
+    let li: u64 = 1u64
+    while li < lines.len() && headers.len() < FETCH_MAX_HEADERS {
+        let ln = lines[li]
+        li += 1u64
+        let colon_opt: Option<u64> = .None
+        let ci: u64 = 0u64
+        while ci < ln.len {
+            if ln.byte(ci) == 58u8 { colon_opt = .Some(ci); break }
+            ci += 1u64
+        }
+        let .Some(colon) = colon_opt else { continue }
+        let name = ln[0u64 .. colon].trim()
+        let val = ln[colon + 1u64 .. ln.len].trim()
+        let low = ascii_lower_str(name)
+        if low == "content-length" {
+            let parsed = try { std.num.parse_u64(val)? } catch { _ => return .Err((400u16, "bad_content_length")) }
+            content_len = parsed
+        }
+        headers.push((name, val))
+    }
+    if content_len > FETCH_MAX_REQ_BODY_BYTES {
+        return .Err((400u16, "request_body_too_large"))
+    }
+    .Ok((method, path, headers, content_len))
+}
+
+priv fn fetch_read_request(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    tok: std.sys.Token,
+) -> FetchReadReqResult needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline_ns = std.sys.Clock.now() + FETCH_READ_TIMEOUT_NS
+    let rx = std.bytes.Bytes.with_capacity(2048u64)
+    let hdr_end_opt: Option<u64> = .None
+    let evs: Vec<std.sys.PollEvent> = []
+
+    while hdr_end_opt is .None {
+        if rx.len() > FETCH_MAX_HDR_BYTES {
+            return .Bad { status: 400u16, reason: "headers_too_large" }
+        }
+        let rem = fetch_remaining_ns(deadline_ns)
+        if rem == 0u64 { return .Bad { status: 400u16, reason: "read_timeout" } }
+        evs.clear()
+        let n_ev = try { std.sys.Poll.wait(mut poller, mut evs, .Some(rem))? } catch { _ => return .Closed }
+        if n_ev == 0u64 { return .Bad { status: 400u16, reason: "read_timeout" } }
+        match try std.sys.Net.recv_upto(fd, mut rx, 4096u64) {
+            .Ok(n) => {
+                if n == 0u64 { return .Closed }
+                hdr_end_opt = fetch_find_hdr_end(rx.view_of())
+            }
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is std.sys.IoKind.WouldBlock { continue }
+                return .Closed
+            }
+        }
+    }
+
+    let .Some(hdr_end) = hdr_end_opt else { return .Closed }
+    if hdr_end > FETCH_MAX_HDR_BYTES {
+        return .Bad { status: 400u16, reason: "headers_too_large" }
+    }
+    let hdr_str = try { std.bytes.to_str(rx.view_of()[0u64 .. hdr_end])? } catch {
+        std.Malformed { .. } => return .Bad { status: 400u16, reason: "invalid_utf8_headers" },
+    }
+    let (method, path, headers, content_len) = match fetch_parse_head_info(hdr_str) {
+        .Ok(info) => info,
+        .Err((st, rsn)) => return .Bad { status: st, reason: rsn },
+    }
+
+    let body_start = hdr_end + 4u64
+    let need_total = body_start + content_len
+    while rx.len() < need_total {
+        let rem = fetch_remaining_ns(deadline_ns)
+        if rem == 0u64 { return .Bad { status: 400u16, reason: "body_read_timeout" } }
+        evs.clear()
+        let n_ev = try { std.sys.Poll.wait(mut poller, mut evs, .Some(rem))? } catch { _ => return .Closed }
+        if n_ev == 0u64 { return .Bad { status: 400u16, reason: "body_read_timeout" } }
+        let want = need_total - rx.len()
+        let chunk = if want < 8192u64 { want } else { 8192u64 }
+        match try std.sys.Net.recv_upto(fd, mut rx, chunk) {
+            .Ok(n) => {
+                if n == 0u64 { return .Bad { status: 400u16, reason: "truncated_body" } }
+            }
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is std.sys.IoKind.WouldBlock { continue }
+                return .Closed
+            }
+        }
+    }
+
+    let body: Vec<u8> = []
+    if content_len > 0u64 {
+        body.push_bytes(rx.view_of()[body_start .. body_start + content_len])
+    }
+    .Ok { req: ParsedLoopbackReq { method, path, headers, body } }
+}
+
+priv fn fetch_handle_health(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    tok: std.sys.Token,
+    site: SharedSite,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, FetchPoolCtrl } {
+    let _ = fetch_sync_pool_atomics(site)
+    let (reqs, errs, rx, dials, reuses, idle) = std.sync.Shared.with(site.atomics, { a =>
+        (
+            std.sync.Atomic.load(a.fetch_requests_total, std.sync.Ordering.Relaxed),
+            std.sync.Atomic.load(a.fetch_errors_total, std.sync.Ordering.Relaxed),
+            std.sync.Atomic.load(a.fetch_bytes_rx, std.sync.Ordering.Relaxed),
+            std.sync.Atomic.load(a.fetch_pool_dials, std.sync.Ordering.Relaxed),
+            std.sync.Atomic.load(a.fetch_pool_reuses, std.sync.Ordering.Relaxed),
+            std.sync.Atomic.load(a.fetch_pool_idle, std.sync.Ordering.Relaxed),
+        )
+    })
+    let json = "{\"ok\":true,\"engine\":\"blood-tls13\",\"requests\":${reqs},\"errors\":${errs},\"bytesRx\":${rx},\"dials\":${dials},\"reuses\":${reuses},\"idle\":${idle}}"
+    let out = std.bytes.Bytes.with_capacity(160u64 + json.len)
+    out.push_str("HTTP/1.1 200 OK\r\n")
+    out.push_str("Content-Type: application/json\r\n")
+    out.push_str("Connection: close\r\n")
+    out.push_str("Content-Length: ${json.len}\r\n\r\n")
+    out.push_str(json)
+    let _ = fetch_write_all_fd(fd, mut poller, tok, out, FETCH_WRITE_TIMEOUT_NS)
+}
+
+priv fn fetch_record_error(site: SharedSite) needs { FetchPoolCtrl } {
+    let _ = fetch_sync_pool_atomics(site)
+    std.sync.Shared.with(site.atomics, { a =>
+        let _ = std.sync.Atomic.fetch_add(a.fetch_requests_total, 1u64, std.sync.Ordering.Relaxed)
+        let _ = std.sync.Atomic.fetch_add(a.fetch_errors_total, 1u64, std.sync.Ordering.Relaxed)
+    })
+}
+
+priv fn fetch_record_success(site: SharedSite, rx_bytes: u64) -> u64 needs { FetchPoolCtrl } {
+    let (_, reuses, _) = fetch_sync_pool_atomics(site)
+    std.sync.Shared.with(site.atomics, { a =>
+        let _ = std.sync.Atomic.fetch_add(a.fetch_requests_total, 1u64, std.sync.Ordering.Relaxed)
+        if rx_bytes > 0u64 {
+            let _ = std.sync.Atomic.fetch_add(a.fetch_bytes_rx, rx_bytes, std.sync.Ordering.Relaxed)
+        }
+    })
+    reuses
+}
+
+priv fn fetch_handle_buffered(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    tok: std.sys.Token,
+    site: SharedSite,
+    move req: ParsedLoopbackReq,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Client, FetchPoolCtrl } {
+    let spec = match validate_fetch_headers(req.headers, false) {
+        .Ok(s) => s,
+        .Err(reason) => {
+            fetch_write_error_response(fd, mut poller, tok, 400u16, reason)
+            return
+        }
+    }
+    let max_bytes = spec.max_bytes
+    let creq = match build_upstream_request(spec, move req.body) {
+        .Ok(r) => move r,
+        .Err(reason) => {
+            fetch_write_error_response(fd, mut poller, tok, 400u16, reason)
+            return
+        }
+    }
+
+    let (_, reuses_before, _) = FetchPoolCtrl.snapshot()
+    let t0 = std.sys.Clock.now()
+    let opened = match try http.Client.open(creq) {
+        .Ok(o) => move o,
+        .Err(err) => {
+            let (st, rsn) = fetch_classify_client_error(err)
+            fetch_record_error(site)
+            fetch_write_error_response(fd, mut poller, tok, st, rsn)
+            return
+        }
+    }
+    let (up_status, _up_hdrs, body_handle) = http.OpenedResponse.into_parts(move opened)
+    let out_body: Vec<u8> = []
+    let truncated = false
+    let read_err_opt: Option<(u16, str)> = .None
+
+    loop {
+        if out_body.len() >= max_bytes {
+            // Probe 1 byte so exact-size bodies report X-Fetch-Truncated: 0.
+            match try http.Client.read_body(mut body_handle, 1u64) {
+                .Ok(chunk) => {
+                    if chunk.data.len() > 0u64 { truncated = true }
+                }
+                .Err(err) => {
+                    read_err_opt = .Some(fetch_classify_client_error(err))
+                }
+            }
+            break
+        }
+        match try http.Client.read_body(mut body_handle, FETCH_READ_CHUNK_BYTES) {
+            .Ok(chunk) => {
+                let n = chunk.data.len()
+                if n > 0u64 {
+                    let rem = max_bytes - out_body.len()
+                    if n > rem {
+                        out_body.push_bytes(chunk.data.view_of()[0u64 .. rem])
+                        truncated = true
+                        break
+                    }
+                    out_body.push_bytes(chunk.data.view_of())
+                }
+                if chunk.done { break }
+            }
+            .Err(err) => {
+                read_err_opt = .Some(fetch_classify_client_error(err))
+                break
+            }
+        }
+    }
+    http.Client.close_body(move body_handle) ?? ()
+
+    match read_err_opt {
+        .Some((st, rsn)) => {
+            fetch_record_error(site)
+            fetch_write_error_response(fd, mut poller, tok, st, rsn)
+            return
+        }
+        .None => ()
+    }
+
+    let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+    let reuses_after = fetch_record_success(site, out_body.len())
+    let reused_flag = if reuses_after > reuses_before { 1u64 } else { 0u64 }
+    let trunc_flag = if truncated { 1u64 } else { 0u64 }
+
+    let resp = std.bytes.Bytes.with_capacity(256u64 + out_body.len())
+    resp.push_str("HTTP/1.1 200 OK\r\n")
+    resp.push_str("X-Upstream-Status: ${up_status}\r\n")
+    resp.push_str("X-Fetch-Engine: blood-tls13\r\n")
+    resp.push_str("X-Fetch-Ms: ${elapsed_ms}\r\n")
+    resp.push_str("X-Fetch-Reused: ${reused_flag}\r\n")
+    resp.push_str("X-Fetch-Truncated: ${trunc_flag}\r\n")
+    resp.push_str("Content-Length: ${out_body.len()}\r\n")
+    resp.push_str("Connection: close\r\n\r\n")
+    if out_body.len() > 0u64 {
+        resp.push_bytes(out_body.view_of())
+    }
+    let _ = fetch_write_all_fd(fd, mut poller, tok, resp, FETCH_WRITE_TIMEOUT_NS)
+}
+
+priv fn fetch_handle_stream(
+    fd: std.os.Fd,
+    mut poller: std.sys.Poller,
+    tok: std.sys.Token,
+    site: SharedSite,
+    move req: ParsedLoopbackReq,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Client, FetchPoolCtrl } {
+    let spec = match validate_fetch_headers(req.headers, true) {
+        .Ok(s) => s,
+        .Err(reason) => {
+            fetch_write_error_response(fd, mut poller, tok, 400u16, reason)
+            return
+        }
+    }
+    let max_bytes = spec.max_bytes
+    let creq = match build_upstream_request(spec, move req.body) {
+        .Ok(r) => move r,
+        .Err(reason) => {
+            fetch_write_error_response(fd, mut poller, tok, 400u16, reason)
+            return
+        }
+    }
+
+    let opened = match try http.Client.open(creq) {
+        .Ok(o) => move o,
+        .Err(err) => {
+            let (st, rsn) = fetch_classify_client_error(err)
+            fetch_record_error(site)
+            fetch_write_error_response(fd, mut poller, tok, st, rsn)
+            return
+        }
+    }
+    let (up_status, _up_hdrs, body_handle) = http.OpenedResponse.into_parts(move opened)
+
+    let head = std.bytes.Bytes.with_capacity(160u64)
+    head.push_str("HTTP/1.1 200 OK\r\n")
+    head.push_str("X-Upstream-Status: ${up_status}\r\n")
+    head.push_str("X-Fetch-Engine: blood-tls13\r\n")
+    head.push_str("Connection: close\r\n\r\n")
+    if !fetch_write_all_fd(fd, mut poller, tok, head, FETCH_WRITE_TIMEOUT_NS) {
+        http.Client.close_body(move body_handle) ?? ()
+        let _ = fetch_record_success(site, 0u64)
+        return
+    }
+
+    let sent_bytes: u64 = 0u64
+    let chunk_buf = std.bytes.Bytes.with_capacity(FETCH_READ_CHUNK_BYTES)
+    while sent_bytes < max_bytes {
+        match try http.Client.read_body(mut body_handle, FETCH_READ_CHUNK_BYTES) {
+            .Ok(chunk) => {
+                let n = chunk.data.len()
+                if n > 0u64 {
+                    let rem = max_bytes - sent_bytes
+                    let take = if n < rem { n } else { rem }
+                    chunk_buf.clear()
+                    chunk_buf.push_bytes(chunk.data.view_of()[0u64 .. take])
+                    if !fetch_write_all_fd(fd, mut poller, tok, chunk_buf, FETCH_WRITE_TIMEOUT_NS) {
+                        // Early client disconnect (e.g., parser found enough videos) is normal, not an error.
+                        break
+                    }
+                    sent_bytes += take
+                }
+                if chunk.done { break }
+            }
+            .Err(_) => break,
+        }
+    }
+    http.Client.close_body(move body_handle) ?? ()
+    let _ = fetch_record_success(site, sent_bytes)
+}
+
+/// Handles one accepted loopback fetch-gateway TCP connection from request read through close.
+pub fn handle_fetch_connection(
+    move fd: std.os.Fd,
+    site: SharedSite,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Client, FetchPoolCtrl } {
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let poller = try { std.sys.Poll.open()? } catch { _ => return }
+    defer try { std.sys.Poll.close(mut poller)? } catch { _ => () }
+    let tok = std.sys.Token { raw: 1u64 }
+    let reg_ok = try {
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), tok, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        _ => false,
+    }
+    if !reg_ok { return }
+
+    let req = match fetch_read_request(fd, mut poller, tok) {
+        .Ok { req } => req,
+        .Bad { status, reason } => {
+            fetch_write_error_response(fd, mut poller, tok, status, reason)
+            return
+        }
+        .Closed => return,
+    }
+
+    if req.path == "/internal/fetch/health" {
+        if req.method != "GET" {
+            fetch_write_error_response(fd, mut poller, tok, 405u16, "method_not_allowed")
+            return
+        }
+        fetch_handle_health(fd, mut poller, tok, site)
+    } else if req.path == "/internal/fetch" {
+        if req.method != "POST" {
+            fetch_write_error_response(fd, mut poller, tok, 405u16, "method_not_allowed")
+            return
+        }
+        fetch_handle_buffered(fd, mut poller, tok, site, move req)
+    } else if req.path == "/internal/fetch-stream" {
+        if req.method != "POST" {
+            fetch_write_error_response(fd, mut poller, tok, 405u16, "method_not_allowed")
+            return
+        }
+        fetch_handle_stream(fd, mut poller, tok, site, move req)
+    } else {
+        fetch_write_error_response(fd, mut poller, tok, 404u16, "not_found")
+    }
+}
+
+priv fn fetch_worker_loop(
+    ch: std.sync.Channel<i32>,
+    site: SharedSite,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Client, FetchPoolCtrl } {
+    loop {
+        let raw_fd = try { ch.recv()? } catch {
+            std.sync.ChannelClosed { .. } => break,
+        }
+        let client_fd: std.os.Fd = std.os.from_raw(raw_fd)
+        handle_fetch_connection(move client_fd, site)
+    }
+}
+
+/// Runs the loopback fetch-gateway accept loop + 3 concurrent `PoolTasks` workers + signal wait.
+/// Must be called from `main` inside `provide { PoolTasks, BiscuitTlsRoots, DnsLookup,
+/// HostLookup.Cached, Client.Reactor, Client.Decompress, Client.Redirects }`.
+pub fn run_fetch_gateway_and_wait_shutdown(
+    site: SharedSite,
+    addr: str,
+    sig_watcher: std.sys.SignalWatcher,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, http.Client, http.ClientReactorCtrl } {
+    let .Some(sock_addr) = parse_loopback_fetch_addr(addr) else {
+        std.sys.Stdio.eprintln("blood-biscuit: fetch-gw refused non-loopback or invalid addr: ${addr}")
+        wait_for_shutdown_signal(site, sig_watcher)
+        return
+    }
+    let opts = std.sys.ListenOptions { reuse_addr: true, backlog: 32i32 }
+    let listener = try { std.sys.Net.listen(sock_addr, opts)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("blood-biscuit: fetch-gw listen ${addr} failed: ${e}")
+            wait_for_shutdown_signal(site, sig_watcher)
+            return
+        }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+
+    let poller = try { std.sys.Poll.open()? } catch {
+        _ => {
+            wait_for_shutdown_signal(site, sig_watcher)
+            return
+        }
+    }
+    defer try { std.sys.Poll.close(mut poller)? } catch { _ => () }
+    let reg_ok = try {
+        std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: FETCH_TOK_LISTEN }, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        _ => false,
+    }
+    if !reg_ok {
+        wait_for_shutdown_signal(site, sig_watcher)
+        return
+    }
+
+    let waker = try { poller.waker(std.sys.Token { raw: FETCH_TOK_WAKE })? } catch {
+        _ => {
+            wait_for_shutdown_signal(site, sig_watcher)
+            return
+        }
+    }
+    let bridge = FetchPoolBridge.new(move waker)
+    defer FetchPoolBridge.drop(move bridge)
+
+    let ch = std.sync.Channel.new<i32>(FETCH_QUEUE_CAP)
+    std.sys.Stdio.eprintln("blood-biscuit: fetch-gw listening on ${addr} (loopback only)")
+
+    let b_share = bridge.share()
+    defer FetchPoolBridge.drop(move b_share)
+    provide { FetchPoolCtrl.FromBridge(b_share) } {
+        scope {
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0u64..FETCH_WORKER_COUNT {
+                let t = fork {
+                    fetch_worker_loop(ch, site)
+                }
+                tasks.push_linear(move t)
+            }
+
+            let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(8u64)
+            while !site.is_shutdown() {
+                match try std.sys.Signals.wait(sig_watcher, .Some(0u64)) {
+                    .Ok(.Some(_sig)) => {
+                        std.sys.Stdio.eprintln("blood-biscuit: shutting down gracefully")
+                        site.request_shutdown()
+                        break
+                    }
+                    _ => ()
+                }
+                evs.clear()
+                let n_ev = try { std.sys.Poll.wait(mut poller, mut evs, .Some(250_000_000u64))? } catch { _ => 0u64 }
+                if n_ev > 0u64 {
+                    for ev in evs {
+                        if ev.token.raw == FETCH_TOK_LISTEN {
+                            loop {
+                                let c_opt: Option<std.os.Fd> = match try std.sys.Net.accept_nonblocking(listener) {
+                                    .Ok(c) => Option.Some(move c),
+                                    .Err(_) => Option.None,
+                                }
+                                let .Some(client_fd) = c_opt else { break }
+                                let raw_fd = std.os.into_raw(move client_fd)
+                                match ch.try_send(raw_fd) {
+                                    .Ok(()) => (),
+                                    .Err(std.sync.SendError.Full { item: drop_fd }) => {
+                                        let df: std.os.Fd = std.os.from_raw(drop_fd)
+                                        std.sys.Net.close_quiet(move df)
+                                    }
+                                    .Err(std.sync.SendError.Closed { item: drop_fd }) => {
+                                        let df: std.os.Fd = std.os.from_raw(drop_fd)
+                                        std.sys.Net.close_quiet(move df)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // Publish live ClientReactorCtrl stats and unblock any worker waiting in snapshot().
+                fetch_bridge_publish(
+                    bridge,
+                    site,
+                    http.ClientReactorCtrl.dials(),
+                    http.ClientReactorCtrl.reuses(),
+                    http.ClientReactorCtrl.idle_count(),
+                )
+            }
+
+            bridge.close()
+            ch.close()
+            for t in move tasks {
+                std.tasks.Task.join_ok<()>(move t)
+            }
+        }
+    }
+
+    std.sync.Channel.close_drain<i32>(move ch, { move drop_fd =>
+        let df: std.os.Fd = std.os.from_raw(drop_fd)
+        std.sys.Net.close_quiet(move df)
+    })
+}
+
+/// Fallback signal-wait loop when the loopback fetch gateway is disabled.
+pub fn wait_for_shutdown_signal(site: SharedSite, sig_watcher: std.sys.SignalWatcher) needs { std.sys.Signals, std.sys.Stdio } {
+    while !site.is_shutdown() {
+        match try std.sys.Signals.wait(sig_watcher, .Some(250_000_000u64)) {
+            .Ok(.Some(_sig)) => {
+                std.sys.Stdio.eprintln("blood-biscuit: shutting down gracefully")
+                site.request_shutdown()
+                break
+            }
+            _ => ()
+        }
+    }
+}
