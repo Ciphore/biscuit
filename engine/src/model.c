@@ -2609,7 +2609,7 @@ int biscuit_should_arm_auto_rag(const char *prompt) {
         if (contains_ci(low, kAbsurdOrInject[i])) return 0;
     }
 
-    /* 4. Reject riddles, advice, subjective opinions, personal Qs & character-counting prompts */
+    /* 4. Reject riddles, advice, subjective opinions, creative roleplay, personal Qs & character-counting prompts */
     static const char *kNonFactual[] = {
         "should i", "should we", "best", "favorite", "favourite", "opinion",
         "how many r", "how many r's", "how many rs", "how many letters", "how many letter",
@@ -2617,7 +2617,10 @@ int biscuit_should_arm_auto_rag(const char *prompt) {
         "walk there or", "walk or drive", "buy weed", "buy drugs",
         "riddle", "joke", "poem", "story", "haiku",
         "would you rather", "do you think", "do you like", "what do you think",
-        "write a", "write me", "give me advice", "recommend", NULL
+        "write a", "write me", "help me write", "draft a", "give me advice", "recommend",
+        "act like", "talk like", "speak like", "roleplay", "role play", "pretend",
+        "breakup", "break up", "roast", "sarcastic", "imagine", "hypothetically",
+        "brainstorm", "wizard", "pirate", NULL
     };
     for (int i = 0; kNonFactual[i]; i++) {
         if (strcmp(kNonFactual[i], "best") == 0 &&

@@ -1215,6 +1215,99 @@ static void test_flash_fast_path(void) {
     printf("PASS: test_flash_fast_path\n");
 }
 
+static void test_general_web_search_parsers_and_routing(void) {
+    /* Topic-specific news must NOT collapse into generic NPR world headlines. */
+    assert(tool_classify_news_query("what happened in the news today about AI?") == 0);
+    assert(tool_classify_news_query("AI news today") == 0);
+    assert(tool_classify_news_query("latest news on SpaceX") == 0);
+    assert(tool_classify_news_query("what's in the news") == 1);
+    assert(tool_classify_news_query("tech news") == 2);
+
+    char q[220];
+    assert(tool_match_explicit_web_search("Search the web for the best mechanical keyboards 2026", q, sizeof(q)) == 1);
+    assert(strcasecmp(q, "the best mechanical keyboards 2026") == 0);
+    assert(tool_match_explicit_web_search("can you search the web for Project Biscuit Echo Dot?", q, sizeof(q)) == 1);
+    assert(strcasecmp(q, "Project Biscuit Echo Dot") == 0);
+    assert(tool_match_explicit_web_search("what happened in the news today about AI?", q, sizeof(q)) == 1);
+    assert(strcasecmp(q, "AI") == 0);
+    assert(tool_match_explicit_web_search("AI news today", q, sizeof(q)) == 1);
+    assert(tool_match_explicit_web_search("Turn the ring blue and search for cats", q, sizeof(q)) == 0);
+
+    assert(tool_is_open_web_preferred_query("what's the best coffee shop in Tokyo") == 1);
+    assert(tool_is_open_web_preferred_query("latest release of Blood programming language") == 1);
+    assert(tool_is_open_web_preferred_query("SpaceX Starship 2027 roadmap") == 1);
+    assert(tool_is_open_web_preferred_query("capital of France") == 0);
+    assert(tool_is_open_web_preferred_query("population of Tokyo") == 0);
+
+    char title[160], snip[512], widget[BISCUIT_WIDGET_JSON_MAX];
+
+    /* Bing News RSS parser + direct publisher URL decoding + sources widget */
+    const char *bing_xml =
+        "<?xml version=\"1.0\"?><rss><channel>"
+        "<item><title>Best Mechanical Keyboards 2026</title>"
+        "<link>http://www.bing.com/news/apiclick.aspx?ref=FexRss&amp;url=https%3a%2f%2fwww.rtings.com%2fkeyboards%2f2026&amp;c=1</link>"
+        "<description>Wooting 60HE v2 and Keychron C1 Pro 8K lead 2026 picks.</description>"
+        "<News:Source>RTINGS</News:Source></item>"
+        "</channel></rss>";
+    assert(tool_parse_bing_news_rss(bing_xml, "best mechanical keyboards 2026", 4,
+                                    title, sizeof(title), snip, sizeof(snip),
+                                    widget, sizeof(widget)) == 0);
+    assert(strstr(snip, "Wooting 60HE v2") != NULL);
+    assert(strstr(widget, "\"type\":\"sources\"") != NULL);
+    assert(strstr(widget, "https://www.rtings.com/keyboards/2026") != NULL);
+    assert(strstr(widget, "\"domain\":\"RTINGS\"") != NULL);
+
+    /* Google News RSS parser */
+    const char *gnews_xml =
+        "<?xml version=\"1.0\"?><rss><channel>"
+        "<item><title>Meet Blood, a new systems language - The New Stack</title>"
+        "<link>https://news.google.com/rss/articles/abc123</link>"
+        "<source>The New Stack</source></item>"
+        "</channel></rss>";
+    assert(tool_parse_google_news_rss(gnews_xml, "Blood programming language", 4,
+                                      title, sizeof(title), snip, sizeof(snip),
+                                      widget, sizeof(widget)) == 0);
+    assert(strstr(snip, "Meet Blood") != NULL);
+    assert(strstr(widget, "\"domain\":\"The New Stack\"") != NULL);
+
+    /* HN Algolia Search parser */
+    const char *hn_json =
+        "{\"hits\":[{\"title\":\"Project Biscuit on a 2016 Echo Dot\",\"url\":\"https://biscuit.ciphore.com\",\"points\":420,\"num_comments\":98,\"objectID\":\"12345\"}]}";
+    assert(tool_parse_hn_search(hn_json, "Project Biscuit", 4,
+                                title, sizeof(title), snip, sizeof(snip),
+                                widget, sizeof(widget)) == 0);
+    assert(strstr(snip, "Project Biscuit on a 2016 Echo Dot") != NULL);
+    assert(strstr(widget, "biscuit.ciphore.com") != NULL);
+
+    /* GitHub Repositories Search parser */
+    const char *gh_json =
+        "{\"items\":[{\"full_name\":\"Ciphore/biscuit\",\"description\":\"Local Qwen3.5 on a 2016 Echo Dot\",\"html_url\":\"https://github.com/Ciphore/biscuit\",\"stargazers_count\":123,\"language\":\"C\"}]}";
+    assert(tool_parse_github_repos(gh_json, "Project Biscuit", 3,
+                                   title, sizeof(title), snip, sizeof(snip),
+                                   widget, sizeof(widget)) == 0);
+    assert(strstr(snip, "Ciphore/biscuit") != NULL);
+    assert(strstr(widget, "https://github.com/Ciphore/biscuit") != NULL);
+
+    /* Brave / Tavily / Serper / SearXNG parsers */
+    const char *brave_json = "{\"web\":{\"results\":[{\"title\":\"Tokyo Coffee Guide\",\"url\":\"https://example.com/coffee\",\"description\":\"Glitch Coffee and Koffee Mameya lead Tokyo.\"}]}}";
+    assert(tool_parse_brave_web_search(brave_json, "best coffee Tokyo", 4, title, sizeof(title), snip, sizeof(snip), widget, sizeof(widget)) == 0);
+    assert(strstr(snip, "Glitch Coffee") != NULL && strstr(widget, "\"provider\":\"brave\"") != NULL);
+
+    const char *tavily_json = "{\"answer\":\"Glitch Coffee is top rated.\",\"results\":[{\"title\":\"Tokyo Cafes\",\"url\":\"https://example.org/cafe\",\"content\":\"Specialty pour-over in Jimbocho.\"}]}";
+    assert(tool_parse_tavily_search(tavily_json, "best coffee Tokyo", 4, title, sizeof(title), snip, sizeof(snip), widget, sizeof(widget)) == 0);
+    assert(strstr(snip, "Glitch Coffee") != NULL && strstr(widget, "\"provider\":\"tavily\"") != NULL);
+
+    const char *serper_json = "{\"organic\":[{\"title\":\"Starship 2027\",\"link\":\"https://space.example/starship\",\"snippet\":\"Orbital refueling tests planned.\"}]}";
+    assert(tool_parse_serper_search(serper_json, "Starship 2027", 4, title, sizeof(title), snip, sizeof(snip), widget, sizeof(widget)) == 0);
+    assert(strstr(snip, "Orbital refueling") != NULL && strstr(widget, "\"provider\":\"serper\"") != NULL);
+
+    const char *searx_json = "{\"results\":[{\"title\":\"SearX Hit\",\"url\":\"https://searx.example/hit\",\"content\":\"Clean self-hosted result.\"}]}";
+    assert(tool_parse_searxng_search(searx_json, "test", 4, title, sizeof(title), snip, sizeof(snip), widget, sizeof(widget)) == 0);
+    assert(strstr(snip, "Clean self-hosted result") != NULL && strstr(widget, "\"provider\":\"searxng\"") != NULL);
+
+    printf("PASS: test_general_web_search_parsers_and_routing\n");
+}
+
 int main(int argc, char **argv) {
     test_hardware_ring_guard();
     test_stocks_and_yahoo_parser();
@@ -1226,6 +1319,7 @@ int main(int argc, char **argv) {
     test_audit_regressions_p0_p1();
     test_flash_index_core();
     test_flash_fast_path();
+    test_general_web_search_parsers_and_routing();
     if (argc > 1 && strcmp(argv[1], "--live") == 0) {
         test_live_endpoints();
     }

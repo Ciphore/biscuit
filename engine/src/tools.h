@@ -83,6 +83,17 @@ int tool_execute_for_arch(
     char *out_json,
     size_t out_json_cap
 );
+int tool_execute_for_arch_ex(
+    const parsed_tool_call_t *call,
+    const char *blood_host_port,
+    uint32_t arch_type,
+    char *out_resp,
+    size_t out_resp_cap,
+    char *out_json,
+    size_t out_json_cap,
+    char *out_widget,
+    size_t widget_cap
+);
 
 /* Safe web_search helpers (exported for unit tests & Active RAG). */
 void tool_format_today_utc(char out[16]);
@@ -93,6 +104,7 @@ void tool_url_encode(const char *src, char *dst, size_t cap);
 void tool_wiki_slug_encode(const char *src, char *dst, size_t cap);
 size_t tool_clean_and_truncate_snippet(const char *src, char *dst, size_t dst_cap, size_t max_bytes);
 #define WEB_SEARCH_SNIPPET_MAX 240
+#define OPEN_WEB_SNIPPET_MAX 420
 #define FLASH_EMMC_SNIPPET_MAX 200
 #define BISCUIT_WIDGET_JSON_MAX 4096
 
@@ -499,6 +511,114 @@ int tool_set_flash_index(const char *path);
 void tool_close_flash_index(void);
 int tool_has_flash_index(void);
 uint32_t tool_flash_index_entries(void);
+
+/* Real general web search helpers & parsers (zero-key open web + optional API keys). */
+int tool_strip_web_search_prefix(const char *prompt, char *out_query, size_t q_cap);
+int tool_match_explicit_web_search(const char *prompt, char *out_query, size_t q_cap);
+int tool_is_open_web_preferred_query(const char *query);
+int tool_parse_bing_news_rss(
+    const char *xml,
+    const char *query,
+    int max_items,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap,
+    char *out_widget,
+    size_t widget_cap
+);
+int tool_parse_google_news_rss(
+    const char *xml,
+    const char *query,
+    int max_items,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap,
+    char *out_widget,
+    size_t widget_cap
+);
+int tool_parse_hn_search(
+    const char *json,
+    const char *query,
+    int max_items,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap,
+    char *out_widget,
+    size_t widget_cap
+);
+int tool_parse_github_repos(
+    const char *json,
+    const char *query,
+    int max_items,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap,
+    char *out_widget,
+    size_t widget_cap
+);
+int tool_parse_brave_web_search(
+    const char *json,
+    const char *query,
+    int max_items,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap,
+    char *out_widget,
+    size_t widget_cap
+);
+int tool_parse_tavily_search(
+    const char *json,
+    const char *query,
+    int max_items,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap,
+    char *out_widget,
+    size_t widget_cap
+);
+int tool_parse_serper_search(
+    const char *json,
+    const char *query,
+    int max_items,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap,
+    char *out_widget,
+    size_t widget_cap
+);
+int tool_parse_searxng_search(
+    const char *json,
+    const char *query,
+    int max_items,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap,
+    char *out_widget,
+    size_t widget_cap
+);
+int tool_web_search_ex(
+    const char *query,
+    int timeout_ms,
+    int force_general_web,
+    char *out_source,
+    size_t src_cap,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap,
+    char *out_widget,
+    size_t widget_cap,
+    char *err_buf,
+    size_t err_cap
+);
 
 int tool_web_search(
     const char *query,

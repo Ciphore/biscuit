@@ -4004,9 +4004,13 @@ static const char *find_ca_bundle(void) {
     return NULL;
 }
 
-/* Safe fork/execv HTTPS GET via curl (NEVER system() or popen(), strict timeout, no shell). */
-static int https_get_curl_cap(
+/* Safe fork/execv HTTPS GET/POST via curl (NEVER system() or popen(), strict timeout, no shell). */
+static int https_request_curl_ex(
     const char *url,
+    const char *method,
+    const char *extra_hdr1,
+    const char *extra_hdr2,
+    const char *post_body,
     int timeout_ms,
     size_t max_filesize,
     int *out_status,
@@ -4023,10 +4027,10 @@ static int https_get_curl_cap(
     const char *curl_bin = find_curl_bin();
     if (!curl_bin) return -2; /* curl missing on device */
 
-    if (timeout_ms <= 0 || timeout_ms > 3000) timeout_ms = 3000;
+    if (timeout_ms <= 0 || timeout_ms > 4500) timeout_ms = 4500;
     int max_sec = (timeout_ms + 999) / 1000;
     if (max_sec < 1) max_sec = 1;
-    if (max_sec > 3) max_sec = 3;
+    if (max_sec > 5) max_sec = 5;
     int conn_sec = (max_sec < 2) ? max_sec : 2;
     char max_s[16], conn_s[16], fsize_s[24];
     snprintf(max_s, sizeof(max_s), "%d", max_sec);
@@ -4054,7 +4058,7 @@ static int https_get_curl_cap(
         close(pipefd[1]);
 
         const char *ca = find_ca_bundle();
-        char *argv[28];
+        char *argv[40];
         int ai = 0;
         argv[ai++] = (char *)curl_bin;
         argv[ai++] = (char *)"-sS";
@@ -4075,6 +4079,22 @@ static int https_get_curl_cap(
         argv[ai++] = (char *)"\n%{http_code}";
         argv[ai++] = (char *)"-A";
         argv[ai++] = (char *)"ProjectBiscuit/2.1 (https://github.com/Ciphore/biscuit)";
+        if (method && strcmp(method, "POST") == 0) {
+            argv[ai++] = (char *)"-X";
+            argv[ai++] = (char *)"POST";
+        }
+        if (extra_hdr1 && extra_hdr1[0]) {
+            argv[ai++] = (char *)"-H";
+            argv[ai++] = (char *)extra_hdr1;
+        }
+        if (extra_hdr2 && extra_hdr2[0]) {
+            argv[ai++] = (char *)"-H";
+            argv[ai++] = (char *)extra_hdr2;
+        }
+        if (post_body && post_body[0]) {
+            argv[ai++] = (char *)"-d";
+            argv[ai++] = (char *)post_body;
+        }
         if (ca) {
             argv[ai++] = (char *)"--cacert";
             argv[ai++] = (char *)ca;
@@ -4143,6 +4163,17 @@ static int https_get_curl_cap(
         }
     }
     return 0;
+}
+
+static int https_get_curl_cap(
+    const char *url,
+    int timeout_ms,
+    size_t max_filesize,
+    int *out_status,
+    char *out_body,
+    size_t out_body_cap
+) {
+    return https_request_curl_ex(url, "GET", NULL, NULL, NULL, timeout_ms, max_filesize, out_status, out_body, out_body_cap);
 }
 
 static int https_get_curl(
@@ -7052,8 +7083,51 @@ static int try_yahoo_stock(
 
 /* --- A2. Live World & Tech News Headlines (Zero-Key RSS/Atom) --- */
 
+static int news_query_has_specific_topic(const char *query) {
+    if (!query || !query[0]) return 0;
+    static const char *kTopicPrep[] = {
+        " about ", " regarding ", " involving ", " around ", " concerning ", NULL
+    };
+    for (int i = 0; kTopicPrep[i]; i++) {
+        if (ci_strstr(query, kTopicPrep[i]) != NULL) return 1;
+    }
+    const char *onp = ci_strstr(query, " on ");
+    if (onp && ci_strstr(onp, "hn") == NULL && ci_strstr(onp, "hacker news") == NULL &&
+        ci_strstr(onp, "ars technica") == NULL) {
+        return 1;
+    }
+    static const char *kGenericNewsWords[] = {
+        "what", "whats", "what's", "happened", "happening", "is", "are", "was", "the", "a", "an",
+        "in", "of", "for", "to", "me", "give", "show", "tell", "get", "fetch", "check", "any",
+        "latest", "world", "top", "breaking", "current", "daily", "morning", "today", "todays",
+        "today's", "recent", "global", "general", "news", "headline", "headlines", "stories",
+        "story", "update", "updates", "tech", "technology", "hacker", "hackernews", "hn",
+        "front", "page", "trending", "ars", "technica", "please", "can", "you", "right", "now",
+        NULL
+    };
+    const char *p = query;
+    while (*p) {
+        while (*p && !isalnum((unsigned char)*p) && *p != '\'') p++;
+        if (!*p) break;
+        const char *s = p;
+        while (*p && (isalnum((unsigned char)*p) || *p == '\'')) p++;
+        size_t len = (size_t)(p - s);
+        if (len == 0 || len >= 32) continue;
+        char w[32];
+        memcpy(w, s, len);
+        w[len] = '\0';
+        int generic = 0;
+        for (int i = 0; kGenericNewsWords[i]; i++) {
+            if (strcasecmp(w, kGenericNewsWords[i]) == 0) { generic = 1; break; }
+        }
+        if (!generic) return 1;
+    }
+    return 0;
+}
+
 int tool_classify_news_query(const char *query) {
     if (!query || !query[0]) return 0;
+    if (news_query_has_specific_topic(query)) return 0;
     if (ci_strstr(query, "tech news") != NULL ||
         ci_strstr(query, "technology news") != NULL ||
         ci_strstr(query, "ars technica") != NULL ||
@@ -11357,9 +11431,14 @@ int tool_try_fast_path_ex(const char *prompt, BiscuitFastPathResult *out) {
                       tool_match_superlative_location_query(qclean, sup_expanded, sizeof(sup_expanded)));
     int is_rel = (!is_crypto && !is_fx && !is_stock && !is_wext && !is_hol && !is_oh && !is_wd && !is_yt && !is_music && !is_recipe && !is_image && !is_sup_loc &&
                   tool_is_release_date_fast_path(qclean, ty));
+    char explicit_ws_q[220];
+    explicit_ws_q[0] = '\0';
+    int is_explicit_web = (!is_crypto && !is_fx && !is_stock && !is_wext && !is_hol && !is_oh && !is_wd &&
+                           !is_yt && !is_music && !is_recipe && !is_image && !is_sup_loc && !is_rel &&
+                           tool_match_explicit_web_search(qclean, explicit_ws_q, sizeof(explicit_ws_q)));
 
     if (!is_crypto && !is_fx && !is_stock && !is_wext && !is_hol && !is_oh && !is_wd &&
-        !is_yt && !is_music && !is_recipe && !is_image && !is_sup_loc && !is_rel) {
+        !is_yt && !is_music && !is_recipe && !is_image && !is_sup_loc && !is_rel && !is_explicit_web) {
         /* 5. High-precision static reference facts -> zero-RAM BFIX v1 eMMC Flash Encyclopedia (<3 ms). */
         if (tool_has_flash_index() && tool_is_static_flash_fast_path(qclean) &&
             try_flash_index_lookup(qclean, out->source, sizeof(out->source),
@@ -11367,6 +11446,25 @@ int tool_try_fast_path_ex(const char *prompt, BiscuitFastPathResult *out) {
                                    out->snippet, sizeof(out->snippet))) {
             snprintf(out->tool, sizeof(out->tool), "web_search");
             snprintf(out->query, sizeof(out->query), "%s", qclean);
+            out->matched = 1;
+            return 1;
+        }
+        return 0;
+    }
+
+    if (is_explicit_web) {
+        char ws_err[128];
+        ws_err[0] = '\0';
+        if (tool_web_search_ex(explicit_ws_q, 4200, 1,
+                               out->source, sizeof(out->source),
+                               out->title, sizeof(out->title),
+                               out->snippet, sizeof(out->snippet),
+                               out->widget_json, sizeof(out->widget_json),
+                               ws_err, sizeof(ws_err)) == 0 &&
+            out->snippet[0] != '\0') {
+            snprintf(out->tool, sizeof(out->tool), "web_search");
+            snprintf(out->query, sizeof(out->query), "%s", explicit_ws_q);
+            out->has_widget = (out->widget_json[0] != '\0');
             out->matched = 1;
             return 1;
         }
@@ -11430,12 +11528,16 @@ int tool_try_fast_path_ex(const char *prompt, BiscuitFastPathResult *out) {
         const char *ws_q = (is_sup_loc && sup_expanded[0]) ? sup_expanded : qclean;
         char sup_err[128];
         sup_err[0] = '\0';
-        if (tool_web_search(ws_q, 3400, out->source, sizeof(out->source),
-                            out->title, sizeof(out->title),
-                            out->snippet, sizeof(out->snippet), sup_err, sizeof(sup_err)) == 0 &&
+        if (tool_web_search_ex(ws_q, 3800, 0,
+                               out->source, sizeof(out->source),
+                               out->title, sizeof(out->title),
+                               out->snippet, sizeof(out->snippet),
+                               out->widget_json, sizeof(out->widget_json),
+                               sup_err, sizeof(sup_err)) == 0 &&
             out->snippet[0] != '\0') {
             snprintf(out->tool, sizeof(out->tool), "web_search");
             snprintf(out->query, sizeof(out->query), "%s", ws_q);
+            out->has_widget = (out->widget_json[0] != '\0');
             out->matched = 1;
             return 1;
         }
@@ -11840,21 +11942,1051 @@ static int try_flash_index_lookup(
     return 1;
 }
 
-int tool_web_search(
+/* -------------------------------------------------------------------------
+ * Real General Web Search (Zero-Key Open Web + Optional API Keys / SearXNG)
+ * ------------------------------------------------------------------------- */
+
+typedef struct {
+    char title[140];
+    char url[320];
+    char domain[80];
+    char snippet[220];
+} biscuit_web_source_t;
+
+static int hex_val_ch(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static void url_decode_str(const char *src, size_t len, char *dst, size_t cap) {
+    if (!dst || cap == 0) return;
+    size_t w = 0;
+    for (size_t i = 0; i < len && w + 1 < cap; i++) {
+        if (src[i] == '%' && i + 2 < len) {
+            int hi = hex_val_ch(src[i + 1]);
+            int lo = hex_val_ch(src[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                dst[w++] = (char)((hi << 4) | lo);
+                i += 2;
+                continue;
+            }
+        }
+        dst[w++] = (src[i] == '+') ? ' ' : src[i];
+    }
+    dst[w] = '\0';
+}
+
+static void extract_url_domain(const char *url, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    if (!url || !url[0]) return;
+    const char *p = strstr(url, "://");
+    p = p ? (p + 3) : url;
+    if (strncasecmp(p, "www.", 4) == 0) p += 4;
+    size_t w = 0;
+    while (*p && *p != '/' && *p != '?' && *p != '#' && *p != ':' && w + 1 < cap) {
+        out[w++] = (char)tolower((unsigned char)*p++);
+    }
+    out[w] = '\0';
+}
+
+static void extract_bing_real_url(const char *raw_link, char *out_url, size_t cap) {
+    if (!out_url || cap == 0) return;
+    out_url[0] = '\0';
+    if (!raw_link || !raw_link[0]) return;
+    char decoded_xml[640];
+    decode_xml_entities_and_clean(raw_link, strlen(raw_link), decoded_xml, sizeof(decoded_xml));
+    const char *up = strstr(decoded_xml, "&url=");
+    if (!up) up = strstr(decoded_xml, "?url=");
+    if (up) {
+        up += 5;
+        const char *amp = strchr(up, '&');
+        size_t ulen = amp ? (size_t)(amp - up) : strlen(up);
+        char dec[384];
+        url_decode_str(up, ulen, dec, sizeof(dec));
+        if (strncmp(dec, "https://", 8) == 0 || strncmp(dec, "http://", 7) == 0) {
+            snprintf(out_url, cap, "%s", dec);
+            return;
+        }
+    }
+    if (strncmp(decoded_xml, "https://", 8) == 0 || strncmp(decoded_xml, "http://", 7) == 0) {
+        snprintf(out_url, cap, "%s", decoded_xml);
+    }
+}
+
+static void strip_html_tags_and_clean(const char *src, char *dst, size_t cap, size_t max_bytes) {
+    if (!dst || cap == 0) return;
+    dst[0] = '\0';
+    if (!src || !src[0]) return;
+    char tmp[768];
+    size_t w = 0;
+    int in_tag = 0;
+    for (const char *p = src; *p && w + 1 < sizeof(tmp); p++) {
+        if (*p == '<') { in_tag = 1; continue; }
+        if (*p == '>') { in_tag = 0; if (w > 0 && tmp[w - 1] != ' ') tmp[w++] = ' '; continue; }
+        if (!in_tag) tmp[w++] = *p;
+    }
+    tmp[w] = '\0';
+    char dec[768];
+    decode_xml_entities_and_clean(tmp, w, dec, sizeof(dec));
+    tool_clean_and_truncate_snippet(dec, dst, cap, max_bytes);
+}
+
+static void build_sources_widget_json(
     const char *query,
-    int timeout_ms,
+    const char *provider,
+    const biscuit_web_source_t *items,
+    int count,
+    char *out_widget,
+    size_t widget_cap
+) {
+    if (!out_widget || widget_cap < 64) return;
+    out_widget[0] = '\0';
+    if (!items || count <= 0) return;
+
+    char eq[256], ep[64];
+    biscuit_json_escape(query ? query : "", eq, sizeof(eq));
+    biscuit_json_escape(provider ? provider : "web", ep, sizeof(ep));
+    size_t pos = (size_t)snprintf(
+        out_widget, widget_cap,
+        "{\"type\":\"sources\",\"query\":\"%s\",\"provider\":\"%s\",\"items\":[",
+        eq, ep
+    );
+    int emitted = 0;
+    for (int i = 0; i < count && i < 4; i++) {
+        if (!items[i].title[0]) continue;
+        char et[220], eu[420], ed[120], es[320];
+        biscuit_json_escape(items[i].title, et, sizeof(et));
+        biscuit_json_escape(items[i].url, eu, sizeof(eu));
+        biscuit_json_escape(items[i].domain, ed, sizeof(ed));
+        biscuit_json_escape(items[i].snippet, es, sizeof(es));
+        char entry[1024];
+        int el = snprintf(
+            entry, sizeof(entry),
+            "%s{\"title\":\"%s\",\"url\":\"%s\",\"domain\":\"%s\",\"snippet\":\"%s\"}",
+            emitted > 0 ? "," : "", et, eu, ed, es
+        );
+        if (el <= 0 || pos + (size_t)el + 4 >= widget_cap) break;
+        memcpy(out_widget + pos, entry, (size_t)el);
+        pos += (size_t)el;
+        emitted++;
+    }
+    if (emitted == 0) {
+        out_widget[0] = '\0';
+        return;
+    }
+    if (pos + 3 < widget_cap) {
+        out_widget[pos++] = ']';
+        out_widget[pos++] = '}';
+        out_widget[pos] = '\0';
+    }
+}
+
+static void format_web_sources_snippet(
+    const biscuit_web_source_t *items,
+    int count,
+    const char *lead_answer,
+    char *out_snippet,
+    size_t snip_cap
+) {
+    if (!out_snippet || snip_cap == 0) return;
+    out_snippet[0] = '\0';
+    size_t lim = (snip_cap - 1 < OPEN_WEB_SNIPPET_MAX) ? (snip_cap - 1) : OPEN_WEB_SNIPPET_MAX;
+    char buf[768];
+    size_t w = 0;
+    if (lead_answer && lead_answer[0]) {
+        int n = snprintf(buf, sizeof(buf), "%s ", lead_answer);
+        if (n > 0 && (size_t)n < sizeof(buf)) w = (size_t)n;
+    }
+    for (int i = 0; i < count && i < 3; i++) {
+        if (!items[i].title[0]) continue;
+        char part[280];
+        int pl = 0;
+        if (items[i].snippet[0] && ci_strstr(items[i].snippet, items[i].title) == NULL) {
+            pl = snprintf(part, sizeof(part), "%s%d) %s - %s",
+                          (w > 0) ? " | " : "", i + 1, items[i].title, items[i].snippet);
+        } else if (items[i].domain[0]) {
+            pl = snprintf(part, sizeof(part), "%s%d) %s (%s)",
+                          (w > 0) ? " | " : "", i + 1, items[i].title, items[i].domain);
+        } else {
+            pl = snprintf(part, sizeof(part), "%s%d) %s",
+                          (w > 0) ? " | " : "", i + 1, items[i].title);
+        }
+        if (pl <= 0) continue;
+        if (i > 0 && w + (size_t)pl > lim + 32) break;
+        if (w + (size_t)pl < sizeof(buf)) {
+            memcpy(buf + w, part, (size_t)pl);
+            w += (size_t)pl;
+            buf[w] = '\0';
+        }
+    }
+    tool_clean_and_truncate_snippet(buf, out_snippet, snip_cap, lim);
+}
+
+int tool_strip_web_search_prefix(const char *prompt, char *out_query, size_t q_cap) {
+    if (!out_query || q_cap == 0) return -1;
+    out_query[0] = '\0';
+    if (!prompt || !prompt[0]) return -1;
+
+    char clean[220];
+    if (tool_sanitize_search_query(prompt, clean, sizeof(clean)) != 0) return -1;
+
+    const char *p = clean;
+    static const char *kLeadPolite[] = {
+        "can you please ", "could you please ", "would you please ",
+        "can you ", "could you ", "please ", "hey biscuit ", "biscuit ", NULL
+    };
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; kLeadPolite[i]; i++) {
+            size_t l = strlen(kLeadPolite[i]);
+            if (strncasecmp(p, kLeadPolite[i], l) == 0) {
+                p += l;
+                while (*p == ' ' || *p == ',' || *p == ':') p++;
+            }
+        }
+    }
+
+    static const char *kSearchPrefixes[] = {
+        "search the web for ", "search the internet for ", "search online for ",
+        "search google for ", "do a web search for ", "run a web search for ",
+        "web search for ", "web search: ", "web search ",
+        "search web for ", "search for ", "look up on the web ",
+        "look up online ", "look up ", "google ", "find online ",
+        "what happened in the news today about ", "what happened in the news about ",
+        "what's in the news today about ", "whats in the news today about ",
+        "what is in the news today about ", "what's in the news about ",
+        "latest news today about ", "latest news about ", "latest news on ",
+        "news today about ", "news about ", "news on ",
+        NULL
+    };
+    int stripped = 0;
+    for (int i = 0; kSearchPrefixes[i]; i++) {
+        size_t l = strlen(kSearchPrefixes[i]);
+        if (strncasecmp(p, kSearchPrefixes[i], l) == 0) {
+            p += l;
+            stripped = 1;
+            break;
+        }
+    }
+    while (*p == ' ' || *p == '"' || *p == '\'' || *p == ':') p++;
+    snprintf(out_query, q_cap, "%s", p);
+    size_t len = strlen(out_query);
+    while (len > 0 && (out_query[len - 1] == '?' || out_query[len - 1] == '.' ||
+                       out_query[len - 1] == '!' || out_query[len - 1] == '"' ||
+                       out_query[len - 1] == '\'' || out_query[len - 1] == ' ')) {
+        out_query[--len] = '\0';
+    }
+    static const char *kTrail[] = { " on the web", " on the internet", " online", NULL };
+    for (int i = 0; kTrail[i]; i++) {
+        size_t tl = strlen(kTrail[i]);
+        if (len > tl && strcasecmp(out_query + len - tl, kTrail[i]) == 0) {
+            len -= tl;
+            out_query[len] = '\0';
+            stripped = 1;
+        }
+    }
+    while (len > 0 && out_query[len - 1] == ' ') out_query[--len] = '\0';
+    return (len >= 2) ? (stripped ? 1 : 0) : -1;
+}
+
+int tool_match_explicit_web_search(const char *prompt, char *out_query, size_t q_cap) {
+    if (out_query && q_cap > 0) out_query[0] = '\0';
+    if (!prompt || !prompt[0]) return 0;
+    if (tool_has_hardware_ring_intent(prompt)) return 0;
+
+    char stripped_q[220];
+    int st = tool_strip_web_search_prefix(prompt, stripped_q, sizeof(stripped_q));
+    if (st == 1 && stripped_q[0]) {
+        if (out_query && q_cap > 0) snprintf(out_query, q_cap, "%s", stripped_q);
+        return 1;
+    }
+
+    char clean[220];
+    if (tool_sanitize_search_query(prompt, clean, sizeof(clean)) == 0) {
+        if ((ci_find_word(clean, "news", 0) != NULL || ci_find_word(clean, "headlines", 0) != NULL) &&
+            news_query_has_specific_topic(clean)) {
+            if (out_query && q_cap > 0) snprintf(out_query, q_cap, "%s", clean);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int tool_is_open_web_preferred_query(const char *query) {
+    if (!query || !query[0]) return 0;
+    if (ci_strstr(query, "best selling") != NULL || ci_strstr(query, "best-selling") != NULL ||
+        ci_strstr(query, "bestselling") != NULL || ci_strstr(query, "highest grossing") != NULL ||
+        ci_strstr(query, "capital of") != NULL || ci_strstr(query, "population of") != NULL ||
+        ci_strstr(query, "how old is") != NULL || ci_strstr(query, "when was") != NULL ||
+        ci_strstr(query, "who invented") != NULL || ci_strstr(query, "who discovered") != NULL) {
+        return 0;
+    }
+    static const char *kOpenWebPhrases[] = {
+        "best ", "top ", "recommend", "review", "reviews",
+        " vs ", " versus ", "compare ", "comparison", "alternative",
+        "latest release", "latest version", "newest ", "release notes",
+        "roadmap", "announced", "announcement", "news", "trending",
+        "programming language", "github", "open source", "open-source",
+        "coffee shop", "coffee shops", "restaurant", "restaurants", "cafe",
+        "keyboard", "keyboards", "laptop", "laptops", "headphones",
+        "worth buying", "worth it", "2026", "2027", NULL
+    };
+    for (int i = 0; kOpenWebPhrases[i]; i++) {
+        if (ci_strstr(query, kOpenWebPhrases[i]) != NULL) return 1;
+    }
+    return 0;
+}
+
+static int query_prefers_code_web(const char *q) {
+    if (!q || !q[0]) return 0;
+    static const char *kCodeHints[] = {
+        "github", "repo", "repository", "project biscuit", "echo dot",
+        "open source", "open-source", "programming language", "compiler",
+        "library", "framework", "sdk", "cli", "crate", "package", NULL
+    };
+    for (int i = 0; kCodeHints[i]; i++) {
+        if (ci_strstr(q, kCodeHints[i]) != NULL) return 1;
+    }
+    return 0;
+}
+
+static int extract_xml_tag_text(
+    const char *start,
+    const char *end,
+    const char *tag,
+    char *out,
+    size_t cap
+) {
+    if (out && cap > 0) out[0] = '\0';
+    if (!start || !end || start >= end || !tag) return -1;
+    const char *open = find_tag_open(start, end, tag);
+    if (!open) return -1;
+    const char *gt = strchr(open, '>');
+    if (!gt || gt >= end) return -1;
+    char close_pat[48];
+    snprintf(close_pat, sizeof(close_pat), "</%s>", tag);
+    const char *close = ci_strstr(gt + 1, close_pat);
+    if (!close || close > end) return -1;
+    const char *vs = gt + 1;
+    const char *ve = close;
+    while (vs < ve && isspace((unsigned char)*vs)) vs++;
+    if ((size_t)(ve - vs) >= 9 && strncmp(vs, "<![CDATA[", 9) == 0) {
+        vs += 9;
+        const char *ce = strstr(vs, "]]>");
+        if (ce && ce < ve) ve = ce;
+    }
+    char raw[640];
+    size_t rlen = (size_t)(ve - vs);
+    if (rlen >= sizeof(raw)) rlen = sizeof(raw) - 1;
+    memcpy(raw, vs, rlen);
+    raw[rlen] = '\0';
+    strip_html_tags_and_clean(raw, out, cap, cap - 1);
+    return out[0] ? 0 : -1;
+}
+
+int tool_parse_bing_news_rss(
+    const char *xml,
+    const char *query,
+    int max_items,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap,
+    char *out_widget,
+    size_t widget_cap
+) {
+    if (out_title && title_cap > 0) out_title[0] = '\0';
+    if (out_snippet && snip_cap > 0) out_snippet[0] = '\0';
+    if (out_widget && widget_cap > 0) out_widget[0] = '\0';
+    if (!xml || !xml[0]) return -1;
+    if (max_items <= 0 || max_items > 4) max_items = 4;
+
+    biscuit_web_source_t items[4];
+    memset(items, 0, sizeof(items));
+    int count = 0;
+
+    const char *end = xml + strlen(xml);
+    const char *cur = xml;
+    while (count < max_items && cur < end) {
+        const char *it = find_tag_open(cur, end, "item");
+        if (!it) break;
+        const char *gt = strchr(it, '>');
+        if (!gt || gt >= end) break;
+        const char *it_end = ci_strstr(gt + 1, "</item>");
+        if (!it_end || it_end > end) it_end = end;
+
+        char title[140], link_raw[512], desc[220], pub[80];
+        title[0] = link_raw[0] = desc[0] = pub[0] = '\0';
+        if (extract_xml_tag_text(gt + 1, it_end, "title", title, sizeof(title)) == 0 && title[0]) {
+            (void)extract_xml_tag_text(gt + 1, it_end, "link", link_raw, sizeof(link_raw));
+            (void)extract_xml_tag_text(gt + 1, it_end, "description", desc, sizeof(desc));
+            (void)extract_xml_tag_text(gt + 1, it_end, "News:Source", pub, sizeof(pub));
+            snprintf(items[count].title, sizeof(items[count].title), "%s", title);
+            extract_bing_real_url(link_raw, items[count].url, sizeof(items[count].url));
+            if (pub[0]) snprintf(items[count].domain, sizeof(items[count].domain), "%s", pub);
+            else extract_url_domain(items[count].url, items[count].domain, sizeof(items[count].domain));
+            tool_clean_and_truncate_snippet(desc, items[count].snippet, sizeof(items[count].snippet), 160);
+            count++;
+        }
+        cur = (it_end < end) ? (it_end + 7) : end;
+    }
+    if (count == 0) return -1;
+    if (out_title && title_cap > 0) snprintf(out_title, title_cap, "%s", items[0].title);
+    format_web_sources_snippet(items, count, NULL, out_snippet, snip_cap);
+    build_sources_widget_json(query, "web", items, count, out_widget, widget_cap);
+    return (out_snippet && out_snippet[0]) ? 0 : -1;
+}
+
+int tool_parse_google_news_rss(
+    const char *xml,
+    const char *query,
+    int max_items,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap,
+    char *out_widget,
+    size_t widget_cap
+) {
+    if (out_title && title_cap > 0) out_title[0] = '\0';
+    if (out_snippet && snip_cap > 0) out_snippet[0] = '\0';
+    if (out_widget && widget_cap > 0) out_widget[0] = '\0';
+    if (!xml || !xml[0]) return -1;
+    if (max_items <= 0 || max_items > 4) max_items = 4;
+
+    biscuit_web_source_t items[4];
+    memset(items, 0, sizeof(items));
+    int count = 0;
+
+    const char *end = xml + strlen(xml);
+    const char *cur = xml;
+    while (count < max_items && cur < end) {
+        const char *it = find_tag_open(cur, end, "item");
+        if (!it) break;
+        const char *gt = strchr(it, '>');
+        if (!gt || gt >= end) break;
+        const char *it_end = ci_strstr(gt + 1, "</item>");
+        if (!it_end || it_end > end) it_end = end;
+
+        char title[140], link_raw[512], pub[80];
+        title[0] = link_raw[0] = pub[0] = '\0';
+        if (extract_xml_tag_text(gt + 1, it_end, "title", title, sizeof(title)) == 0 && title[0]) {
+            (void)extract_xml_tag_text(gt + 1, it_end, "link", link_raw, sizeof(link_raw));
+            (void)extract_xml_tag_text(gt + 1, it_end, "source", pub, sizeof(pub));
+            if (pub[0]) {
+                char suffix[96];
+                snprintf(suffix, sizeof(suffix), " - %s", pub);
+                size_t tl = strlen(title), sl = strlen(suffix);
+                if (tl > sl && strcasecmp(title + tl - sl, suffix) == 0) {
+                    title[tl - sl] = '\0';
+                }
+            }
+            snprintf(items[count].title, sizeof(items[count].title), "%s", title);
+            if (strncmp(link_raw, "https://", 8) == 0 || strncmp(link_raw, "http://", 7) == 0) {
+                snprintf(items[count].url, sizeof(items[count].url), "%s", link_raw);
+            }
+            if (pub[0]) snprintf(items[count].domain, sizeof(items[count].domain), "%s", pub);
+            else extract_url_domain(items[count].url, items[count].domain, sizeof(items[count].domain));
+            count++;
+        }
+        cur = (it_end < end) ? (it_end + 7) : end;
+    }
+    if (count == 0) return -1;
+    if (out_title && title_cap > 0) snprintf(out_title, title_cap, "%s", items[0].title);
+    format_web_sources_snippet(items, count, NULL, out_snippet, snip_cap);
+    build_sources_widget_json(query, "google_news", items, count, out_widget, widget_cap);
+    return (out_snippet && out_snippet[0]) ? 0 : -1;
+}
+
+int tool_parse_hn_search(
+    const char *json,
+    const char *query,
+    int max_items,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap,
+    char *out_widget,
+    size_t widget_cap
+) {
+    if (out_title && title_cap > 0) out_title[0] = '\0';
+    if (out_snippet && snip_cap > 0) out_snippet[0] = '\0';
+    if (out_widget && widget_cap > 0) out_widget[0] = '\0';
+    if (!json || !json[0]) return -1;
+    if (max_items <= 0 || max_items > 4) max_items = 4;
+
+    const char *end = json + strlen(json);
+    const char *hits = NULL, *hits_end = NULL;
+    if (json_obj_find_member(json, end, "hits", &hits, &hits_end) != 0 || *hits != '[') return -1;
+
+    biscuit_web_source_t items[4];
+    memset(items, 0, sizeof(items));
+    int count = 0;
+
+    const char *p = hits + 1;
+    for (int idx = 0; idx < 8 && count < max_items; idx++) {
+        skip_ws_end(&p, hits_end);
+        if (p < hits_end && *p == ',') { p++; skip_ws_end(&p, hits_end); }
+        if (p >= hits_end || *p != '{') break;
+        const char *oe = json_skip_value(p, hits_end);
+        if (!oe) break;
+
+        char t[140], u[320], oid[32];
+        t[0] = u[0] = oid[0] = '\0';
+        double pts = 0.0, cmts = 0.0;
+        if (json_obj_get_str(p, oe, "title", t, sizeof(t)) == 0 && t[0]) {
+            (void)json_obj_get_str(p, oe, "url", u, sizeof(u));
+            (void)json_obj_get_str(p, oe, "objectID", oid, sizeof(oid));
+            (void)json_obj_get_num(p, oe, "points", &pts);
+            (void)json_obj_get_num(p, oe, "num_comments", &cmts);
+            if (!u[0] && oid[0]) {
+                snprintf(u, sizeof(u), "https://news.ycombinator.com/item?id=%s", oid);
+            }
+            tool_clean_and_truncate_snippet(t, items[count].title, sizeof(items[count].title), 130);
+            snprintf(items[count].url, sizeof(items[count].url), "%s", u);
+            extract_url_domain(u, items[count].domain, sizeof(items[count].domain));
+            if (!items[count].domain[0]) snprintf(items[count].domain, sizeof(items[count].domain), "news.ycombinator.com");
+            snprintf(items[count].snippet, sizeof(items[count].snippet), "%.0f pts, %.0f comments on Hacker News",
+                     pts > 0 ? pts : 0.0, cmts > 0 ? cmts : 0.0);
+            count++;
+        }
+        p = oe;
+    }
+    if (count == 0) return -1;
+    if (out_title && title_cap > 0) snprintf(out_title, title_cap, "%s", items[0].title);
+    format_web_sources_snippet(items, count, NULL, out_snippet, snip_cap);
+    build_sources_widget_json(query, "hackernews", items, count, out_widget, widget_cap);
+    return (out_snippet && out_snippet[0]) ? 0 : -1;
+}
+
+int tool_parse_github_repos(
+    const char *json,
+    const char *query,
+    int max_items,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap,
+    char *out_widget,
+    size_t widget_cap
+) {
+    if (out_title && title_cap > 0) out_title[0] = '\0';
+    if (out_snippet && snip_cap > 0) out_snippet[0] = '\0';
+    if (out_widget && widget_cap > 0) out_widget[0] = '\0';
+    if (!json || !json[0]) return -1;
+    if (max_items <= 0 || max_items > 4) max_items = 3;
+
+    const char *end = json + strlen(json);
+    const char *arr = NULL, *arr_end = NULL;
+    if (json_obj_find_member(json, end, "items", &arr, &arr_end) != 0 || *arr != '[') return -1;
+
+    biscuit_web_source_t items[4];
+    memset(items, 0, sizeof(items));
+    int count = 0;
+
+    const char *p = arr + 1;
+    for (int idx = 0; idx < 6 && count < max_items; idx++) {
+        skip_ws_end(&p, arr_end);
+        if (p < arr_end && *p == ',') { p++; skip_ws_end(&p, arr_end); }
+        if (p >= arr_end || *p != '{') break;
+        const char *oe = json_skip_value(p, arr_end);
+        if (!oe) break;
+
+        char fname[140], desc[220], hurl[320], lang[40];
+        fname[0] = desc[0] = hurl[0] = lang[0] = '\0';
+        double stars = 0.0;
+        if (json_obj_get_str(p, oe, "full_name", fname, sizeof(fname)) == 0 && fname[0]) {
+            (void)json_obj_get_str(p, oe, "description", desc, sizeof(desc));
+            (void)json_obj_get_str(p, oe, "html_url", hurl, sizeof(hurl));
+            (void)json_obj_get_str(p, oe, "language", lang, sizeof(lang));
+            (void)json_obj_get_num(p, oe, "stargazers_count", &stars);
+            snprintf(items[count].title, sizeof(items[count].title), "%s", fname);
+            snprintf(items[count].url, sizeof(items[count].url), "%s", hurl);
+            snprintf(items[count].domain, sizeof(items[count].domain), "github.com");
+            if (desc[0]) {
+                char tmp[220];
+                snprintf(tmp, sizeof(tmp), "%s%s%s (%.0f stars)",
+                         desc, lang[0] ? " - " : "", lang, stars > 0 ? stars : 0.0);
+                tool_clean_and_truncate_snippet(tmp, items[count].snippet, sizeof(items[count].snippet), 170);
+            } else {
+                snprintf(items[count].snippet, sizeof(items[count].snippet), "GitHub repo%s%s (%.0f stars)",
+                         lang[0] ? " - " : "", lang, stars > 0 ? stars : 0.0);
+            }
+            count++;
+        }
+        p = oe;
+    }
+    if (count == 0) return -1;
+    if (out_title && title_cap > 0) snprintf(out_title, title_cap, "%s", items[0].title);
+    format_web_sources_snippet(items, count, NULL, out_snippet, snip_cap);
+    build_sources_widget_json(query, "github", items, count, out_widget, widget_cap);
+    return (out_snippet && out_snippet[0]) ? 0 : -1;
+}
+
+static int parse_generic_json_results_array(
+    const char *arr,
+    const char *arr_end,
+    const char *query,
+    const char *provider,
+    const char *title_key,
+    const char *url_key,
+    const char *snip_key,
+    const char *lead_answer,
+    int max_items,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap,
+    char *out_widget,
+    size_t widget_cap
+) {
+    if (!arr || *arr != '[') return -1;
+    if (max_items <= 0 || max_items > 4) max_items = 4;
+
+    biscuit_web_source_t items[4];
+    memset(items, 0, sizeof(items));
+    int count = 0;
+
+    const char *p = arr + 1;
+    for (int idx = 0; idx < 8 && count < max_items; idx++) {
+        skip_ws_end(&p, arr_end);
+        if (p < arr_end && *p == ',') { p++; skip_ws_end(&p, arr_end); }
+        if (p >= arr_end || *p != '{') break;
+        const char *oe = json_skip_value(p, arr_end);
+        if (!oe) break;
+
+        char t[140], u[320], s[260];
+        t[0] = u[0] = s[0] = '\0';
+        if (json_obj_get_str(p, oe, title_key, t, sizeof(t)) == 0 && t[0]) {
+            (void)json_obj_get_str(p, oe, url_key, u, sizeof(u));
+            (void)json_obj_get_str(p, oe, snip_key, s, sizeof(s));
+            strip_html_tags_and_clean(t, items[count].title, sizeof(items[count].title), 130);
+            snprintf(items[count].url, sizeof(items[count].url), "%s", u);
+            extract_url_domain(u, items[count].domain, sizeof(items[count].domain));
+            strip_html_tags_and_clean(s, items[count].snippet, sizeof(items[count].snippet), 170);
+            count++;
+        }
+        p = oe;
+    }
+    if (count == 0 && (!lead_answer || !lead_answer[0])) return -1;
+    if (out_title && title_cap > 0) snprintf(out_title, title_cap, "%s", count > 0 ? items[0].title : (query ? query : "Web Search"));
+    format_web_sources_snippet(items, count, lead_answer, out_snippet, snip_cap);
+    build_sources_widget_json(query, provider, items, count, out_widget, widget_cap);
+    return (out_snippet && out_snippet[0]) ? 0 : -1;
+}
+
+int tool_parse_brave_web_search(
+    const char *json,
+    const char *query,
+    int max_items,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap,
+    char *out_widget,
+    size_t widget_cap
+) {
+    if (!json || !json[0]) return -1;
+    const char *end = json + strlen(json);
+    const char *web = NULL, *web_end = NULL;
+    if (json_obj_find_member(json, end, "web", &web, &web_end) != 0 || *web != '{') return -1;
+    const char *res = NULL, *res_end = NULL;
+    if (json_obj_find_member(web, web_end, "results", &res, &res_end) != 0 || *res != '[') return -1;
+    return parse_generic_json_results_array(res, res_end, query, "brave", "title", "url", "description",
+                                            NULL, max_items, out_title, title_cap, out_snippet, snip_cap,
+                                            out_widget, widget_cap);
+}
+
+int tool_parse_tavily_search(
+    const char *json,
+    const char *query,
+    int max_items,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap,
+    char *out_widget,
+    size_t widget_cap
+) {
+    if (!json || !json[0]) return -1;
+    const char *end = json + strlen(json);
+    char ans[240];
+    ans[0] = '\0';
+    (void)json_obj_get_str(json, end, "answer", ans, sizeof(ans));
+    const char *res = NULL, *res_end = NULL;
+    if (json_obj_find_member(json, end, "results", &res, &res_end) != 0 || *res != '[') {
+        if (!ans[0]) return -1;
+        if (out_title && title_cap > 0) snprintf(out_title, title_cap, "%s", query ? query : "Web Search");
+        if (out_snippet && snip_cap > 0) tool_clean_and_truncate_snippet(ans, out_snippet, snip_cap, OPEN_WEB_SNIPPET_MAX);
+        return 0;
+    }
+    return parse_generic_json_results_array(res, res_end, query, "tavily", "title", "url", "content",
+                                            ans[0] ? ans : NULL, max_items, out_title, title_cap,
+                                            out_snippet, snip_cap, out_widget, widget_cap);
+}
+
+int tool_parse_serper_search(
+    const char *json,
+    const char *query,
+    int max_items,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap,
+    char *out_widget,
+    size_t widget_cap
+) {
+    if (!json || !json[0]) return -1;
+    const char *end = json + strlen(json);
+    const char *res = NULL, *res_end = NULL;
+    if (json_obj_find_member(json, end, "organic", &res, &res_end) != 0 || *res != '[') return -1;
+    return parse_generic_json_results_array(res, res_end, query, "serper", "title", "link", "snippet",
+                                            NULL, max_items, out_title, title_cap, out_snippet, snip_cap,
+                                            out_widget, widget_cap);
+}
+
+int tool_parse_searxng_search(
+    const char *json,
+    const char *query,
+    int max_items,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap,
+    char *out_widget,
+    size_t widget_cap
+) {
+    if (!json || !json[0]) return -1;
+    const char *end = json + strlen(json);
+    const char *res = NULL, *res_end = NULL;
+    if (json_obj_find_member(json, end, "results", &res, &res_end) != 0 || *res != '[') return -1;
+    return parse_generic_json_results_array(res, res_end, query, "searxng", "title", "url", "content",
+                                            NULL, max_items, out_title, title_cap, out_snippet, snip_cap,
+                                            out_widget, widget_cap);
+}
+
+static int tool_get_search_env(const char *key, char *out, size_t cap) {
+    if (!out || cap == 0) return -1;
+    out[0] = '\0';
+    if (!key || !key[0]) return -1;
+    const char *ev = getenv(key);
+    if (ev && ev[0]) {
+        snprintf(out, cap, "%s", ev);
+        return 0;
+    }
+    static const char *kPaths[] = { "/data/local/ai/search.env", NULL };
+    for (int pi = 0; kPaths[pi]; pi++) {
+        FILE *f = fopen(kPaths[pi], "r");
+        if (!f) continue;
+        char line[512];
+        size_t kl = strlen(key);
+        while (fgets(line, sizeof(line), f)) {
+            char *p = line;
+            while (*p == ' ' || *p == '\t') p++;
+            if (*p == '#' || *p == '\0' || *p == '\n') continue;
+            if (strncmp(p, "export ", 7) == 0) { p += 7; while (*p == ' ') p++; }
+            if (strncmp(p, key, kl) == 0 && p[kl] == '=') {
+                char *v = p + kl + 1;
+                size_t vl = strlen(v);
+                while (vl > 0 && (v[vl - 1] == '\n' || v[vl - 1] == '\r' || v[vl - 1] == ' ' || v[vl - 1] == '\t')) vl--;
+                if (vl >= 2 && ((v[0] == '"' && v[vl - 1] == '"') || (v[0] == '\'' && v[vl - 1] == '\''))) {
+                    v++; vl -= 2;
+                }
+                if (vl > 0) {
+                    if (vl >= cap) vl = cap - 1;
+                    memcpy(out, v, vl);
+                    out[vl] = '\0';
+                    fclose(f);
+                    return 0;
+                }
+            }
+        }
+        fclose(f);
+    }
+    return -1;
+}
+
+static int try_configured_web_search(
+    const char *qsearch,
+    int64_t deadline,
+    char *resp,
+    size_t resp_cap,
     char *out_source,
     size_t src_cap,
     char *out_title,
     size_t title_cap,
     char *out_snippet,
     size_t snip_cap,
+    char *out_widget,
+    size_t widget_cap
+) {
+    char key[256], url[640], hdr1[320], body[512], qenc[384], qesc[320];
+    int status = 0;
+
+    if (tool_get_search_env("BRAVE_SEARCH_API_KEY", key, sizeof(key)) == 0 && key[0]) {
+        int64_t rem = deadline - tools_now_ms();
+        if (rem >= 400) {
+            tool_url_encode(qsearch, qenc, sizeof(qenc));
+            snprintf(url, sizeof(url), "https://api.search.brave.com/res/v1/web/search?q=%s&count=4", qenc);
+            snprintf(hdr1, sizeof(hdr1), "X-Subscription-Token: %s", key);
+            int rc = https_request_curl_ex(url, "GET", hdr1, "Accept: application/json", NULL,
+                                           (int)(rem < 2800 ? rem : 2800), resp_cap - 64u, &status, resp, resp_cap);
+            if (rc == 0 && status == 200 &&
+                tool_parse_brave_web_search(resp, qsearch, 4, out_title, title_cap,
+                                            out_snippet, snip_cap, out_widget, widget_cap) == 0) {
+                if (out_source && src_cap) snprintf(out_source, src_cap, "brave");
+                return 0;
+            }
+        }
+    }
+
+    if (tool_get_search_env("TAVILY_API_KEY", key, sizeof(key)) == 0 && key[0]) {
+        int64_t rem = deadline - tools_now_ms();
+        if (rem >= 400) {
+            char kesc[300];
+            biscuit_json_escape(key, kesc, sizeof(kesc));
+            biscuit_json_escape(qsearch, qesc, sizeof(qesc));
+            snprintf(body, sizeof(body),
+                     "{\"api_key\":\"%s\",\"query\":\"%s\",\"max_results\":4,\"include_answer\":true}",
+                     kesc, qesc);
+            int rc = https_request_curl_ex("https://api.tavily.com/search", "POST",
+                                           "Content-Type: application/json", NULL, body,
+                                           (int)(rem < 3000 ? rem : 3000), resp_cap - 64u, &status, resp, resp_cap);
+            if (rc == 0 && status == 200 &&
+                tool_parse_tavily_search(resp, qsearch, 4, out_title, title_cap,
+                                         out_snippet, snip_cap, out_widget, widget_cap) == 0) {
+                if (out_source && src_cap) snprintf(out_source, src_cap, "tavily");
+                return 0;
+            }
+        }
+    }
+
+    if (tool_get_search_env("SERPER_API_KEY", key, sizeof(key)) == 0 && key[0]) {
+        int64_t rem = deadline - tools_now_ms();
+        if (rem >= 400) {
+            biscuit_json_escape(qsearch, qesc, sizeof(qesc));
+            snprintf(hdr1, sizeof(hdr1), "X-API-KEY: %s", key);
+            snprintf(body, sizeof(body), "{\"q\":\"%s\",\"num\":4}", qesc);
+            int rc = https_request_curl_ex("https://google.serper.dev/search", "POST",
+                                           hdr1, "Content-Type: application/json", body,
+                                           (int)(rem < 2800 ? rem : 2800), resp_cap - 64u, &status, resp, resp_cap);
+            if (rc == 0 && status == 200 &&
+                tool_parse_serper_search(resp, qsearch, 4, out_title, title_cap,
+                                         out_snippet, snip_cap, out_widget, widget_cap) == 0) {
+                if (out_source && src_cap) snprintf(out_source, src_cap, "serper");
+                return 0;
+            }
+        }
+    }
+
+    if (tool_get_search_env("SEARXNG_URL", key, sizeof(key)) == 0 && key[0]) {
+        int64_t rem = deadline - tools_now_ms();
+        if (rem >= 400) {
+            size_t kl = strlen(key);
+            while (kl > 0 && key[kl - 1] == '/') key[--kl] = '\0';
+            tool_url_encode(qsearch, qenc, sizeof(qenc));
+            if (strncmp(key, "https://", 8) == 0) {
+                snprintf(url, sizeof(url), "%s/search?q=%s&format=json", key, qenc);
+                int rc = https_request_curl_ex(url, "GET", "Accept: application/json", NULL, NULL,
+                                               (int)(rem < 2800 ? rem : 2800), resp_cap - 64u, &status, resp, resp_cap);
+                if (rc == 0 && status == 200 &&
+                    tool_parse_searxng_search(resp, qsearch, 4, out_title, title_cap,
+                                              out_snippet, snip_cap, out_widget, widget_cap) == 0) {
+                    if (out_source && src_cap) snprintf(out_source, src_cap, "searxng");
+                    return 0;
+                }
+            } else if (strncmp(key, "http://", 7) == 0) {
+                char host[96], port[16], path[448];
+                const char *hp = key + 7;
+                const char *slash = strchr(hp, '/');
+                size_t hplen = slash ? (size_t)(slash - hp) : strlen(hp);
+                char hpbuf[112];
+                if (hplen >= sizeof(hpbuf)) hplen = sizeof(hpbuf) - 1;
+                memcpy(hpbuf, hp, hplen);
+                hpbuf[hplen] = '\0';
+                const char *col = strrchr(hpbuf, ':');
+                if (col) {
+                    size_t hl = (size_t)(col - hpbuf);
+                    if (hl >= sizeof(host)) hl = sizeof(host) - 1;
+                    memcpy(host, hpbuf, hl);
+                    host[hl] = '\0';
+                    snprintf(port, sizeof(port), "%s", col + 1);
+                } else {
+                    snprintf(host, sizeof(host), "%s", hpbuf);
+                    snprintf(port, sizeof(port), "80");
+                }
+                snprintf(path, sizeof(path), "%s/search?q=%s&format=json", slash ? slash : "", qenc);
+                if (biscuit_http_request(host, port, "GET", path, "Accept: application/json\r\n", NULL,
+                                         (int)(rem < 2800 ? rem : 2800), &status, resp, resp_cap) == 0 &&
+                    status == 200 &&
+                    tool_parse_searxng_search(resp, qsearch, 4, out_title, title_cap,
+                                              out_snippet, snip_cap, out_widget, widget_cap) == 0) {
+                    if (out_source && src_cap) snprintf(out_source, src_cap, "searxng");
+                    return 0;
+                }
+            }
+        }
+    }
+    return -1;
+}
+
+static int try_open_web_search(
+    const char *qclean,
+    int64_t deadline,
+    char *resp,
+    size_t resp_cap,
+    char *out_source,
+    size_t src_cap,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap,
+    char *out_widget,
+    size_t widget_cap
+) {
+    char qsearch[200], qenc[384], url[640];
+    if (tool_strip_web_search_prefix(qclean, qsearch, sizeof(qsearch)) < 0 || !qsearch[0]) {
+        snprintf(qsearch, sizeof(qsearch), "%s", qclean);
+    }
+
+    if (try_configured_web_search(qsearch, deadline, resp, resp_cap,
+                                  out_source, src_cap, out_title, title_cap,
+                                  out_snippet, snip_cap, out_widget, widget_cap) == 0) {
+        return 0;
+    }
+
+    tool_url_encode(qsearch, qenc, sizeof(qenc));
+    int status = 0;
+    int rc = 0;
+    int code_first = query_prefers_code_web(qsearch);
+
+    if (code_first && (ci_strstr(qsearch, "github") != NULL || ci_strstr(qsearch, "project biscuit") != NULL ||
+                       ci_strstr(qsearch, "repo") != NULL)) {
+        int64_t rem = deadline - tools_now_ms();
+        if (rem >= 400) {
+            snprintf(url, sizeof(url), "https://api.github.com/search/repositories?q=%s&per_page=3", qenc);
+            rc = https_request_curl_ex(url, "GET", "Accept: application/vnd.github+json", NULL, NULL,
+                                       (int)(rem < 1800 ? rem : 1800), resp_cap - 64u, &status, resp, resp_cap);
+            if (rc == -2) return -2;
+            if (rc == 0 && status == 200 &&
+                tool_parse_github_repos(resp, qsearch, 3, out_title, title_cap,
+                                        out_snippet, snip_cap, out_widget, widget_cap) == 0) {
+                if (out_source && src_cap) snprintf(out_source, src_cap, "github");
+                return 0;
+            }
+        }
+    }
+
+    {
+        int64_t rem = deadline - tools_now_ms();
+        if (rem >= 400) {
+            snprintf(url, sizeof(url), "https://www.bing.com/news/search?q=%s&format=rss", qenc);
+            rc = https_get_curl_cap(url, (int)(rem < 2000 ? rem : 2000), resp_cap - 64u, &status, resp, resp_cap);
+            if (rc == -2) return -2;
+            if (rc == 0 && status == 200 &&
+                tool_parse_bing_news_rss(resp, qsearch, 4, out_title, title_cap,
+                                         out_snippet, snip_cap, out_widget, widget_cap) == 0) {
+                if (out_source && src_cap) snprintf(out_source, src_cap, "web_search");
+                return 0;
+            }
+        }
+    }
+
+    {
+        int64_t rem = deadline - tools_now_ms();
+        if (rem >= 400) {
+            snprintf(url, sizeof(url), "https://news.google.com/rss/search?q=%s&hl=en-US&gl=US&ceid=US:en", qenc);
+            rc = https_get_curl_cap(url, (int)(rem < 1800 ? rem : 1800), resp_cap - 64u, &status, resp, resp_cap);
+            if (rc == -2) return -2;
+            if (rc == 0 && status == 200 &&
+                tool_parse_google_news_rss(resp, qsearch, 4, out_title, title_cap,
+                                           out_snippet, snip_cap, out_widget, widget_cap) == 0) {
+                if (out_source && src_cap) snprintf(out_source, src_cap, "google_news");
+                return 0;
+            }
+        }
+    }
+
+    {
+        int64_t rem = deadline - tools_now_ms();
+        if (rem >= 350) {
+            snprintf(url, sizeof(url), "https://hn.algolia.com/api/v1/search?query=%s&tags=story&hitsPerPage=4", qenc);
+            rc = https_get_curl_cap(url, (int)(rem < 1400 ? rem : 1400), resp_cap - 64u, &status, resp, resp_cap);
+            if (rc == -2) return -2;
+            if (rc == 0 && status == 200 &&
+                tool_parse_hn_search(resp, qsearch, 4, out_title, title_cap,
+                                     out_snippet, snip_cap, out_widget, widget_cap) == 0) {
+                if (out_source && src_cap) snprintf(out_source, src_cap, "hackernews");
+                return 0;
+            }
+        }
+    }
+
+    {
+        int64_t rem = deadline - tools_now_ms();
+        if (rem >= 350) {
+            snprintf(url, sizeof(url), "https://api.github.com/search/repositories?q=%s&per_page=3", qenc);
+            rc = https_request_curl_ex(url, "GET", "Accept: application/vnd.github+json", NULL, NULL,
+                                       (int)(rem < 1400 ? rem : 1400), resp_cap - 64u, &status, resp, resp_cap);
+            if (rc == -2) return -2;
+            if (rc == 0 && status == 200 &&
+                tool_parse_github_repos(resp, qsearch, 3, out_title, title_cap,
+                                        out_snippet, snip_cap, out_widget, widget_cap) == 0) {
+                if (out_source && src_cap) snprintf(out_source, src_cap, "github");
+                return 0;
+            }
+        }
+    }
+
+    return -1;
+}
+
+static void maybe_emit_wiki_source_widget(
+    const char *query,
+    const char *source,
+    const char *title,
+    const char *snippet,
+    char *out_widget,
+    size_t widget_cap
+) {
+    if (!out_widget || widget_cap < 64 || out_widget[0] != '\0' || !title || !title[0]) return;
+    biscuit_web_source_t item;
+    memset(&item, 0, sizeof(item));
+    snprintf(item.title, sizeof(item.title), "%s", title);
+    tool_clean_and_truncate_snippet(snippet ? snippet : "", item.snippet, sizeof(item.snippet), 160);
+    char slug[256];
+    tool_wiki_slug_encode(title, slug, sizeof(slug));
+    if (source && strcmp(source, "grokipedia") == 0) {
+        snprintf(item.url, sizeof(item.url), "https://grokipedia.com/page/%s", slug);
+        snprintf(item.domain, sizeof(item.domain), "grokipedia.com");
+    } else {
+        snprintf(item.url, sizeof(item.url), "https://en.wikipedia.org/wiki/%s", slug);
+        snprintf(item.domain, sizeof(item.domain), "en.wikipedia.org");
+    }
+    build_sources_widget_json(query, source ? source : "wikipedia", &item, 1, out_widget, widget_cap);
+}
+
+int tool_web_search_ex(
+    const char *query,
+    int timeout_ms,
+    int force_general_web,
+    char *out_source,
+    size_t src_cap,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap,
+    char *out_widget,
+    size_t widget_cap,
     char *err_buf,
     size_t err_cap
 ) {
     if (out_source && src_cap > 0) out_source[0] = '\0';
     if (out_title && title_cap > 0) out_title[0] = '\0';
     if (out_snippet && snip_cap > 0) out_snippet[0] = '\0';
+    if (out_widget && widget_cap > 0) out_widget[0] = '\0';
 
     char qclean[160];
     if (tool_sanitize_search_query(query, qclean, sizeof(qclean)) != 0) {
@@ -11876,7 +13008,7 @@ int tool_web_search(
         return -1;
     }
 
-    if (timeout_ms <= 0 || timeout_ms > 3000) timeout_ms = 3000;
+    if (timeout_ms <= 0 || timeout_ms > 4500) timeout_ms = 4200;
     int64_t deadline = tools_now_ms() + timeout_ms;
 
     /* Heap-allocate reusable 64 KiB HTTP buffer to stay well inside musl's 128 KiB thread stack
@@ -11939,26 +13071,41 @@ int tool_web_search(
         goto done;
     }
 
+    int tried_open_web = 0;
+    if (force_general_web) {
+        int owrc = try_open_web_search(qclean, deadline, resp, resp_cap,
+                                       out_source, src_cap, out_title, title_cap,
+                                       out_snippet, snip_cap, out_widget, widget_cap);
+        tried_open_web = 1;
+        if (owrc == 0) { ret = 0; goto done; }
+        if (owrc == -2) {
+            if (err_buf && err_cap) snprintf(err_buf, err_cap, "https client unavailable");
+            goto done;
+        }
+    }
+
     /* 2. Local deterministic utilities (0 ms, no network). */
-    if (tool_try_unit_convert(qclean, out_title, title_cap, out_snippet, snip_cap)) {
-        if (out_source && src_cap) snprintf(out_source, src_cap, "unit-convert");
-        ret = 0;
-        goto done;
-    }
-    if (tool_try_bill_split(qclean, out_title, title_cap, out_snippet, snip_cap)) {
-        if (out_source && src_cap) snprintf(out_source, src_cap, "bill-split");
-        ret = 0;
-        goto done;
-    }
-    if (tool_try_dev_util(qclean, out_title, title_cap, out_snippet, snip_cap)) {
-        if (out_source && src_cap) snprintf(out_source, src_cap, "dev-util");
-        ret = 0;
-        goto done;
-    }
-    if (tool_try_calendar_query(qclean, today_y, today_m, today_d, out_title, title_cap, out_snippet, snip_cap)) {
-        if (out_source && src_cap) snprintf(out_source, src_cap, "calendar");
-        ret = 0;
-        goto done;
+    if (!force_general_web) {
+        if (tool_try_unit_convert(qclean, out_title, title_cap, out_snippet, snip_cap)) {
+            if (out_source && src_cap) snprintf(out_source, src_cap, "unit-convert");
+            ret = 0;
+            goto done;
+        }
+        if (tool_try_bill_split(qclean, out_title, title_cap, out_snippet, snip_cap)) {
+            if (out_source && src_cap) snprintf(out_source, src_cap, "bill-split");
+            ret = 0;
+            goto done;
+        }
+        if (tool_try_dev_util(qclean, out_title, title_cap, out_snippet, snip_cap)) {
+            if (out_source && src_cap) snprintf(out_source, src_cap, "dev-util");
+            ret = 0;
+            goto done;
+        }
+        if (tool_try_calendar_query(qclean, today_y, today_m, today_d, out_title, title_cap, out_snippet, snip_cap)) {
+            if (out_source && src_cap) snprintf(out_source, src_cap, "calendar");
+            ret = 0;
+            goto done;
+        }
     }
 
     /* 2b. Zero-key live translation (MyMemory) so both Qwen3 (6 tools) and Qwen3.5 (7 tools) can translate. */
@@ -12214,6 +13361,21 @@ int tool_web_search(
         }
     }
 
+    /* 9b. Open-web-preferred queries ("best ...", "latest release ...", "reviews", "2026/2027", etc.)
+     *     route directly to real open-web search BEFORE encyclopedia stubs so unrelated Wikipedia
+     *     articles never hijack modern recommendations or tech/news queries. */
+    if (!tried_open_web && tool_is_open_web_preferred_query(qclean)) {
+        int owrc = try_open_web_search(qclean, deadline, resp, resp_cap,
+                                       out_source, src_cap, out_title, title_cap,
+                                       out_snippet, snip_cap, out_widget, widget_cap);
+        tried_open_web = 1;
+        if (owrc == 0) { ret = 0; goto done; }
+        if (owrc == -2) {
+            if (err_buf && err_cap) snprintf(err_buf, err_cap, "https client unavailable");
+            goto done;
+        }
+    }
+
     char entity[160];
     char slug[384];
     int corp_intent = has_corporate_intent(qclean);
@@ -12260,6 +13422,7 @@ int tool_web_search(
                 }
                 if (!reject_g) {
                     if (out_source && src_cap) snprintf(out_source, src_cap, "grokipedia");
+                    maybe_emit_wiki_source_widget(qclean, "grokipedia", out_title, out_snippet, out_widget, widget_cap);
                     ret = 0;
                     goto done;
                 }
@@ -12345,6 +13508,7 @@ int tool_web_search(
                         }
                     }
                     if (out_source && src_cap) snprintf(out_source, src_cap, "wikipedia");
+                    maybe_emit_wiki_source_widget(qclean, "wikipedia", out_title, out_snippet, out_widget, widget_cap);
                     ret = 0;
                     goto done;
                 }
@@ -12429,9 +13593,19 @@ int tool_web_search(
             }
             maybe_prepend_computed_age(qclean, today, out_snippet, snip_cap);
             if (out_source && src_cap) snprintf(out_source, src_cap, "wikipedia");
+            maybe_emit_wiki_source_widget(qclean, "wikipedia", out_title, out_snippet, out_widget, widget_cap);
             ret = 0;
             goto done;
         }
+    }
+
+    /* 12. Real Open-Web fallback before DuckDuckGo Instant Answer whenever encyclopedia misses. */
+    if (!tried_open_web) {
+        int owrc = try_open_web_search(qclean, deadline, resp, resp_cap,
+                                       out_source, src_cap, out_title, title_cap,
+                                       out_snippet, snip_cap, out_widget, widget_cap);
+        tried_open_web = 1;
+        if (owrc == 0) { ret = 0; goto done; }
     }
 
     rem = deadline - tools_now_ms();
@@ -12456,6 +13630,23 @@ int tool_web_search(
 done:
     free(resp);
     return ret;
+}
+
+int tool_web_search(
+    const char *query,
+    int timeout_ms,
+    char *out_source,
+    size_t src_cap,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap,
+    char *err_buf,
+    size_t err_cap
+) {
+    return tool_web_search_ex(query, timeout_ms, 0,
+                              out_source, src_cap, out_title, title_cap,
+                              out_snippet, snip_cap, NULL, 0, err_buf, err_cap);
 }
 
 static const char *wmo_condition(int code) {
@@ -12563,8 +13754,11 @@ static int tool_execute_core(
     char *out_fg,
     size_t out_fg_cap,
     char *out_json,
-    size_t out_json_cap
+    size_t out_json_cap,
+    char *out_widget,
+    size_t widget_cap
 ) {
+    if (out_widget && widget_cap > 0) out_widget[0] = '\0';
     char bhost[64], bport[16];
     split_host_port(blood_host_port, bhost, sizeof(bhost), bport, sizeof(bport));
     const char *name = call->name;
@@ -12947,7 +14141,8 @@ static int tool_execute_core(
         }
         char source[32], title[160], snippet[768], err[128], today[16];
         tool_format_today_utc(today);
-        if (tool_web_search(aq->str_val, 3000, source, sizeof(source), title, sizeof(title), snippet, sizeof(snippet), err, sizeof(err)) != 0) {
+        if (tool_web_search_ex(aq->str_val, 4000, 0, source, sizeof(source), title, sizeof(title),
+                               snippet, sizeof(snippet), out_widget, widget_cap, err, sizeof(err)) != 0) {
             char esc_err[192];
             biscuit_json_escape(err[0] ? err : "no summary found", esc_err, sizeof(esc_err));
             snprintf(out_fg, out_fg_cap, TOK_SFR "response:web_search{error:" TOK_ESC "%s" TOK_ESC ",ok:false}" TOK_EFR, err[0] ? err : "no summary found");
@@ -13006,19 +14201,22 @@ static int tool_execute_core(
     return -1;
 }
 
-int tool_execute_for_arch(
+int tool_execute_for_arch_ex(
     const parsed_tool_call_t *call,
     const char *blood_host_port,
     uint32_t arch_type,
     char *out_resp,
     size_t out_resp_cap,
     char *out_json,
-    size_t out_json_cap
+    size_t out_json_cap,
+    char *out_widget,
+    size_t widget_cap
 ) {
     char fg_buf[1536];
     char json_buf[1280];
     json_buf[0] = '\0';
-    int rc = tool_execute_core(call, blood_host_port, fg_buf, sizeof(fg_buf), json_buf, sizeof(json_buf));
+    int rc = tool_execute_core(call, blood_host_port, fg_buf, sizeof(fg_buf), json_buf, sizeof(json_buf),
+                               out_widget, widget_cap);
     if (out_json && out_json_cap > 0) {
         snprintf(out_json, out_json_cap, "%s", json_buf[0] ? json_buf : "{}");
     }
@@ -13035,6 +14233,19 @@ int tool_execute_for_arch(
         }
     }
     return rc;
+}
+
+int tool_execute_for_arch(
+    const parsed_tool_call_t *call,
+    const char *blood_host_port,
+    uint32_t arch_type,
+    char *out_resp,
+    size_t out_resp_cap,
+    char *out_json,
+    size_t out_json_cap
+) {
+    return tool_execute_for_arch_ex(call, blood_host_port, arch_type,
+                                    out_resp, out_resp_cap, out_json, out_json_cap, NULL, 0);
 }
 
 int tool_execute(
