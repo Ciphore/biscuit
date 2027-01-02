@@ -57,6 +57,20 @@ int tool_get_time(
     size_t err_cap
 );
 
+/* Deterministic 0-network world-clock prompt matcher ("what time is it in Tokyo", "London time").
+ * Returns 1 on exact timezone/city match with DST-aware local time in out_direct & out_snippet. */
+int tool_try_get_time_prompt(
+    const char *prompt,
+    char *out_tz,
+    size_t tz_cap,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap,
+    char *out_direct,
+    size_t direct_cap
+);
+
 /* Execute a parsed tool call against the live Echo Dot / Blood / Open-Meteo.
  * `blood_host_port` defaults to "127.0.0.1:8081" if NULL.
  * Writes exact FunctionGemma response:
@@ -104,7 +118,7 @@ void tool_url_encode(const char *src, char *dst, size_t cap);
 void tool_wiki_slug_encode(const char *src, char *dst, size_t cap);
 size_t tool_clean_and_truncate_snippet(const char *src, char *dst, size_t dst_cap, size_t max_bytes);
 #define WEB_SEARCH_SNIPPET_MAX 240
-#define OPEN_WEB_SNIPPET_MAX 420
+#define OPEN_WEB_SNIPPET_MAX 500
 #define FLASH_EMMC_SNIPPET_MAX 200
 #define BISCUIT_WIDGET_JSON_MAX 4096
 
@@ -114,7 +128,7 @@ typedef struct {
     char query[220];
     char source[32];
     char title[160];
-    char snippet[512];
+    char snippet[640];
     int  has_widget;
     char widget_json[BISCUIT_WIDGET_JSON_MAX];
     int  is_direct_deterministic;
@@ -560,6 +574,17 @@ int tool_parse_github_repos(
     char *out_widget,
     size_t widget_cap
 );
+int tool_parse_exa_search(
+    const char *json,
+    const char *query,
+    int max_items,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap,
+    char *out_widget,
+    size_t widget_cap
+);
 int tool_parse_brave_web_search(
     const char *json,
     const char *query,
@@ -603,6 +628,17 @@ int tool_parse_searxng_search(
     size_t snip_cap,
     char *out_widget,
     size_t widget_cap
+);
+int tool_has_configured_web_search(void);
+int tool_is_dynamic_web_fast_path(const char *query);
+int tool_try_rng_prompt(
+    const char *prompt,
+    char *out_title,
+    size_t title_cap,
+    char *out_snippet,
+    size_t snip_cap,
+    char *out_direct,
+    size_t direct_cap
 );
 int tool_web_search_ex(
     const char *query,

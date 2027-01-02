@@ -12,6 +12,7 @@
 
 extern void biscuit_format_date_utc_ymd_day(time_t t, char ymd[16], char day_name[16]);
 extern int  biscuit_format_qwen35_system_prefix(char *buf, size_t cap, const char *date_iso, const char *day_name);
+extern int  biscuit_format_qwen35_system_prefix_for_model(char *buf, size_t cap, const char *model_name, const char *date_iso, const char *day_name);
 extern void biscuit_daemon_set_pinned_qwen35_date(const char *ymd);
 
 static const char *DEFAULT_SYSTEM_PREFIX =
@@ -448,7 +449,8 @@ int main(int argc, char **argv) {
     int mtp_draft_override = -1;
     int max_tokens = 128;
     float temp = 0.0f;
-    float top_p = 0.95f;
+    float top_p = 0.90f;
+    float min_p = BISCUIT_DEFAULT_MIN_P;
     float rep_penalty = 1.0f;
     int do_bench = 0;
     int do_bench_kernels = 0;
@@ -473,6 +475,7 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--max-tokens") == 0 && i + 1 < argc) max_tokens = atoi(argv[++i]);
         else if (strcmp(argv[i], "--temp") == 0 && i + 1 < argc) temp = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--top-p") == 0 && i + 1 < argc) top_p = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--min-p") == 0 && i + 1 < argc) min_p = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--rep-penalty") == 0 && i + 1 < argc) rep_penalty = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--pin-prefix-file") == 0 && i + 1 < argc) pin_file = argv[++i];
         else if (strcmp(argv[i], "--prefix-cap") == 0 && i + 1 < argc) prefix_cap = (uint32_t)strtoul(argv[++i], NULL, 10);
@@ -565,13 +568,15 @@ int main(int argc, char **argv) {
         if (engine.model.header.arch_type == BSCT_ARCH_QWEN3_5) {
             char ymd[16], day_name[16], sys_buf[1536];
             biscuit_format_date_utc_ymd_day(0, ymd, day_name);
-            int slen = biscuit_format_qwen35_system_prefix(sys_buf, sizeof(sys_buf), ymd, day_name);
+            int slen = biscuit_format_qwen35_system_prefix_for_model(
+                sys_buf, sizeof(sys_buf), engine.model.header.model_name, ymd, day_name);
             uint32_t pids[1024];
             int pn = (slen > 0) ? tok_encode(&engine.tok, sys_buf, (size_t)slen, pids, (int)engine.prefix_cap) : -1;
             if (pn > 0 && engine_pin_prefix(&engine, pids, pn) == 0) {
                 biscuit_daemon_set_pinned_qwen35_date(ymd);
-                fprintf(stderr, "biscuit-llm: pinned %d default %s system prefix tokens (%s %s)\n",
-                        pn, bsct_arch_name(engine.model.header.arch_type), ymd, day_name);
+                fprintf(stderr, "biscuit-llm: pinned %d default %s system prefix tokens for '%s' (%s %s)\n",
+                        pn, bsct_arch_name(engine.model.header.arch_type),
+                        engine.model.header.model_name, ymd, day_name);
             } else {
                 fprintf(stderr, "biscuit-llm: failed to pin default Qwen3.5 system prefix (slen=%d, pn=%d, cap=%u)\n",
                         slen, pn, engine.prefix_cap);
@@ -606,6 +611,7 @@ int main(int argc, char **argv) {
         dcfg.max_tokens = max_tokens;
         dcfg.temperature = temp;
         dcfg.top_p = top_p;
+        dcfg.min_p = min_p;
         dcfg.repetition_penalty = rep_penalty;
         dcfg.fsm_enabled = fsm_enabled;
         dcfg.act_mode = engine.act_mode;
@@ -649,6 +655,7 @@ int main(int argc, char **argv) {
                 .fsm_enabled = fsm_enabled,
                 .temperature = temp,
                 .top_p = top_p,
+                .min_p = min_p,
                 .repetition_penalty = rep_penalty,
                 .max_tokens = max_tokens,
                 .mtp_draft = engine.mtp_draft_k

@@ -11,6 +11,7 @@
 
 #define BISCUIT_TOP_N 5
 #define BISCUIT_SAMPLE_TOPK 64
+#define BISCUIT_DEFAULT_MIN_P 0.08f
 
 typedef struct {
     uint32_t id;
@@ -37,6 +38,7 @@ typedef struct {
     int   fsm_enabled;        /* 0 or 1 */
     float temperature;        /* <= 0 means greedy */
     float top_p;              /* 0..1 */
+    float min_p;              /* 0 = default (BISCUIT_DEFAULT_MIN_P), <0 = off, (0,1) = min-p cutoff */
     float repetition_penalty; /* 1.0 = off */
     int   max_tokens;
     int   mtp_draft;          /* 0 = off, 1..3 = native MTP-1 draft tokens per verify */

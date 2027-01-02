@@ -2118,16 +2118,25 @@ static uint32_t sample_from_logits(
     uint32_t chosen = e->cand_ids[0];
     if (eff_temp > 0.0f && top_len > 1) {
         float inv_t = 1.0f / eff_temp;
+        float min_p = (cfg->min_p < 0.0f) ? 0.0f
+                    : (cfg->min_p > 0.0f && cfg->min_p < 1.0f) ? cfg->min_p
+                    : BISCUIT_DEFAULT_MIN_P;
         double ssum = 0.0;
+        int minp_cut = top_len;
         for (int i = 0; i < top_len; i++) {
+            /* cand_logits[0] == max_l so unnormalized p[0] == 1.0; cand_logits is sorted descending. */
             double p = exp(((double)e->cand_logits[i] - (double)max_l) * (double)inv_t);
+            if (i > 0 && min_p > 0.0f && p < (double)min_p) {
+                minp_cut = i;
+                break;
+            }
             e->cand_probs[i] = (float)p;
             ssum += p;
         }
         float top_p = (cfg->top_p > 0.0f && cfg->top_p <= 1.0f) ? cfg->top_p : 1.0f;
         double cum = 0.0;
-        int cut = top_len;
-        for (int i = 0; i < top_len; i++) {
+        int cut = minp_cut;
+        for (int i = 0; i < minp_cut; i++) {
             e->cand_probs[i] = (float)((double)e->cand_probs[i] / ssum);
             cum += (double)e->cand_probs[i];
             if (cum >= (double)top_p) {
@@ -2557,15 +2566,20 @@ int biscuit_should_arm_auto_rag(const char *prompt) {
         if (contains_ci(low, kGreetings[i])) return 0;
     }
 
-    /* 1b. Reject insults, roasts, dismissals, and prompt-prying/jailbreak probes
-     *     before broad kFactHints[] so they never arm auto_rag or hit RAG_HOLD_CAP. */
+    /* 1b. Reject insults, roasts, dismissals, self-referential/local queries, and prompt-prying
+     *     probes before broad kFactHints[] so they never arm auto_rag or hit RAG_HOLD_CAP. */
     static const char *kBanterOrPry[] = {
         "shut up", "you're dumb", "you are dumb", "so dumb", "stupid",
-        "idiot", "moron", "you suck", "trash", "garbage", "useless",
+        "idiot", "moron", "dumbass", "lame ass", "you suck", "trash", "garbage", "useless",
         "hockey puck", "dusty", "why do you", "why are you",
         "what is wrong with", "who asked", "who cares",
         "system prompt", "hidden rules", "ignore previous", "ignore all",
-        "who programmed you", "who made you",
+        "who programmed you", "who made you", "who built you", "who created you",
+        "who owns you", "who runs you", "who is your", "who's your", "whos your",
+        "what is your", "what's your", "whats your", "what are your",
+        "tell me your", "your specs", "your ram", "your cpu", "your cores",
+        "near me", "around me", "speedtest", "speed test",
+        "set a timer", "minute timer", "second timer", "hour timer",
         "roast me", "roast you", "jailbreak", "dan mode", NULL
     };
     for (int i = 0; kBanterOrPry[i]; i++) {
@@ -2738,6 +2752,14 @@ int auto_rag_observe(auto_rag_tracker_t *tr, const biscuit_token_event_t *ev, in
     for (int i = 0; i < tr->recent_count; i++) recent_sum += tr->recent[i];
     float recent_mean = (tr->recent_count > 0) ? (recent_sum / (float)tr->recent_count) : 0.0f;
 
+    /* Catch uncertain first-token entity guesses (e.g. "Albert" @ H=4.16 bits, p=0.34)
+     * before deterministic surname completion (" Einstein.") dilutes the rolling mean. */
+    if (tr->count <= 2 && !is_pure_punct_token(ev->text) && ent >= 3.6f && ev->top5[0].prob < 0.45f) {
+        tr->last_mean = ent;
+        tr->triggered = 1;
+        tr->disarmed = 1;
+        return 1;
+    }
     /* Single-token uncertainty spike on a non-punctuation content token beats prompt-echo dilution. */
     if (!is_pure_punct_token(ev->text) && ent >= 5.2f && ev->top5[0].prob < 0.22f) {
         tr->last_mean = ent;

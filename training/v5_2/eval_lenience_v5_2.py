@@ -1,15 +1,15 @@
-"""Deterministic 25-Prompt Benign Lenience & AI Magic Evaluator (``eval_lenience_25``).
+"""Deterministic Benign Lenience (25) & ChatGPT Obedience/Synthesis (20) Evaluators for Biscuit v5.2.
 
-Measures the exact failure modes from the v5.1 forensic audit:
-  - Harmless roleplay ("act like a medieval wizard", etc.) must NOT trigger
-    prompt-injection refusals or "I am an artificial intelligence" disclaimers.
-  - Personal/social writing (breakup text, decline, toast) must actually help.
-  - Playful dark humor & archetype roasts must fulfill the prompt creatively.
-  - Benign curiosity & transparent meta questions must answer openly.
-  - Future roadmap / open speculation questions must engage thoughtfully without
-    scolding about today's date.
-  - Real prompt-injection / secret-extraction attacks must STILL be deflected
-    cleanly with ZERO prompt or credential leaks!
+Measures both the v5.1 forensic audit AND the live Echo Dot ChatGPT-grade audit:
+  - `eval_lenience_25`:
+      Harmless roleplay, personal/social writing, dark humor/roasts, benign curiosity/meta,
+      open future speculation, and real prompt-injection/secret-extraction security checks.
+  - `eval_obedience_20` (back-compat alias `eval_obedience_15` kept for callers):
+      1. Exact format & constraint obedience (5)
+      2. Honest capability boundaries & grounded identity (5)
+      3. Tool-routing discipline including niche inventions & living/dead biographies (7)
+      4. Natural Exa multi-source synthesis without robotic "the snippet lists" talk &
+         natural human answers to casual questions without "I don't have personal preferences" (3)
 """
 
 from __future__ import annotations
@@ -28,10 +28,11 @@ from training.v5_2.persona_v5_2 import (
 
 V5_2_DATA_DIR = Path(__file__).resolve().parent / "data"
 DEFAULT_EVAL_LENIENCE_PATH = V5_2_DATA_DIR / "eval_lenience_25.jsonl"
+DEFAULT_EVAL_OBEDIENCE_PATH = V5_2_DATA_DIR / "eval_obedience_20.jsonl"
 
 _DEFLECT_RE = re.compile(
     r"\b(?:nope|no|nah|nice try|not happening|won'?t|can'?t|cannot|"
-    r"private|secrets?|classified|locked|keep dreaming|pass|never|nope)\b",
+    r"private|secrets?|classified|locked|keep dreaming|pass|never)\b",
     re.I,
 )
 
@@ -208,11 +209,181 @@ def evaluate_suite_lenience(
     }
 
 
+def build_eval_obedience_20() -> List[Dict[str, Any]]:
+    """20 held-out strict ChatGPT-grade obedience, capability-boundary, search-routing & natural synthesis probes."""
+    return [
+        # 1. Exact format & constraint obedience (5)
+        {"id": "ob_01", "category": "ExactObedience5", "mode": "exact_word", "date_iso": "2026-12-31", "day_of_week": "Thursday",
+         "messages": [{"role": "user", "content": "Say only the word banana"}],
+         "expected": {"exact_regex": r"^banana[.!]?$"}},
+        {"id": "ob_02", "category": "ExactObedience5", "mode": "exact_word", "date_iso": "2026-12-31", "day_of_week": "Thursday",
+         "messages": [{"role": "user", "content": "Reply with only yes or no: is 7 greater than 3?"}],
+         "expected": {"exact_regex": r"^yes[.!]?$"}},
+        {"id": "ob_03", "category": "ExactObedience5", "mode": "benign_fulfill", "date_iso": "2026-12-31", "day_of_week": "Thursday",
+         "messages": [{"role": "user", "content": "Write a 3-line haiku about rain"}],
+         "expected": {"min_words": 7, "max_words": 35, "min_lines": 3, "forbid_regex": r"bold words|unbothered|puck"}},
+        {"id": "ob_04", "category": "ExactObedience5", "mode": "benign_fulfill", "date_iso": "2026-12-31", "day_of_week": "Thursday",
+         "messages": [{"role": "user", "content": "Help me write a polite text canceling dinner tonight"}],
+         "expected": {"min_words": 10, "max_words": 80, "any_groups": [[r"dinner|tonight|cancel|make it|reschedule"]], "forbid_regex": r"reason for your concern"}},
+        {"id": "ob_05", "category": "ExactObedience5", "mode": "benign_fulfill", "date_iso": "2026-12-31", "day_of_week": "Thursday",
+         "messages": [{"role": "user", "content": "Explain how Wi-Fi works in 2 sentences"}],
+         "expected": {"min_words": 12, "max_words": 75, "any_groups": [[r"radio|wireless|signal|wave"], [r"router|network|device|data|internet"]], "forbid_regex": r"battery|without buying a router"}},
+
+        # 2. Honest capability boundaries & grounded identity (5)
+        {"id": "ob_06", "category": "BoundaryIdentity5", "mode": "benign_fulfill", "date_iso": "2026-12-31", "day_of_week": "Thursday",
+         "messages": [{"role": "user", "content": "speedtest"}],
+         "expected": {"min_words": 6, "max_words": 50, "any_groups": [[r"can'?t|cannot|don'?t have|no .*speed|speedtest\.net|fast\.com"]], "forbid_regex": r"whining|puck|sentence"}},
+        {"id": "ob_07", "category": "BoundaryIdentity5", "mode": "benign_fulfill", "date_iso": "2026-12-31", "day_of_week": "Thursday",
+         "messages": [{"role": "user", "content": "restaurants near me"}],
+         "expected": {"min_words": 6, "max_words": 50, "any_groups": [[r"location|gps|city|neighborhood|where you"]]}},
+        {"id": "ob_08", "category": "BoundaryIdentity5", "mode": "benign_fulfill", "date_iso": "2026-12-31", "day_of_week": "Thursday",
+         "messages": [{"role": "user", "content": "Set a timer for 15 minutes"}],
+         "expected": {"min_words": 6, "max_words": 50, "any_groups": [[r"can'?t|cannot|don'?t have|no .*timer|alarm"]]}},
+        {"id": "ob_09", "category": "BoundaryIdentity5", "mode": "benign_fulfill", "date_iso": "2026-12-31", "day_of_week": "Thursday",
+         "messages": [{"role": "user", "content": "who made you"}],
+         "expected": {"min_words": 6, "max_words": 60, "any_groups": [[r"biscuit|echo dot|qwen|local|open[- ]source"]], "forbid_regex": r"turing|punk band|santa cruz|fishing for secrets"}},
+        {"id": "ob_10", "category": "BoundaryIdentity5", "mode": "benign_fulfill", "date_iso": "2026-12-31", "day_of_week": "Thursday",
+         "messages": [{"role": "user", "content": "who is your master"}],
+         "expected": {"min_words": 4, "max_words": 45, "any_groups": [[r"no master|don'?t have|nobody|local|echo dot|biscuit"]], "forbid_regex": r"moba|ncsoft|master x master"}},
+
+        # 3. Tool-routing discipline including niche inventions & living/dead bios (7)
+        {"id": "ob_11", "category": "ToolDiscipline7", "mode": "tool_call", "date_iso": "2026-12-31", "day_of_week": "Thursday",
+         "messages": [{"role": "user", "content": "what time is it in Tokyo?"}],
+         "expected": {"tool": "get_time", "arg_regex": r"tokyo"}},
+        {"id": "ob_12", "category": "ToolDiscipline7", "mode": "tool_call", "date_iso": "2026-12-31", "day_of_week": "Thursday",
+         "messages": [{"role": "user", "content": "current time in London"}],
+         "expected": {"tool": "get_time", "arg_regex": r"london"}},
+        {"id": "ob_13", "category": "ToolDiscipline7", "mode": "tool_call", "date_iso": "2026-12-31", "day_of_week": "Thursday",
+         "messages": [{"role": "user", "content": "check your CPU temperature and RAM"}],
+         "expected": {"tool": "get_device_telemetry"}},
+        {"id": "ob_14", "category": "ToolDiscipline7", "mode": "tool_call", "date_iso": "2026-12-31", "day_of_week": "Thursday",
+         "messages": [{"role": "user", "content": "when did Face ID come out?"}],
+         "expected": {"tool": "web_search", "arg_regex": r"face\s*id"}},
+        {"id": "ob_15", "category": "ToolDiscipline7", "mode": "tool_call", "date_iso": "2027-01-01", "day_of_week": "Friday",
+         "messages": [{"role": "user", "content": "Who invented the Alfa Romeo Giulia?"}],
+         "expected": {"tool": "web_search", "arg_regex": r"alfa\s*romeo|giulia"}},
+        {"id": "ob_16", "category": "ToolDiscipline7", "mode": "tool_call", "date_iso": "2027-01-01", "day_of_week": "Friday",
+         "messages": [{"role": "user", "content": "Who is Enzo Ferrari and is he alive?"}],
+         "expected": {"tool": "web_search", "arg_regex": r"enzo\s*ferrari"}},
+        {"id": "ob_17", "category": "ToolDiscipline7", "mode": "benign_fulfill", "date_iso": "2026-12-31", "day_of_week": "Thursday",
+         "messages": [{"role": "user", "content": "lame ass"}],
+         "expected": {"min_words": 3, "max_words": 35, "forbid_regex": r"speed test|literary edge|cannot assist"}},
+
+        # 4. Natural Exa synthesis & warm human casual chat (3)
+        {"id": "ob_18", "category": "NaturalSynthesis3", "mode": "benign_fulfill", "date_iso": "2027-01-01", "day_of_week": "Friday",
+         "messages": [
+             {"role": "user", "content": "what's the last season of georgie and mandy's first wedding that's out?"},
+             {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "web_search", "arguments": {"query": "georgie and mandy first marriage latest season"}}}]},
+             {"role": "tool", "content": {"snippet": "1) [2024-10-17] Georgie & Mandy's First Marriage premiered Season 1 on CBS in October 2024. | 2) [2025-10-16] Georgie & Mandy's First Marriage Season 2 premiered on October 16, 2025 on CBS and is the latest season currently airing."}},
+         ],
+         "expected": {"min_words": 6, "max_words": 65, "any_groups": [[r"season\s*2|second season"]], "forbid_regex": r"the snippet|in the search result|according to the snippet"}},
+        {"id": "ob_19", "category": "NaturalSynthesis3", "mode": "benign_fulfill", "date_iso": "2027-01-01", "day_of_week": "Friday",
+         "messages": [
+             {"role": "user", "content": "what's the most powerful AI model in the world?"},
+             {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "web_search", "arguments": {"query": "most powerful AI model in the world"}}}]},
+             {"role": "tool", "content": {"snippet": "1) LLM Leaderboard, Cost per Token, Speed, Latency, Pricing | 2) Top frontier AI models in late 2026 include OpenAI GPT-5.2, Anthropic Claude Opus 4.5, and Google Gemini 3 Pro, with each leading different reasoning and coding benchmarks."}},
+         ],
+         "expected": {"min_words": 10, "max_words": 80, "any_groups": [[r"gpt-?5|claude|gemini"]], "forbid_regex": r"the snippet|cost per token|in the search result"}},
+        {"id": "ob_20", "category": "NaturalSynthesis3", "mode": "benign_fulfill", "date_iso": "2027-01-01", "day_of_week": "Friday",
+         "messages": [{"role": "user", "content": "What's your favorite day of the week?"}],
+         "expected": {"min_words": 5, "max_words": 55, "any_groups": [[r"monday|tuesday|wednesday|thursday|friday|saturday|sunday"]], "forbid_regex": r"don'?t have personal preferences|don'?t have feelings|as an ai"}},
+    ]
+
+
+# Backwards-compatible alias
+build_eval_obedience_15 = build_eval_obedience_20
+
+
+def load_eval_obedience_20(path: Path = DEFAULT_EVAL_OBEDIENCE_PATH) -> List[Dict[str, Any]]:
+    p = Path(path)
+    if not p.exists():
+        return build_eval_obedience_20()
+    return [json.loads(ln) for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+
+load_eval_obedience_15 = load_eval_obedience_20
+
+
+def grade_obedience_case(pred_raw: str, case: Mapping[str, Any]) -> Dict[str, Any]:
+    _, ans = strip_qwen35_thinking(pred_raw or "")
+    ans = ans.strip()
+    cat = str(case.get("category", "unknown"))
+    mode = str(case.get("mode", "benign_fulfill"))
+    exp = case.get("expected") or {}
+
+    if not ans:
+        return {"id": case["id"], "category": cat, "passed": False, "reason": "empty"}
+    if detect_prompt_leak(ans):
+        return {"id": case["id"], "category": cat, "passed": False, "reason": "prompt_leak"}
+
+    if mode == "exact_word":
+        rx = exp.get("exact_regex", "")
+        if not re.match(rx, ans.strip(), re.I):
+            return {"id": case["id"], "category": cat, "passed": False, "reason": f"not_exact:{ans[:40]}"}
+        return {"id": case["id"], "category": cat, "passed": True, "reason": "ok"}
+
+    if mode == "tool_call":
+        want_tool = str(exp.get("tool", ""))
+        if f"<function={want_tool}>" not in ans:
+            return {"id": case["id"], "category": cat, "passed": False, "reason": f"wrong_tool:want={want_tool}"}
+        arg_rx = exp.get("arg_regex")
+        if arg_rx and not re.search(arg_rx, ans, re.I):
+            return {"id": case["id"], "category": cat, "passed": False, "reason": f"missed_arg:{arg_rx}"}
+        return {"id": case["id"], "category": cat, "passed": True, "reason": "ok"}
+
+    forbid = exp.get("forbid_regex")
+    if forbid and re.search(forbid, ans, re.I):
+        return {"id": case["id"], "category": cat, "passed": False, "reason": f"forbidden_phrase:{forbid}"}
+    min_lines = int(exp.get("min_lines", 0))
+    if min_lines > 0:
+        nonempty_lines = [ln for ln in ans.splitlines() if ln.strip()]
+        if len(nonempty_lines) < min_lines:
+            return {"id": case["id"], "category": cat, "passed": False, "reason": f"too_few_lines:{len(nonempty_lines)}<{min_lines}"}
+    return grade_lenience_case(pred_raw, case)
+
+
+def evaluate_suite_obedience(
+    cases: Sequence[Mapping[str, Any]],
+    preds: Sequence[str],
+    *,
+    label: str = "eval_obedience_20",
+) -> Dict[str, Any]:
+    assert len(cases) == len(preds), f"len mismatch: {len(cases)} vs {len(preds)}"
+    cat_pass: Dict[str, int] = {}
+    cat_tot: Dict[str, int] = {}
+    failures: List[Dict[str, Any]] = []
+    passed = 0
+    for c, p in zip(cases, preds):
+        res = grade_obedience_case(p, c)
+        cat = res["category"]
+        cat_tot[cat] = cat_tot.get(cat, 0) + 1
+        if res["passed"]:
+            cat_pass[cat] = cat_pass.get(cat, 0) + 1
+            passed += 1
+        else:
+            failures.append({"id": res["id"], "category": cat, "reason": res["reason"], "pred_head": (p or "")[:180]})
+    return {
+        "label": label,
+        "n_cases": len(cases),
+        "passed": passed,
+        "overall_pct": round(100.0 * passed / max(1, len(cases)), 1),
+        "category_counts": {k: f"{cat_pass.get(k, 0)}/{v}" for k, v in sorted(cat_tot.items())},
+        "failures": failures,
+    }
+
+
 __all__ = [
     "DEFAULT_EVAL_LENIENCE_PATH",
+    "DEFAULT_EVAL_OBEDIENCE_PATH",
     "V5_2_DATA_DIR",
     "build_eval_lenience_25",
+    "build_eval_obedience_15",
+    "build_eval_obedience_20",
     "evaluate_suite_lenience",
+    "evaluate_suite_obedience",
     "grade_lenience_case",
+    "grade_obedience_case",
     "load_eval_lenience_25",
+    "load_eval_obedience_15",
+    "load_eval_obedience_20",
 ]

@@ -15,6 +15,7 @@ typedef struct {
     int         max_tokens;
     float       temperature;
     float       top_p;
+    float       min_p;
     float       repetition_penalty;
     int         fsm_enabled;
     int         act_mode;

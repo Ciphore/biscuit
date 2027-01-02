@@ -1245,6 +1245,35 @@ static void test_general_web_search_parsers_and_routing(void) {
     assert(tool_is_open_web_preferred_query("SpaceX Starship 2027 roadmap") == 1);
     assert(tool_is_open_web_preferred_query("capital of France") == 0);
     assert(tool_is_open_web_preferred_query("population of Tokyo") == 0);
+    assert(tool_is_open_web_preferred_query("restaurants near me") == 0);
+    assert(tool_is_open_web_preferred_query("when did faceid come out?") == 0);
+
+    /* Deterministic world clock fast-path matcher */
+    char tz_s[64], t_title[160], t_snip[256], t_dir[256];
+    assert(tool_try_get_time_prompt("what time is it in Tokyo?", tz_s, sizeof(tz_s),
+                                    t_title, sizeof(t_title), t_snip, sizeof(t_snip),
+                                    t_dir, sizeof(t_dir)) == 1);
+    assert(strcmp(tz_s, "Asia/Tokyo") == 0);
+    assert(strstr(t_dir, "Asia/Tokyo") != NULL);
+    assert(tool_try_get_time_prompt("current time in London", tz_s, sizeof(tz_s),
+                                    t_title, sizeof(t_title), t_snip, sizeof(t_snip),
+                                    t_dir, sizeof(t_dir)) == 1);
+    assert(strcmp(tz_s, "Europe/London") == 0);
+    assert(tool_try_get_time_prompt("Tokyo time", tz_s, sizeof(tz_s),
+                                    t_title, sizeof(t_title), t_snip, sizeof(t_snip),
+                                    t_dir, sizeof(t_dir)) == 1);
+    assert(tool_try_get_time_prompt("weather in Tokyo", tz_s, sizeof(tz_s),
+                                    t_title, sizeof(t_title), t_snip, sizeof(t_snip),
+                                    t_dir, sizeof(t_dir)) == 0);
+    assert(tool_try_get_time_prompt("15 minute timer", tz_s, sizeof(tz_s),
+                                    t_title, sizeof(t_title), t_snip, sizeof(t_snip),
+                                    t_dir, sizeof(t_dir)) == 0);
+
+    /* Command verbs must NOT trigger bogus entity-bleed rewrites */
+    char rew_cmd[160];
+    assert(tool_preserve_search_intent("play Rihannah's latest song", "Rihannah latest song", rew_cmd, sizeof(rew_cmd)) == 0);
+    assert(tool_preserve_search_intent("best restaurants near me", "restaurants near me", rew_cmd, sizeof(rew_cmd)) == 0);
+    assert(tool_preserve_search_intent("Set a timer for 15 minutes", "15 minute timer", rew_cmd, sizeof(rew_cmd)) == 0);
 
     char title[160], snip[512], widget[BISCUIT_WIDGET_JSON_MAX];
 
@@ -1712,6 +1741,100 @@ static void test_blood_fetch_gateway_client(void) {
     printf("PASS: test_blood_fetch_gateway_client\n");
 }
 
+static void test_exa_search_rng_and_dynamic_routing(void) {
+    char title[160], snip[768], widget[2048], direct[256], rw[256];
+
+    /* 1. Exa JSON parser (highlights array + markdown heading stripping + publishedDate + sources widget). */
+    const char *exa_json =
+        "{\"requestId\":\"req-1\",\"results\":["
+        "{\"title\":\"The Seahawks Are Super Bowl LX Champions\","
+        "\"url\":\"https://www.seahawks.com/news/super-bowl-lx\","
+        "\"publishedDate\":\"2026-02-09T03:23:08.000Z\","
+        "\"highlights\":[\"## The Seahawks earned their second Super Bowl title with a 29-13 victory over the Patriots.\\n\\nFeb 08, 2026\"]},"
+        "{\"title\":\"Super Bowl 2026: Seattle Seahawks beat New England Patriots - BBC Sport\","
+        "\"url\":\"https://www.bbc.com/sport/american-football/articles/test\","
+        "\"publishedDate\":\"2026-02-09T03:37:22.000Z\","
+        "\"highlights\":[\"# Seahawks dominate Patriots to win 29-13 at Levi\\u2019s Stadium.\"]}"
+        "]}";
+    assert(tool_parse_exa_search(exa_json, "who won the 2026 super bowl", 4,
+                                 title, sizeof(title), snip, sizeof(snip),
+                                 widget, sizeof(widget)) == 0);
+    assert(strstr(title, "Seahawks") != NULL);
+    assert(strstr(snip, "29-13") != NULL);
+    assert(strstr(snip, "2026-02-09") != NULL);
+    assert(strstr(snip, "##") == NULL);
+    assert(strstr(widget, "\"provider\":\"exa\"") != NULL);
+    assert(strstr(widget, "seahawks.com") != NULL);
+    assert(strstr(widget, "bbc.com") != NULL);
+
+    /* 1b. Exa highlight that contains the article title MUST NOT be discarded (regression fix),
+     *     and markdown links/table pipes must be cleaned into readable prose. */
+    const char *exa_title_in_snip =
+        "{\"results\":["
+        "{\"title\":\"Georgie & Mandy's First Marriage\","
+        "\"url\":\"https://en.wikipedia.org/wiki/Georgie_%26_Mandy%27s_First_Marriage\","
+        "\"highlights\":[\"Georgie & Mandy's First Marriage was renewed for [Season 2](https://example.com/s2), which premiered in October 2025.\"]},"
+        "{\"title\":\"AI Model Leaderboard\","
+        "\"url\":\"https://example.com/ai\","
+        "\"highlights\":[\"| Model | Score |\\n| --- | --- |\\n| Gemini 3 | 95 |\"]}"
+        "]}";
+    assert(tool_parse_exa_search(exa_title_in_snip, "latest season of georgie and mandy", 4,
+                                 title, sizeof(title), snip, sizeof(snip),
+                                 widget, sizeof(widget)) == 0);
+    assert(strstr(snip, "Season 2") != NULL);
+    assert(strstr(snip, "October 2025") != NULL);
+    assert(strstr(snip, "https://example.com/s2") == NULL);
+    assert(strstr(snip, "Gemini 3") != NULL);
+
+    /* 2. tool_has_configured_web_search detects EXA_API_KEY cleanly. */
+    const char *old_exa = getenv("EXA_API_KEY");
+    char saved_exa[256];
+    int had_exa = 0;
+    if (old_exa && old_exa[0]) { snprintf(saved_exa, sizeof(saved_exa), "%s", old_exa); had_exa = 1; }
+    setenv("EXA_API_KEY", "test-exa-placeholder", 1);
+    assert(tool_has_configured_web_search() == 1);
+    if (had_exa) setenv("EXA_API_KEY", saved_exa, 1); else unsetenv("EXA_API_KEY");
+
+    /* 3. Dynamic open-web fast-path classifier catches time-sensitive & biographical world facts while rejecting casual/local/self prompts. */
+    assert(tool_is_dynamic_web_fast_path("who won the 2026 superbowl") == 1);
+    assert(tool_is_dynamic_web_fast_path("who won superbowl 2024") == 1);
+    assert(tool_is_dynamic_web_fast_path("who won the last world cup?") == 1);
+    assert(tool_is_dynamic_web_fast_path("what's the last season of georgie and mandy's first wedding that's out?") == 1);
+    assert(tool_is_dynamic_web_fast_path("what's the most powerful AI model in the world?") == 1);
+    assert(tool_is_dynamic_web_fast_path("when was brexit?") == 1);
+    assert(tool_is_dynamic_web_fast_path("what's the holy book of muslims") == 1);
+    assert(tool_is_dynamic_web_fast_path("what was the first religion") == 1);
+    assert(tool_is_dynamic_web_fast_path("Who invented the alfa romeo giulia") == 1);
+    assert(tool_is_dynamic_web_fast_path("Who is enzo ferrari and is he alive") == 1);
+
+    assert(tool_is_dynamic_web_fast_path("say only the word banana") == 0);
+    assert(tool_is_dynamic_web_fast_path("write a haiku about rain") == 0);
+    assert(tool_is_dynamic_web_fast_path("best sushi near me") == 0);
+    assert(tool_is_dynamic_web_fast_path("run a speedtest") == 0);
+    assert(tool_is_dynamic_web_fast_path("who is your master") == 0);
+    assert(tool_is_dynamic_web_fast_path("who made you") == 0);
+    assert(tool_is_dynamic_web_fast_path("who built you?") == 0);
+    assert(tool_is_dynamic_web_fast_path("who are you") == 0);
+    assert(tool_is_dynamic_web_fast_path("What's your favorite day of the week?") == 0);
+    assert(tool_is_dynamic_web_fast_path("Compare REST vs GraphQL in a compact table") == 0);
+    assert(tool_is_dynamic_web_fast_path("Explain how Wi-Fi works in 2 sentences") == 0);
+    assert(tool_is_dynamic_web_fast_path("flip a coin") == 0);
+
+    /* 4. Super Bowl entity normalization prevents cross-turn bleed from degrading clean queries. */
+    assert(tool_preserve_search_intent("who won superbowl 2024", "Super Bowl 2024 winner", rw, sizeof(rw)) == 0);
+
+    /* 5. Deterministic 0ms coin flip & dice roll utility. */
+    assert(tool_try_rng_prompt("flip a coin", title, sizeof(title), snip, sizeof(snip), direct, sizeof(direct)) == 1);
+    assert(strcmp(direct, "Heads.") == 0 || strcmp(direct, "Tails.") == 0);
+    assert(tool_try_rng_prompt("roll a d20", title, sizeof(title), snip, sizeof(snip), direct, sizeof(direct)) == 1);
+    assert(strstr(direct, "(d20)") != NULL);
+    assert(tool_try_rng_prompt("roll 2d6", title, sizeof(title), snip, sizeof(snip), direct, sizeof(direct)) == 1);
+    assert(strstr(direct, "Rolled 2d6:") != NULL);
+    assert(tool_try_rng_prompt("turn the ring blue", title, sizeof(title), snip, sizeof(snip), direct, sizeof(direct)) == 0);
+
+    printf("PASS: test_exa_search_rng_and_dynamic_routing\n");
+}
+
 int main(int argc, char **argv) {
     test_hardware_ring_guard();
     test_stocks_and_yahoo_parser();
@@ -1725,6 +1848,7 @@ int main(int argc, char **argv) {
     test_flash_fast_path();
     test_general_web_search_parsers_and_routing();
     test_blood_fetch_gateway_client();
+    test_exa_search_rng_and_dynamic_routing();
     if (argc > 1 && strcmp(argv[1], "--live") == 0) {
         test_live_endpoints();
     }
