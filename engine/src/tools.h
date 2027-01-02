@@ -118,7 +118,7 @@ void tool_url_encode(const char *src, char *dst, size_t cap);
 void tool_wiki_slug_encode(const char *src, char *dst, size_t cap);
 size_t tool_clean_and_truncate_snippet(const char *src, char *dst, size_t dst_cap, size_t max_bytes);
 #define WEB_SEARCH_SNIPPET_MAX 240
-#define OPEN_WEB_SNIPPET_MAX 500
+#define OPEN_WEB_SNIPPET_MAX 640
 #define FLASH_EMMC_SNIPPET_MAX 200
 #define BISCUIT_WIDGET_JSON_MAX 4096
 
@@ -128,7 +128,7 @@ typedef struct {
     char query[220];
     char source[32];
     char title[160];
-    char snippet[640];
+    char snippet[768];
     int  has_widget;
     char widget_json[BISCUIT_WIDGET_JSON_MAX];
     int  is_direct_deterministic;

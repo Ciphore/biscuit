@@ -1785,6 +1785,39 @@ static void test_exa_search_rng_and_dynamic_routing(void) {
     assert(strstr(snip, "October 2025") != NULL);
     assert(strstr(snip, "https://example.com/s2") == NULL);
     assert(strstr(snip, "Gemini 3") != NULL);
+    assert(strstr(snip, "1) ") == NULL);
+    assert(strstr(snip, "2) ") == NULL);
+
+    /* 1c. Exa cleanup strips mid-line ####, Wikipedia [1] citations, double colons, crawl dates on
+     *     encyclopedia domains, breadcrumb site titles, and deprioritizes non-English blurbs. */
+    const char *exa_noisy =
+        "{\"results\":["
+        "{\"title\":\"Orazio Satta Puliga\","
+        "\"url\":\"https://en.wikipedia.org/wiki/Orazio_Satta_Puliga\","
+        "\"publishedDate\":\"2026-08-03T00:00:00.000Z\","
+        "\"highlights\":[\"Orazio Satta Puliga (1910-1974) [1] led Alfa Romeo design.\"]},"
+        "{\"title\":\"110 Anniversary - Alfa Romeo\","
+        "\"url\":\"https://example.it/giulia\","
+        "\"highlights\":[\"La leggendaria Alfa Romeo Giulia \\u00e8 stata una rivoluzione nel campo automobilistico della storia.\"]},"
+        "{\"title\":\"Paramount Press Express | CBS Entertainment | Episodes\","
+        "\"url\":\"https://en.wikipedia.org/wiki/Alfa_Romeo_Giulia\","
+        "\"publishedDate\":\"2026-12-31T00:00:00.000Z\","
+        "\"highlights\":[\"Overview - #### Alfa Romeo Giulia (Type 105) Designer: : Giuseppe Scarnati.\"]}"
+        "]}";
+    assert(tool_parse_exa_search(exa_noisy, "Who invented the alfa romeo giulia", 4,
+                                 title, sizeof(title), snip, sizeof(snip),
+                                 widget, sizeof(widget)) == 0);
+    assert(strstr(snip, "Orazio Satta Puliga") != NULL);
+    assert(strstr(snip, "Giuseppe Scarnati") != NULL);
+    assert(strstr(snip, "[1]") == NULL);
+    assert(strstr(snip, "####") == NULL);
+    assert(strstr(snip, ": :") == NULL);
+    assert(strstr(snip, "2026-08-03") == NULL);
+    assert(strstr(snip, "Paramount Press Express") == NULL);
+    /* English Giuseppe Scarnati result must precede Italian marketing blurb. */
+    const char *p_en = strstr(snip, "Giuseppe Scarnati");
+    const char *p_it = strstr(snip, "rivoluzione");
+    assert(p_en != NULL && (p_it == NULL || p_en < p_it));
 
     /* 2. tool_has_configured_web_search detects EXA_API_KEY cleanly. */
     const char *old_exa = getenv("EXA_API_KEY");

@@ -13009,6 +13009,15 @@ static void build_sources_widget_json(
     }
 }
 
+static int is_noisy_breadcrumb_title(const char *t) {
+    if (!t || !t[0]) return 0;
+    int pipes = 0;
+    for (const char *p = t; *p; p++) {
+        if (*p == '|') pipes++;
+    }
+    return pipes >= 2;
+}
+
 static void format_web_sources_snippet(
     const biscuit_web_source_t *items,
     int count,
@@ -13019,32 +13028,35 @@ static void format_web_sources_snippet(
     if (!out_snippet || snip_cap == 0) return;
     out_snippet[0] = '\0';
     size_t lim = (snip_cap - 1 < OPEN_WEB_SNIPPET_MAX) ? (snip_cap - 1) : OPEN_WEB_SNIPPET_MAX;
-    char buf[896];
+    char buf[1280];
     size_t w = 0;
     if (lead_answer && lead_answer[0]) {
         int n = snprintf(buf, sizeof(buf), "%s ", lead_answer);
         if (n > 0 && (size_t)n < sizeof(buf)) w = (size_t)n;
     }
-    for (int i = 0; i < count && i < 3; i++) {
+    for (int i = 0; i < count && i < 4; i++) {
         if (!items[i].title[0] && !items[i].snippet[0]) continue;
-        char part[340];
+        const char *sep = "";
+        if (w > 0) {
+            char prev = buf[w - 1];
+            sep = (prev == '.' || prev == '!' || prev == '?' || prev == ';') ? " " : "; ";
+        }
+        char part[420];
         int pl = 0;
-        if (items[i].snippet[0] && items[i].title[0] && ci_strstr(items[i].snippet, items[i].title) == NULL) {
-            pl = snprintf(part, sizeof(part), "%s%d) %s - %s",
-                          (w > 0) ? " | " : "", i + 1, items[i].title, items[i].snippet);
+        int skip_title = (!items[i].title[0] ||
+                          is_noisy_breadcrumb_title(items[i].title) ||
+                          (items[i].snippet[0] && ci_strstr(items[i].snippet, items[i].title) != NULL));
+        if (items[i].snippet[0] && !skip_title) {
+            pl = snprintf(part, sizeof(part), "%s%s: %s", sep, items[i].title, items[i].snippet);
         } else if (items[i].snippet[0]) {
-            /* Snippet already mentions the title: keep the full rich excerpt without duplicating the title! */
-            pl = snprintf(part, sizeof(part), "%s%d) %s",
-                          (w > 0) ? " | " : "", i + 1, items[i].snippet);
+            pl = snprintf(part, sizeof(part), "%s%s", sep, items[i].snippet);
         } else if (items[i].domain[0]) {
-            pl = snprintf(part, sizeof(part), "%s%d) %s (%s)",
-                          (w > 0) ? " | " : "", i + 1, items[i].title, items[i].domain);
+            pl = snprintf(part, sizeof(part), "%s%s (%s)", sep, items[i].title, items[i].domain);
         } else {
-            pl = snprintf(part, sizeof(part), "%s%d) %s",
-                          (w > 0) ? " | " : "", i + 1, items[i].title);
+            pl = snprintf(part, sizeof(part), "%s%s", sep, items[i].title);
         }
         if (pl <= 0) continue;
-        if (i > 0 && w + (size_t)pl > lim + 48) break;
+        if (i > 0 && w + (size_t)pl > lim + 32) break;
         if (w + (size_t)pl < sizeof(buf)) {
             memcpy(buf + w, part, (size_t)pl);
             w += (size_t)pl;
@@ -13566,11 +13578,49 @@ static int parse_generic_json_results_array(
     return (out_snippet && out_snippet[0]) ? 0 : -1;
 }
 
+static int is_encyclopedia_domain(const char *domain) {
+    if (!domain || !domain[0]) return 0;
+    return ci_strstr(domain, "wikipedia.org") != NULL ||
+           ci_strstr(domain, "wikidata.org") != NULL ||
+           ci_strstr(domain, "britannica.com") != NULL ||
+           ci_strstr(domain, "fandom.com") != NULL ||
+           ci_strstr(domain, "imdb.com") != NULL ||
+           ci_strstr(domain, "merriam-webster.com") != NULL ||
+           ci_strstr(domain, "dictionary.com") != NULL;
+}
+
+static int is_likely_non_english_snippet(const char *query, const char *snippet) {
+    if (!query || !snippet || !snippet[0]) return 0;
+    /* Only deprioritize foreign results when the user's query is ASCII English. */
+    for (const unsigned char *q = (const unsigned char *)query; *q; q++) {
+        if (*q >= 0x80u) return 0;
+    }
+    if (ci_strstr(query, "translate") != NULL || ci_strstr(query, "in spanish") != NULL ||
+        ci_strstr(query, "in french") != NULL || ci_strstr(query, "in italian") != NULL ||
+        ci_strstr(query, "in german") != NULL) {
+        return 0;
+    }
+    static const char *kForeignWords[] = {
+        " è ", " della ", " dello ", " nel ", " nella ", " una ", " sui ", " dei ", " sono ", " stato ", " stata ",
+        " est ", " une ", " dans ", " pour ", " avec ", " les ", " des ",
+        " der ", " die ", " das ", " und ", " ist ", " ein ", " eine ", " mit ",
+        " para ", " los ", " las ", " del ", " con ", " por ", " una ",
+        NULL
+    };
+    int hits = 0;
+    for (int i = 0; kForeignWords[i]; i++) {
+        if (ci_strstr(snippet, kForeignWords[i]) != NULL) {
+            if (++hits >= 2) return 1;
+        }
+    }
+    return 0;
+}
+
 static void clean_exa_highlight(const char *src, char *out, size_t cap, size_t max_chars) {
     if (!out || cap == 0) return;
     out[0] = '\0';
     if (!src || !src[0]) return;
-    char tmp[640];
+    char tmp[768];
     size_t w = 0;
     const char *p = src;
     int line_start = 1;
@@ -13586,12 +13636,47 @@ static void clean_exa_highlight(const char *src, char *out, size_t cap, size_t m
             line_start = 1;
             continue;
         }
+        /* Replace UTF-8 NBSP (0xC2 0xA0) with regular space. */
+        if ((unsigned char)p[0] == 0xC2u && (unsigned char)p[1] == 0xA0u) {
+            if (w > 0 && tmp[w - 1] != ' ') tmp[w++] = ' ';
+            p += 2;
+            continue;
+        }
+        /* Strip mid-line markdown headings (##, ###, ####). */
+        if (p[0] == '#' && p[1] == '#') {
+            while (*p == '#' || *p == ' ') p++;
+            if (w > 0 && tmp[w - 1] != ' ') tmp[w++] = ' ';
+            continue;
+        }
         /* Strip markdown images ![alt](url) completely */
         if (p[0] == '!' && p[1] == '[') {
             const char *rb = strchr(p + 2, ']');
             if (rb && rb[1] == '(') {
                 const char *rp = strchr(rb + 2, ')');
                 if (rp && (size_t)(rp - p) < 260) { p = rp + 1; continue; }
+            }
+        }
+        /* Strip Wikipedia footnote/edit markers like [1], [12], [a], [edit], [citation needed]. */
+        if (*p == '[') {
+            const char *rb = strchr(p + 1, ']');
+            if (rb && rb > p + 1 && rb[1] != '(') {
+                size_t blen = (size_t)(rb - (p + 1));
+                int is_cite = 0;
+                if (blen <= 3) {
+                    int all_alnum = 1;
+                    for (const char *c = p + 1; c < rb; c++) {
+                        if (!isdigit((unsigned char)*c) && !islower((unsigned char)*c)) { all_alnum = 0; break; }
+                    }
+                    is_cite = all_alnum;
+                } else if (blen == 4 && strncmp(p + 1, "edit", 4) == 0) {
+                    is_cite = 1;
+                } else if (blen == 15 && strncmp(p + 1, "citation needed", 15) == 0) {
+                    is_cite = 1;
+                }
+                if (is_cite) {
+                    p = rb + 1;
+                    continue;
+                }
             }
         }
         /* Flatten markdown links [label](https://...) -> label */
@@ -13615,6 +13700,14 @@ static void clean_exa_highlight(const char *src, char *out, size_t cap, size_t m
                 tmp[w++] = ',';
                 tmp[w++] = ' ';
             }
+            continue;
+        }
+        /* Collapse noisy double colons like "Airdate: : 12/10/2026" -> "Airdate: 12/10/2026" without breaking "8:00pm". */
+        if (*p == ':' && (p[1] == ':' || (p[1] == ' ' && p[2] == ':'))) {
+            tmp[w++] = ':';
+            p++;
+            while (*p == ' ' || *p == ':') p++;
+            if (*p && w + 1 < sizeof(tmp)) tmp[w++] = ' ';
             continue;
         }
         if (p[0] == '*' && p[1] == '*') { p += 2; continue; }
@@ -13657,7 +13750,7 @@ int tool_parse_exa_search(
         const char *oe = json_skip_value(p, res_end);
         if (!oe) break;
 
-        char t[160], u[320], pub[32], raw_snip[440];
+        char t[160], u[320], pub[32], raw_snip[560];
         t[0] = u[0] = pub[0] = raw_snip[0] = '\0';
         (void)json_obj_get_str(p, oe, "title", t, sizeof(t));
         (void)json_obj_get_str(p, oe, "url", u, sizeof(u));
@@ -13673,7 +13766,7 @@ int tool_parse_exa_search(
                 if (hp >= hl_end || *hp != '"') break;
                 const char *he = json_skip_value(hp, hl_end);
                 if (!he) break;
-                char piece[320];
+                char piece[384];
                 piece[0] = '\0';
                 /* Decode JSON string directly via biscuit_json_get_str helper on synthetic wrapper or manual unescape. */
                 size_t pw = 0;
@@ -13713,13 +13806,14 @@ int tool_parse_exa_search(
             strip_html_tags_and_clean(t, items[count].title, sizeof(items[count].title), 130);
             snprintf(items[count].url, sizeof(items[count].url), "%s", u);
             extract_url_domain(u, items[count].domain, sizeof(items[count].domain));
-            char cleaned[260];
-            clean_exa_highlight(raw_snip, cleaned, sizeof(cleaned), 200);
-            if (pub[0] && strlen(pub) >= 10 && pub[4] == '-' && pub[7] == '-' &&
+            char cleaned[300];
+            clean_exa_highlight(raw_snip, cleaned, sizeof(cleaned), 240);
+            if (!is_encyclopedia_domain(items[count].domain) &&
+                pub[0] && strlen(pub) >= 10 && pub[4] == '-' && pub[7] == '-' &&
                 strstr(cleaned, pub) == NULL && strncmp(pub, "1970", 4) != 0) {
-                char dated[280];
+                char dated[320];
                 snprintf(dated, sizeof(dated), "[%.10s] %s", pub, cleaned);
-                tool_clean_and_truncate_snippet(dated, items[count].snippet, sizeof(items[count].snippet), 210);
+                tool_clean_and_truncate_snippet(dated, items[count].snippet, sizeof(items[count].snippet), 250);
             } else {
                 snprintf(items[count].snippet, sizeof(items[count].snippet), "%s", cleaned);
             }
@@ -13729,6 +13823,18 @@ int tool_parse_exa_search(
     }
 
     if (count == 0) return -1;
+    /* Stable partition: keep English results ahead of foreign-language blurbs on English queries. */
+    if (count > 1 && query && query[0]) {
+        biscuit_web_source_t ordered[4];
+        int oc = 0;
+        for (int i = 0; i < count; i++) {
+            if (!is_likely_non_english_snippet(query, items[i].snippet)) ordered[oc++] = items[i];
+        }
+        for (int i = 0; i < count; i++) {
+            if (is_likely_non_english_snippet(query, items[i].snippet)) ordered[oc++] = items[i];
+        }
+        memcpy(items, ordered, (size_t)count * sizeof(items[0]));
+    }
     if (out_title && title_cap > 0) snprintf(out_title, title_cap, "%s", items[0].title);
     format_web_sources_snippet(items, count, NULL, out_snippet, snip_cap);
     build_sources_widget_json(query, "exa", items, count, out_widget, widget_cap);
@@ -13899,7 +14005,7 @@ static int try_configured_web_search(
             biscuit_json_escape(qsearch, qesc, sizeof(qesc));
             snprintf(hdr1, sizeof(hdr1), "x-api-key: %s", key);
             snprintf(body, sizeof(body),
-                     "{\"query\":\"%s\",\"type\":\"auto\",\"numResults\":4,\"contents\":{\"highlights\":{\"query\":\"%s\",\"maxCharacters\":460}}}",
+                     "{\"query\":\"%s\",\"type\":\"auto\",\"numResults\":4,\"contents\":{\"highlights\":{\"query\":\"%s\",\"maxCharacters\":520}}}",
                      qesc, qesc);
             int rc = https_request_curl_ex("https://api.exa.ai/search", "POST",
                                            hdr1, "Content-Type: application/json", body,
